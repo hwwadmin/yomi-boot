@@ -98,7 +98,7 @@ func (r *Repository) DeleteStaleProcessing(ctx context.Context, before time.Time
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	result := db.Unscoped().Where("id IN ?", ids).Delete(&SysBiz{})
+	result := db.Unscoped().Where("id IN ? AND status = ? AND update_time < ?", ids, StatusProcessing, before).Delete(&SysBiz{})
 	if result.Error != nil {
 		return 0, errors.Wrap(result.Error, "清理超时幂等记录失败")
 	}

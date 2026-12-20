@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"os"
+	"reflect"
 	"sort"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
@@ -42,28 +43,50 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 		return nil, errors.New(formatUnknownRootKeys(unknown))
 	}
 
-	for _, s := range reg.sections {
-		if err := v.UnmarshalKey(s.Key(), s.Target()); err != nil {
+	// 每次从注册时的默认值重新绑定。即使某段解析失败，也不影响已有配置。
+	reg.loadMu.Lock()
+	defer reg.loadMu.Unlock()
+	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys()}
+	for i, s := range reg.sections {
+		target := cloneSetting(reg.defaults[i]).Interface()
+		if err := v.UnmarshalKey(s.Key(), target); err != nil {
 			return nil, errors.Wrap(err, "解析配置段失败: %s", s.Key())
 		}
-	}
-
-	cfg := &Config{
-		sections: make(map[string]Section, len(reg.sections)),
-		order:    make([]string, 0, len(reg.sections)),
-	}
-	for _, s := range reg.sections {
-		cfg.sections[s.Key()] = s
-		cfg.order = append(cfg.order, s.Key())
+		cfg.sections[s.Key()] = target
 	}
 
 	for _, s := range reg.sections {
-		if err := s.Validate(cfg); err != nil {
+		if err := validateSection(s, cfg); err != nil {
 			return nil, err
 		}
 	}
-
+	// 全部校验通过才更新注册目标，保持返回的快照与注册目标相互独立。
+	for _, s := range reg.sections {
+		dst := reflect.ValueOf(s.Target()).Elem()
+		dst.Set(cloneSetting(reflect.ValueOf(cfg.sections[s.Key()])).Elem())
+	}
 	return cfg, nil
+}
+
+// validateSection 优先在本次加载的副本上校验。手工实现的 Section 可能直接读取
+// 自己的 Target，因此在其 Validate 期间临时绑定，出错或 panic 时同样恢复原值。
+func validateSection(s Section, cfg *Config) error {
+	if v, ok := s.(interface{ validateCandidate(*Config) error }); ok {
+		return v.validateCandidate(cfg)
+	}
+	target := reflect.ValueOf(s.Target())
+	value := target.Elem()
+	previous := reflect.New(value.Type()).Elem()
+	previous.Set(value)
+	candidate := reflect.ValueOf(cfg.sections[s.Key()])
+	value.Set(candidate.Elem())
+	cfg.sections[s.Key()] = target.Interface()
+	defer func() {
+		candidate.Elem().Set(value)
+		cfg.sections[s.Key()] = candidate.Interface()
+		value.Set(previous)
+	}()
+	return s.Validate(cfg)
 }
 
 // yamlRootKeys 从已展开 YAML 文本提取根层 key

@@ -174,10 +174,11 @@ func TestMarshalAndUnmarshalResult(t *testing.T) {
 // TestRedisKeys 验证结果缓存与分布式锁 Key 拼接
 func TestRedisKeys(t *testing.T) {
 	key := Key{BizID: "b1", BizSubID: "s1"}
-	if got := resultRedisKey(key); got != "sysbiz:result:v2:b1:s1" {
+	g := &Guard{namespace: "test"}
+	if got := g.resultRedisKey(key); got != "sysbiz:result:v3:test:b1:s1" {
 		t.Fatalf("结果缓存 Key 不符: %q", got)
 	}
-	if got := lockRedisKey(key); !strings.HasPrefix(got, "idempotency:lock:b1:s1") {
+	if got := g.lockRedisKey(key); !strings.HasPrefix(got, "idempotency:lock:v3:test:b1:s1") {
 		t.Fatalf("锁 Key 不符: %q", got)
 	}
 }

@@ -36,9 +36,17 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 			topic := "inbox-" + mode
 			broker := kafkatest.NewMockBroker(t, kafkatest.SeedTopics(1, topic))
 			pub := kafkatest.NewPublisher(t, broker)
-			defer pub.Close()
+			defer func() {
+				if err := pub.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			cons := kafkatest.NewConsumerManager(t, broker)
-			defer cons.Close()
+			defer func() {
+				if err := cons.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			conf := broker.ConsumerConfig([]string{topic}, "group-"+topic)
 			rc := cfg.Runtime{ServiceName: "example", InboxDlqMaxRetry: 0, InboxDlqSize: 2}
 			if mode == "budget" {

@@ -38,14 +38,20 @@ func StartMemoryRecordConsumer(
 		parentCtx = context.Background()
 	}
 
-	if !svc.consumerStarted.CompareAndSwap(false, true) {
+	svc.consumerMu.Lock()
+	defer svc.consumerMu.Unlock()
+	if err := parentCtx.Err(); err != nil {
+		return err
+	}
+	if svc.ctx == nil || svc.ctx.Err() != nil {
+		return errors.New("HTTP 访问记录内存服务未启动或已关闭")
+	}
+	if svc.consumerCancel != nil {
 		return errors.New("HTTP 访问记录内存消费者已启动")
 	}
 
 	runCtx, cancel := context.WithCancel(parentCtx)
-	svc.consumerMu.Lock()
 	svc.consumerCancel = cancel
-	svc.consumerMu.Unlock()
 
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.Workers; i++ {
@@ -57,8 +63,12 @@ func StartMemoryRecordConsumer(
 	}
 
 	go func() {
-		<-runCtx.Done()
 		wg.Wait()
+		cancel()
+		// 旧消费者全部退出后才允许新一轮启动。
+		svc.consumerMu.Lock()
+		svc.consumerCancel = nil
+		svc.consumerMu.Unlock()
 	}()
 
 	return nil

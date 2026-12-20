@@ -284,7 +284,7 @@ func TestExecuteInTx_ReplaySkipsCacheWrite(t *testing.T) {
 		t.Fatalf("应回放历史快照且业务不执行: got=%q, calls=%d", got, calls)
 	}
 	// 嵌套形态回放不应写缓存
-	if _, err := env.client.Get(ctx, "sysbiz:result:v2:biz-replay-nocache:sub-replay-nocache").Result(); err == nil {
+	if _, err := env.client.Get(ctx, env.guard.resultRedisKey(Key{BizID: "biz-replay-nocache", BizSubID: "sub-replay-nocache"})).Result(); err == nil {
 		t.Fatal("嵌套形态回放不应写缓存")
 	}
 }

@@ -167,7 +167,7 @@ func (d *DlqHandler) processOne(ctx context.Context, dlq model.SysEventOutboxDlq
 				"dlqMaxRetry", d.cfg.OutboxDlqMaxRetry,
 				"error", err)
 		}
-		if updateErr := d.dlqRepo.Update(ctx, &dlq); updateErr != nil {
+		if updateErr := d.dlqRepo.UpdateRetry(ctx, &dlq, dlq.RetryCount-1); updateErr != nil {
 			logger.Error(ctx, "[消息队列事件]DLQ 重试计数更新失败",
 				"eventId", outbox.EventID, "error", updateErr)
 		}

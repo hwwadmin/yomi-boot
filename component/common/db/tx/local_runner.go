@@ -31,6 +31,11 @@ func NewLocalRunner(root *gorm.DB) *LocalRunner {
 	return &LocalRunner{root: root}
 }
 
+// UsesRoot 判断仓储能否通过同一个根句柄获取本地事务。Session 派生句柄不共享上下文键。
+func (r *LocalRunner) UsesRoot(root *gorm.DB) bool {
+	return r != nil && root != nil && r.root == root
+}
+
 // Run 在本地事务中执行回调，回调返回 error 时自动回滚，否则自动提交。
 // ctx 已在同一数据源的事务中时为嵌套调用：复用该事务，不再新开连接，提交或回滚由最外层决定。
 func (r *LocalRunner) Run(ctx context.Context, fn func(ctx context.Context) error) error {

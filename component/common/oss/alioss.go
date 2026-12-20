@@ -79,7 +79,7 @@ func (s *aliOSSStorage) PutObject(ctx context.Context, bucket, key string, body 
 	if err != nil {
 		return "", errors.Wrap(err, "oss: AliOSS 上传对象失败")
 	}
-	return JoinURI(bucket, key)
+	return normalizedURI(bucket, key), nil
 }
 
 // GetObject 下载对象

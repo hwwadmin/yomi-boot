@@ -4,19 +4,25 @@
 package oss
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 )
 
 // JoinURI 将 bucket 与 key 拼为可入库的逻辑 URI（格式：bucket/key）。
-// key 前导 "/" 会被去掉；bucket 不得包含 "/"。
+// key 最多去掉一个前导 "/"；bucket 不得包含 "/"。
 func JoinURI(bucket, key string) (string, error) {
 	bucket, key, err := normalizeBucketKey(bucket, key)
 	if err != nil {
 		return "", err
 	}
-	return bucket + "/" + key, nil
+	return normalizedURI(bucket, key), nil
+}
+
+// normalizedURI 接收已经规范化的键。再次去掉前导 / 会指向另一个对象。
+func normalizedURI(bucket, key string) string {
+	return bucket + "/" + key
 }
 
 // ParseURI 解析逻辑 URI 为 bucket 与 key。
@@ -51,13 +57,24 @@ func normalizeBucketKey(bucket, key string) (string, string, error) {
 
 // buildObjectURL 将 public_base_url 与 uri 拼为固定访问 URL
 func buildObjectURL(publicBaseURL, uri string) (string, error) {
-	if _, _, err := ParseURI(uri); err != nil {
+	bucket, key, err := ParseURI(uri)
+	if err != nil {
 		return "", err
 	}
-	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
+	base := strings.TrimSpace(publicBaseURL)
 	if base == "" {
 		return "", errors.Wrap(ErrInvalidArgument, "oss: public_base_url 未配置")
 	}
-	uri = strings.TrimPrefix(strings.TrimSpace(uri), "/")
-	return base + "/" + uri, nil
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", errors.Wrap(ErrInvalidArgument, "oss: public_base_url 无效")
+	}
+	// 只编码对象路径，保留基址已有的转义、查询参数和键内的重复斜杠。
+	path := strings.TrimRight(u.EscapedPath(), "/") + "/" + (&url.URL{Path: normalizedURI(bucket, key)}).EscapedPath()
+	u.Path, err = url.PathUnescape(path)
+	if err != nil {
+		return "", errors.Wrap(err, "oss: 对象 URL 编码失败")
+	}
+	u.RawPath = path
+	return u.String(), nil
 }

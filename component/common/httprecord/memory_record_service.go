@@ -6,7 +6,6 @@ package httprecord
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
@@ -18,9 +17,8 @@ type MemoryHttpRecordService struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	consumerStarted atomic.Bool
-	consumerMu      sync.Mutex
-	consumerCancel  context.CancelFunc
+	consumerMu     sync.Mutex
+	consumerCancel context.CancelFunc
 }
 
 var _ HttpRecordService = (*MemoryHttpRecordService)(nil)
@@ -79,13 +77,12 @@ func (s *MemoryHttpRecordService) Close() {
 	if s == nil {
 		return
 	}
+	s.consumerMu.Lock()
+	defer s.consumerMu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
-	s.consumerMu.Lock()
-	cancel := s.consumerCancel
-	s.consumerMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if s.consumerCancel != nil {
+		s.consumerCancel()
 	}
 }

@@ -19,7 +19,11 @@ func TestAntsTrySubmitReusesIdleCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool.Start()
-	defer pool.Close()
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	for i := 0; i < 5; i++ {
 		if err := pool.TrySubmit(func(context.Context) error { return nil }); err != nil {
 			t.Fatalf("第 %d 次提交时工作池有空位，应接受任务: %v", i+1, err)
@@ -34,7 +38,11 @@ func TestAntsCanceledWaitReleasesCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool.Start()
-	defer pool.Close()
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	release := make(chan struct{})
 	defer close(release)
 	if err := pool.Submit(func(context.Context) error { <-release; return nil }); err != nil {

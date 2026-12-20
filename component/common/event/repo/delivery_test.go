@@ -81,10 +81,10 @@ func TestOutboxClaimOwnership(t *testing.T) {
 	}
 }
 
-// 先提交发送成功，再让等待行锁的回收器继续更新。
-func TestPostgresResetRechecksStatus(t *testing.T) {
+func newPostgresEventDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	port, name, done := dbtest.PostgresStartInfo(t)
-	defer done()
+	t.Cleanup(done)
 	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable", dbtest.Host, port, dbtest.PostgresUser, dbtest.PostgresPassword, name)
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
@@ -94,12 +94,26 @@ func TestPostgresResetRechecksStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	schema, err := os.ReadFile("../../../../sql/pgsql/t_sys_event.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(string(schema)); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// 先提交发送成功，再让等待行锁的回收器继续更新。
+func TestPostgresResetRechecksStatus(t *testing.T) {
+	db := newPostgresEventDB(t)
+	pool, err := db.DB()
+	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -154,4 +168,41 @@ func TestPostgresResetRechecksStatus(t *testing.T) {
 	if rows[0].Status != model.OutboxStatusSentSuccess || result.n != 0 {
 		t.Error("timeout overwrote committed success")
 	}
+}
+
+func TestPostgresInboxDlqRecovery(t *testing.T) {
+	db := newPostgresEventDB(t)
+	ctx := context.Background()
+	dlq := repo.NewInboxDlqRepo(db)
+	first := model.SysEventInboxDlq{ID: 1, ServiceName: "s", EventID: "one", Topic: "topic", Payload: "first"}
+	if err := dlq.Insert(ctx, &first); err != nil {
+		t.Fatal(err)
+	}
+	next := model.SysEventInboxDlq{ID: 1, ServiceName: "s", EventID: "two", Topic: "topic", Payload: "new"}
+	if err := dlq.Insert(ctx, &next); err == nil {
+		t.Fatal("不应吞掉无关主键冲突")
+	}
+	next.ID = 2
+	next.EventID = first.EventID
+	if err := dlq.Insert(ctx, &next); err != nil {
+		t.Fatal(err)
+	}
+	check := func(revision int64, payload string) {
+		t.Helper()
+		rows, err := dlq.Fetch(ctx, "s", 10, time.Now())
+		if err != nil || len(rows) != 1 || rows[0].ID != first.ID || rows[0].Revision != revision || rows[0].Payload != payload {
+			t.Fatalf("死信状态不符 rows=%+v err=%v", rows, err)
+		}
+	}
+	check(1, "first")
+	if err := db.Delete(&first).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := dlq.Insert(ctx, &next); err != nil {
+		t.Fatal(err)
+	}
+	if err := dlq.DeleteReplayed(ctx, first.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	check(2, "new")
 }

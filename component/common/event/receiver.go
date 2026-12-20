@@ -151,6 +151,10 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 
 		result := receiveFail
 		txErr := r.txExecutor.Run(runCtx, func(txCtx context.Context) error {
+			// 自定义执行器也必须绑定收件箱仓储的事务，禁止退回自动提交。
+			if db, ok := tx.FromContext(txCtx, r.inboxRepo.DB); !ok || db == nil {
+				return ErrTransactionMismatch
+			}
 			exists, existErr := r.inboxRepo.Exists(txCtx, r.cfg.ServiceName, evt.EventID)
 			if existErr != nil {
 				return existErr
@@ -184,7 +188,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 			logger.Error(ctx, "[消息队列事件]接收失败",
 				"eventId", evt.EventID, "topic", evt.Topic, "error", txErr)
 			// 停机/锁丢失/下游超时属于可恢复的上下文错误，不参与死信计数
-			if !trackRetries ||
+			if !trackRetries || errors.Is(txErr, ErrTransactionMismatch) ||
 				errors.Is(txErr, context.Canceled) ||
 				errors.Is(txErr, context.DeadlineExceeded) {
 				return yomikafka.ConsumeRetryManaged

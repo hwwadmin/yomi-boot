@@ -92,7 +92,7 @@ func (s *s3Storage) PutObject(ctx context.Context, bucket, key string, body io.R
 	if err != nil {
 		return "", errors.Wrap(err, "oss: S3 上传对象失败")
 	}
-	return JoinURI(bucket, key)
+	return normalizedURI(bucket, key), nil
 }
 
 // payloadSignOptions 在 HTTP 自定义端点上改为不计算正文哈希。官方 HTTPS 保持 SDK 默认。

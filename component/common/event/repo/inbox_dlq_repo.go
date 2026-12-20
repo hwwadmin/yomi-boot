@@ -25,16 +25,54 @@ func NewInboxDlqRepo(dbConn *gorm.DB) *InboxDlqRepo {
 	return &InboxDlqRepo{DB: dbConn}
 }
 
-// Insert 插入收件箱死信记录；同一事件保留首条内容并递增版本，令在途重投的删除条件失效
+// Insert 同一事件保留首条内容并递增版本，已软删除的记录按本次失败恢复。
+// MySQL 的 ON DUPLICATE KEY 不区分主键和业务唯一键。按业务键锁定后再写，
+// 首次插入发生其他冲突时返回错误，交由消费者重试，不确认未落库的消息。
 func (r *InboxDlqRepo) Insert(ctx context.Context, row *model.SysEventInboxDlq) error {
-	if err := tx.Exec(ctx, r.DB).
-		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "service_name"}, {Name: "event_id"}},
-			DoUpdates: clause.Assignments(map[string]any{
-				"revision": gorm.Expr("t_sys_event_inbox_dlq.revision + 1"),
-			}),
-		}).
-		Create(row).Error; err != nil {
+	err := tx.Exec(ctx, r.DB).Transaction(func(db *gorm.DB) error {
+		var current model.SysEventInboxDlq
+		found := db.Unscoped().Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id", "service_name", "event_id", "delete_time").
+			Where("service_name = ? AND event_id = ?", row.ServiceName, row.EventID).
+			Limit(1).Find(&current)
+		if found.Error != nil {
+			return found.Error
+		}
+		if found.RowsAffected == 0 {
+			created := db.Create(row)
+			if created.Error != nil {
+				return created.Error
+			}
+			if created.RowsAffected != 1 {
+				return errors.New("未成功写入收件箱死信")
+			}
+			return nil
+		}
+		if current.ServiceName != row.ServiceName || current.EventID != row.EventID {
+			return errors.New("死信键不完全匹配，请检查 t_sys_event_inbox_dlq 的排序规则")
+		}
+
+		changes := map[string]any{"revision": gorm.Expr("revision + 1")}
+		if current.DeleteTime.Valid {
+			changes["delete_time"] = nil
+			changes["delete_by"] = nil
+			changes["topic"] = row.Topic
+			changes["payload"] = row.Payload
+			changes["error_msg"] = row.ErrorMsg
+			changes["retry_count"] = row.RetryCount
+			changes["retry_last_time"] = row.RetryLastTime
+			changes["retry_after_time"] = row.RetryAfterTime
+		}
+		updated := db.Unscoped().Model(&model.SysEventInboxDlq{}).Where("id = ?", current.ID).Updates(changes)
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected != 1 {
+			return errors.New("未成功更新收件箱死信")
+		}
+		return nil
+	})
+	if err != nil {
 		return errors.Wrap(err, "插入收件箱死信记录失败")
 	}
 	return nil

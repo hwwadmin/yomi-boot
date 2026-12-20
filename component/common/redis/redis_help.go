@@ -115,6 +115,14 @@ func (h *RedisHelper) commandContext(ctx context.Context) (context.Context, cont
 	return appctx.WithTimeout(ctx, timeout)
 }
 
+// Redis 的最小过期精度是毫秒，正值不能退化为永久保存。
+func redisTTL(ttl time.Duration) time.Duration {
+	if ttl > 0 && ttl < time.Millisecond {
+		return time.Millisecond
+	}
+	return ttl
+}
+
 // OpsStr4Set 写入 Redis String 值，并按需设置过期时间；TTL 小于 0 时返回错误
 func (h *RedisHelper) OpsStr4Set(ctx context.Context, key string, value string, ttl time.Duration) error {
 	if ttl < 0 {
@@ -124,7 +132,7 @@ func (h *RedisHelper) OpsStr4Set(ctx context.Context, key string, value string, 
 	ctx, cancel := h.commandContext(ctx)
 	defer cancel()
 
-	if err := h.client.Set(ctx, key, value, ttl).Err(); err != nil {
+	if err := h.client.Set(ctx, key, value, redisTTL(ttl)).Err(); err != nil {
 		return errors.Wrap(err, "写入 Redis String 失败")
 	}
 
@@ -200,7 +208,7 @@ func (h *RedisHelper) OpsHash4Set(ctx context.Context, key string, fields map[st
 	}
 
 	args := make([]any, 0, 1+len(fields)*2)
-	args = append(args, ttl.Milliseconds())
+	args = append(args, redisTTL(ttl).Milliseconds())
 	for field, value := range fields {
 		args = append(args, field, value)
 	}
@@ -288,7 +296,7 @@ func (h *RedisHelper) OpsKey4Expire(ctx context.Context, key string, ttl time.Du
 	ctx, cancel := h.commandContext(ctx)
 	defer cancel()
 
-	applied, err = h.client.Expire(ctx, key, ttl).Result()
+	applied, err = h.client.PExpire(ctx, key, redisTTL(ttl)).Result()
 	if err != nil {
 		return false, errors.Wrap(err, "设置 Redis Key 过期时间失败")
 	}

@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 )
@@ -16,6 +18,8 @@ type Section interface {
 
 // Registry 配置段注册表
 type Registry struct {
+	loadMu   sync.Mutex
+	defaults []reflect.Value
 	sections []Section
 	index    map[string]Section
 }
@@ -46,9 +50,11 @@ func (r *Registry) Register(sections ...Section) *Registry {
 		if _, exists := r.index[key]; exists {
 			panic(errors.Newf("配置段 key 重复注册: %s", key))
 		}
-		if s.Target() == nil {
-			panic(errors.Newf("配置段 target 不能为空: %s", key))
+		target := reflect.ValueOf(s.Target())
+		if !target.IsValid() || target.Kind() != reflect.Pointer || target.IsNil() {
+			panic(errors.Newf("配置段 target 应为非空指针: %s", key))
 		}
+		r.defaults = append(r.defaults, cloneSetting(target))
 		r.sections = append(r.sections, s)
 		r.index[key] = s
 	}
@@ -78,7 +84,7 @@ func (r *Registry) Has(key string) bool {
 
 // Config 已绑定的配置
 type Config struct {
-	sections map[string]Section
+	sections map[string]any
 	order    []string
 }
 
@@ -111,7 +117,7 @@ func MustSection[T any](c *Config, key string) *T {
 	if !ok {
 		panic(errors.Newf("配置段不存在: %s", normalized))
 	}
-	typed, ok := s.Target().(*T)
+	typed, ok := s.(*T)
 	if !ok || typed == nil {
 		panic(errors.Newf("配置段类型不匹配: %s", normalized))
 	}
@@ -153,6 +159,13 @@ func (s *typedSection[T]) Validate(cfg *Config) error {
 		return nil
 	}
 	return s.validate(s.target, cfg)
+}
+
+// validateCandidate 使用本轮配置段，校验函数可以通过 cfg 读取其他段的候选值。
+func (s *typedSection[T]) validateCandidate(cfg *Config) error {
+	candidate := *s
+	candidate.target = MustSection[T](cfg, s.key)
+	return candidate.Validate(cfg)
 }
 
 // formatUnknownRootKeys 格式化未注册根 key 错误信息

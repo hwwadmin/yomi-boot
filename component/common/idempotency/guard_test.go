@@ -86,7 +86,7 @@ func TestExecute_FirstCallRunsBusinessAndReplayHitsCache(t *testing.T) {
 		t.Fatalf("幂等记录应已完成, status=%d", row.Status)
 	}
 	// 回写缓存必须与 DB 快照字节一致
-	payload, err := env.client.Get(ctx, resultRedisKey(testKey("k1"))).Result()
+	payload, err := env.client.Get(ctx, env.guard.resultRedisKey(testKey("k1"))).Result()
 	if err != nil {
 		t.Fatalf("结果缓存未回写: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestExecute_ReplayReturnsHistoryFromDBAfterCacheLost(t *testing.T) {
 		t.Fatalf("不应产生重复幂等记录, count=%d", count)
 	}
 	// 自愈断言：回放后缓存已重建
-	if _, err := env.client.Get(ctx, resultRedisKey(testKey("k2"))).Result(); err != nil {
+	if _, err := env.client.Get(ctx, env.guard.resultRedisKey(testKey("k2"))).Result(); err != nil {
 		t.Fatalf("回放后应回写缓存自愈: %v", err)
 	}
 }
@@ -297,7 +297,7 @@ func TestExecute_RejectsNestedTx(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("不应产生幂等记录, count=%d", count)
 	}
-	if _, err := env.client.Get(ctx, resultRedisKey(testKey("k7"))).Result(); !errors.Is(err, redis.Nil) {
+	if _, err := env.client.Get(ctx, env.guard.resultRedisKey(testKey("k7"))).Result(); !errors.Is(err, redis.Nil) {
 		t.Fatalf("不应写结果缓存, err=%v", err)
 	}
 }
@@ -334,7 +334,7 @@ func TestExecuteInTx_CommitsWithOuterTxAndNoCache(t *testing.T) {
 	if row.Status != StatusCompleted {
 		t.Fatalf("幂等记录应随外层事务提交且已完成, status=%d", row.Status)
 	}
-	if _, err := env.client.Get(ctx, resultRedisKey(testKey("k8"))).Result(); !errors.Is(err, redis.Nil) {
+	if _, err := env.client.Get(ctx, env.guard.resultRedisKey(testKey("k8"))).Result(); !errors.Is(err, redis.Nil) {
 		t.Fatalf("嵌套形态不应写结果缓存, err=%v", err)
 	}
 
@@ -343,7 +343,7 @@ func TestExecuteInTx_CommitsWithOuterTxAndNoCache(t *testing.T) {
 	if err != nil || got != "nested-result" || calls != 1 {
 		t.Fatalf("后续回放结果不符: got=%q, calls=%d, err=%v", got, calls, err)
 	}
-	if _, err := env.client.Get(ctx, resultRedisKey(testKey("k8"))).Result(); err != nil {
+	if _, err := env.client.Get(ctx, env.guard.resultRedisKey(testKey("k8"))).Result(); err != nil {
 		t.Fatalf("回放后应自愈缓存: %v", err)
 	}
 }
@@ -378,7 +378,7 @@ func TestExecuteInTx_OuterRollbackDropsRecord(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("幂等记录应随外层回滚消失, count=%d", count)
 	}
-	if _, err := env.client.Get(ctx, resultRedisKey(testKey("k9"))).Result(); !errors.Is(err, redis.Nil) {
+	if _, err := env.client.Get(ctx, env.guard.resultRedisKey(testKey("k9"))).Result(); !errors.Is(err, redis.Nil) {
 		t.Fatalf("嵌套形态不应写结果缓存, err=%v", err)
 	}
 

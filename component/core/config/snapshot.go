@@ -1,0 +1,79 @@
+package config
+
+import "reflect"
+
+// cloneSetting 复制 YAML 配置树中的可写字段，避免解码器重用上次的指针、容器和默认值。
+// time.Time 等含私有字段的值类型先整体复制，私有字段不参与配置绑定。
+func cloneSetting(v reflect.Value) reflect.Value {
+	return copySetting(v, make(map[settingRef]reflect.Value))
+}
+
+// 保留默认值中的共享引用，防止循环指针造成无限递归。
+type settingRef struct {
+	typ    reflect.Type
+	ptr    uintptr
+	length int
+}
+
+func copySetting(v reflect.Value, seen map[settingRef]reflect.Value) reflect.Value {
+	var ref settingRef
+	switch v.Kind() {
+	case reflect.Interface:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		ref = settingRef{typ: v.Type(), ptr: v.Pointer()}
+		if v.Kind() == reflect.Slice {
+			ref.length = v.Len()
+		}
+		if out, ok := seen[ref]; ok {
+			return out
+		}
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		out := reflect.New(v.Type().Elem())
+		seen[ref] = out
+		out.Elem().Set(copySetting(v.Elem(), seen))
+		return out
+	case reflect.Interface:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(copySetting(v.Elem(), seen))
+		return out
+	case reflect.Map:
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		seen[ref] = out
+		it := v.MapRange()
+		for it.Next() {
+			out.SetMapIndex(it.Key(), copySetting(it.Value(), seen))
+		}
+		return out
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := 0; i < v.NumField(); i++ {
+			if out.Field(i).CanSet() {
+				out.Field(i).Set(copySetting(v.Field(i), seen))
+			}
+		}
+		return out
+	case reflect.Slice, reflect.Array:
+		var out reflect.Value
+		if v.Kind() == reflect.Slice {
+			out = reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+			seen[ref] = out
+		} else {
+			out = reflect.New(v.Type()).Elem()
+		}
+		for i := 0; i < v.Len(); i++ {
+			out.Index(i).Set(copySetting(v.Index(i), seen))
+		}
+		return out
+	default:
+		return v
+	}
+}

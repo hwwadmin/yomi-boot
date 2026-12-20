@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
+	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
@@ -28,7 +29,7 @@ func TestReceiverWrapHandlerGuardBranches(t *testing.T) {
 	receiver := NewReceiver(
 		inboxRepo,
 		repo.NewInboxDlqRepo(gormDB),
-		passthroughExecutor{},
+		tx.NewLocalRunner(gormDB),
 		newTestLockFactory(t),
 		newTestRedisService(t),
 		cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 3},
@@ -89,7 +90,7 @@ func TestReceiverWrapHandlerGuardBranches(t *testing.T) {
 		receiver := NewReceiver(
 			inboxRepo,
 			repo.NewInboxDlqRepo(gormDB),
-			passthroughExecutor{},
+			tx.NewLocalRunner(gormDB),
 			factory,
 			newTestRedisService(t),
 			cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 3},
@@ -134,7 +135,7 @@ func TestReceiverWrapHandlerGuardBranches(t *testing.T) {
 		receiver := NewReceiver(
 			inboxRepo,
 			repo.NewInboxDlqRepo(gormDB),
-			passthroughExecutor{},
+			tx.NewLocalRunner(gormDB),
 			factory,
 			nil,
 			cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 3},

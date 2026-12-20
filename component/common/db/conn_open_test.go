@@ -316,7 +316,11 @@ func TestOpenHandshakeDeadline(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer listener.Close()
+			defer func() {
+				if err := listener.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			port := listener.Addr().(*net.TCPAddr).Port
 			cfg := mockMySQLConfig(port, "test", nil)
 			if typ == enums.Postgres {

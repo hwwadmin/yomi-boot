@@ -117,10 +117,9 @@ func TestMemoryWorker_CanceledCtxAndNilRecord(t *testing.T) {
 	if err := StartMemoryRecordConsumer(parent, svc, MemoryRecordConsumerConfig{Workers: 1}, func(context.Context, *HttpRecord) RecordHandleResult {
 		t.Fatal("已取消的上下文不应消费记录")
 		return HandleOK()
-	}); err != nil {
-		t.Fatal(err)
+	}); err != context.Canceled {
+		t.Fatalf("取消后启动错误 = %v", err)
 	}
-	time.Sleep(20 * time.Millisecond)
 
 	live := NewMemoryHttpRecordService(1)
 	t.Cleanup(live.Close)
@@ -144,4 +143,63 @@ func TestMemoryHandle_RecoversClosedQueue(t *testing.T) {
 func TestMemoryClose_NilReceiver(t *testing.T) {
 	var svc *MemoryHttpRecordService
 	svc.Close()
+}
+
+func TestMemoryConsumerCanRestartUntilServiceCloses(t *testing.T) {
+	svc := NewMemoryHttpRecordService(4)
+	defer svc.Close()
+	cfg := MemoryRecordConsumerConfig{Workers: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	if err := StartMemoryRecordConsumer(ctx, svc, cfg, func(context.Context, *HttpRecord) RecordHandleResult {
+		close(started)
+		<-release
+		return HandleOK()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.Handle(ctx, &HttpRecord{})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("消费者未启动")
+	}
+	cancel()
+	delivered := make(chan struct{}, 1)
+	start := func() error {
+		return StartMemoryRecordConsumer(context.Background(), svc, cfg, func(context.Context, *HttpRecord) RecordHandleResult {
+			delivered <- struct{}{}
+			return HandleOK()
+		})
+	}
+	if err := start(); err == nil {
+		t.Error("旧处理器未退出时不应重启")
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := start(); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	svc.Handle(context.Background(), &HttpRecord{})
+	select {
+	case <-delivered:
+	case <-time.After(time.Second):
+		t.Fatal("重启后未收到记录")
+	}
+	svc.Close()
+	if err := start(); err == nil {
+		t.Fatal("关闭后不允许重新启动")
+	}
+	closed := NewMemoryHttpRecordService(1)
+	closed.Close()
+	if err := StartMemoryRecordConsumer(context.Background(), closed, cfg, func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() }); err == nil {
+		t.Fatal("已关闭的服务不能启动消费者")
+	}
 }

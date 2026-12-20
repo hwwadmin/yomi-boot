@@ -54,10 +54,26 @@ func (r *OutboxDlqRepo) Fetch(ctx context.Context, serviceName string, size int,
 	return rows, nil
 }
 
-// Update 全量更新死信记录
+// Update 只更新仍然存在的死信，避免 Save 把已成功清理的记录重新插入。
 func (r *OutboxDlqRepo) Update(ctx context.Context, row *model.SysEventOutboxDlq) error {
-	if err := tx.Exec(ctx, r.DB).Save(row).Error; err != nil {
+	if err := tx.Exec(ctx, r.DB).Model(row).Select("*").Omit("id").Updates(row).Error; err != nil {
 		return errors.Wrap(err, "更新发件箱死信记录失败")
+	}
+	return nil
+}
+
+// UpdateRetry 只回写当前轮次，已经被重置或清理的任务不再更新。
+func (r *OutboxDlqRepo) UpdateRetry(ctx context.Context, row *model.SysEventOutboxDlq, previous int) error {
+	err := tx.Exec(ctx, r.DB).Model(&model.SysEventOutboxDlq{}).
+		Where("id = ? AND retry_count = ?", row.ID, previous).
+		Updates(map[string]any{
+			"retry_count":      row.RetryCount,
+			"retry_last_time":  row.RetryLastTime,
+			"retry_after_time": row.RetryAfterTime,
+			"error_msg":        row.ErrorMsg,
+		}).Error
+	if err != nil {
+		return errors.Wrap(err, "更新发件箱死信重试状态失败")
 	}
 	return nil
 }

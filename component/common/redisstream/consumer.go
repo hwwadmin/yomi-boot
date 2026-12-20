@@ -274,6 +274,9 @@ func (m *ConsumerManager) resolveGroupConfig(cfg GroupConfig) (resolvedGroupConf
 	if deadStream == "" {
 		deadStream = stream + "_dead"
 	}
+	if deadStream == stream {
+		return resolvedGroupConfig{}, errors.New("redisstream: 死信流不能与原流相同")
+	}
 
 	return resolvedGroupConfig{
 		logicalStream: stream,
@@ -477,7 +480,15 @@ func (c *consumer) processMessages(
 			ID:     msg.ID,
 			Values: stringifyValues(msg.Values),
 		}
+		// 等待另一条消息的处理锁期间也可能收到 Stop，不能启动新的业务调用。
+		if ctx.Err() != nil {
+			break
+		}
 		processMu.Lock()
+		if ctx.Err() != nil {
+			processMu.Unlock()
+			break
+		}
 		result := invokeHandler(ctx, handler, entry)
 		processMu.Unlock()
 
@@ -489,7 +500,25 @@ func (c *consumer) processMessages(
 			ackIDs = append(ackIDs, entry.ID)
 		}
 	}
-	return c.ackWithRetry(ctx, ackIDs...)
+	if len(ackIDs) == 0 {
+		return ctx.Err()
+	}
+	// 只确认已经处理完成的条目。停止时为最后一批 XACK 提供独立的有界收尾时间。
+	if ctx.Err() == nil {
+		if err := c.ackWithRetry(ctx, ackIDs...); err == nil || ctx.Err() == nil {
+			return err
+		}
+	}
+	grace := time.Second
+	if c.runtime.StopTimeout > 0 && c.runtime.StopTimeout < grace {
+		grace = c.runtime.StopTimeout
+	}
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
+	defer cancel()
+	if err := c.ackWithRetry(ackCtx, ackIDs...); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // finalizeHandleResult 按 Handler 返回值做非 XACK 收尾，返回是否应纳入本批确认

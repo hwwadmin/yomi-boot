@@ -32,9 +32,9 @@ import (
 )
 
 const (
-	defaultCacheTTL          = 5 * time.Minute     // defaultCacheTTL 是幂等结果在 Redis 中的默认过期时间
-	resultKeyPrefix          = "sysbiz:result:v2:" // resultKeyPrefix 是结果缓存 Key 前缀
-	idempotencyLockKeyPrefix = "idempotency:lock:" // idempotencyLockKeyPrefix 是幂等分布式锁 Key 前缀
+	defaultCacheTTL          = 5 * time.Minute        // defaultCacheTTL 是幂等结果在 Redis 中的默认过期时间
+	resultKeyPrefix          = "sysbiz:result:v3:"    // resultKeyPrefix 是结果缓存 Key 前缀
+	idempotencyLockKeyPrefix = "idempotency:lock:v3:" // idempotencyLockKeyPrefix 是幂等分布式锁 Key 前缀
 	// claimMaxAttempts 是处理权抢占的总尝试次数上限：冲突且反查无记录时重抢一次，
 	// 吸收「冲突的抢占行刚被回滚」的时序（嵌套形态下真实可见）
 	claimMaxAttempts = 2
@@ -42,6 +42,7 @@ const (
 
 // Guard 业务幂等守卫
 type Guard struct {
+	namespace       string // 同一业务库的所有实例必须使用相同的命名空间
 	repo            *Repository
 	idGenerator     snowflake.Generator
 	redisService    yomiredis.RedisService
@@ -56,6 +57,18 @@ func NewGuard(
 	redisService yomiredis.RedisService,
 	distLockFactory distlock.DistLockFactory,
 ) *Guard {
+	return NewGuardWithNamespace(repo, idGenerator, redisService, distLockFactory, "")
+}
+
+// NewGuardWithNamespace 可为共享 Redis 的业务域指定稳定的独立名称。
+// 空字符串按数据源自动推导。多个连接地址指向同一业务库时应显式指定同一名称。
+func NewGuardWithNamespace(
+	repo *Repository,
+	idGenerator snowflake.Generator,
+	redisService yomiredis.RedisService,
+	distLockFactory distlock.DistLockFactory,
+	namespace string,
+) *Guard {
 	if repo == nil {
 		panic("idempotency: NewGuard repo 不能为 nil")
 	}
@@ -69,6 +82,7 @@ func NewGuard(
 		panic("idempotency: NewGuard distLockFactory 不能为 nil")
 	}
 	return &Guard{
+		namespace:       guardNamespace(repo.DB, namespace),
 		repo:            repo,
 		idGenerator:     idGenerator,
 		redisService:    redisService,
@@ -159,7 +173,7 @@ func execute[T any](
 		return zero, errors.Sentinel(ErrKeyInvalid)
 	}
 
-	rk := resultRedisKey(key)
+	rk := g.resultRedisKey(key)
 
 	// Step 1: 无锁快路径，命中结果缓存直接返回
 	if result, found, err := loadFromRedis[T](g, ctx, rk); err != nil {
@@ -169,7 +183,7 @@ func execute[T any](
 	}
 
 	// Step 2: 缓存未命中，按幂等键获取分布式锁并启用看门狗续期
-	lock := g.distLockFactory.GetLock(lockRedisKey(key), distlock.WithWatchdog(true))
+	lock := g.distLockFactory.GetLock(g.lockRedisKey(key), distlock.WithWatchdog(true))
 
 	var result T
 	// committed 表示结果已经落定：命中已提交的缓存/快照，或最外层事务已提交。
@@ -322,6 +336,9 @@ func findCompletedSnapshot[T any](g *Guard, ctx context.Context, key Key) (*snap
 // found 为 false 表示 Key 不存在，err 非 nil 表示 Redis 读写失败
 func loadFromRedis[T any](g *Guard, ctx context.Context, rk string) (T, bool, error) {
 	var zero T
+	if rk == "" {
+		return zero, false, nil
+	}
 	payload, exists, err := g.redisService.OpsStr4Get(ctx, rk)
 	if err != nil {
 		return zero, false, err
@@ -362,19 +379,25 @@ func isOnlyLockLost(err error) bool {
 // writeCache 将响应快照字节写入结果缓存；失败仅告警——缓存只是快路径，
 // 后续重复请求会回源 DB 自愈，不允许影响业务结果
 func writeCache(g *Guard, ctx context.Context, rk string, data []byte) {
+	if rk == "" {
+		return
+	}
 	if err := g.redisService.OpsStr4Set(ctx, rk, string(data), defaultCacheTTL); err != nil {
 		logger.Warn(ctx, "[幂等]结果缓存写入失败，后续重复请求将回源 DB", "redisKey", rk, "error", err)
 	}
 }
 
 // resultRedisKey 生成结果缓存 Redis Key
-func resultRedisKey(key Key) string {
-	return resultKeyPrefix + key.BizID + ":" + key.BizSubID
+func (g *Guard) resultRedisKey(key Key) string {
+	if g.namespace == "" {
+		return ""
+	}
+	return resultKeyPrefix + g.namespace + ":" + key.BizID + ":" + key.BizSubID
 }
 
 // lockRedisKey 生成幂等分布式锁 Redis Key
-func lockRedisKey(key Key) string {
-	return idempotencyLockKeyPrefix + key.BizID + ":" + key.BizSubID
+func (g *Guard) lockRedisKey(key Key) string {
+	return idempotencyLockKeyPrefix + g.namespace + ":" + key.BizID + ":" + key.BizSubID
 }
 
 // unmarshalResult 将 JSON 字节反序列化为 T，空数据返回 T 的零值

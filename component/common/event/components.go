@@ -69,6 +69,9 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 	if deps.TxExecutor == nil {
 		return nil, errors.New("event: 事务执行器未初始化")
 	}
+	if local, ok := deps.TxExecutor.(*tx.LocalRunner); ok && !local.UsesRoot(deps.DB) {
+		return nil, ErrTransactionMismatch
+	}
 	if deps.IDGenerator == nil {
 		return nil, errors.New("event: ID 生成器未初始化")
 	}

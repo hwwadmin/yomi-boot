@@ -378,7 +378,7 @@ func quoteIdent(name string) string {
 // asPointer 保证 GORM Create 收到指针。传入指针或切片指针时原样返回。
 func asPointer(v any) any {
 	rv := reflect.ValueOf(v)
-	if !rv.IsValid() || rv.Kind() == reflect.Ptr {
+	if !rv.IsValid() || rv.Kind() == reflect.Pointer {
 		return v
 	}
 	ptr := reflect.New(rv.Type())

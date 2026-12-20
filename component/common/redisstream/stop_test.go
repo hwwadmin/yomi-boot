@@ -2,6 +2,7 @@ package redisstream
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,7 +13,11 @@ func TestStopReservesIDUntilExit(t *testing.T) {
 	client, done := redistest.NewClient(t)
 	defer done()
 	m := NewConsumerManager(client, toRuntimeConfig(Config{BlockMS: 50, StopTimeoutMS: 1000}))
-	defer m.Close()
+	defer func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cfg := GroupConfig{Stream: "a", Group: "g", Consumer: "c", Start: "0"}
@@ -37,7 +42,12 @@ func TestStopReservesIDUntilExit(t *testing.T) {
 		close(finish)
 		t.Fatal("未进入消息处理函数")
 	}
-	go func() { m.Stop("foo"); close(stopped) }()
+	go func() {
+		if err := m.Stop("foo"); err != nil {
+			t.Error(err)
+		}
+		close(stopped)
+	}()
 	select {
 	case <-oldCanceled:
 	case <-ctx.Done():
@@ -52,5 +62,68 @@ func TestStopReservesIDUntilExit(t *testing.T) {
 	<-stopped
 	if err := m.Start(ctx, "foo", cfg, handler); err != nil {
 		t.Fatalf("旧消费者退出后应允许重新启动: %v", err)
+	}
+}
+
+func TestRejectSourceAsDeadStream(t *testing.T) {
+	m := &ConsumerManager{runtime: toRuntimeConfig(Config{KeyPrefix: "test:"})}
+	cfg := GroupConfig{Stream: "work", DeadStream: " work ", Group: "g", Consumer: "c"}
+	if _, err := m.resolveGroupConfig(cfg); err == nil {
+		t.Fatal("不允许死信消息写回原流")
+	}
+	cfg.DeadStream = ""
+	resolved, err := m.resolveGroupConfig(cfg)
+	if err != nil || resolved.deadStreamKey != "test:work_dead" {
+		t.Fatalf("默认死信流异常: %v, %v", resolved, err)
+	}
+}
+
+func TestStopAcknowledgesOnlyCompletedEntries(t *testing.T) {
+	client, done := redistest.NewClient(t)
+	defer done()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m := NewConsumerManager(client, toRuntimeConfig(Config{BlockMS: 50}))
+	defer func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	pub := NewPublisher(client, RuntimeConfig{})
+	for i := 0; i < 4; i++ {
+		if _, err := pub.AddBytes(ctx, "batch", []byte("record")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls, canceled atomic.Int32
+	first := make(chan struct{})
+	err := m.Start(ctx, "b", GroupConfig{Stream: "batch", Consumer: "c", Group: "g", Start: "0", Count: 4}, func(c context.Context, e Entry) HandleResult {
+		if c.Err() != nil {
+			canceled.Add(1)
+		}
+		if calls.Add(1) == 1 {
+			close(first)
+			<-c.Done()
+		}
+		return HandleAck
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := m.Stop("b"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := client.XPending(ctx, "batch", "g").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("calls=%d handler entered after cancel=%d pending=%d", calls.Load(), canceled.Load(), p.Count)
+	if canceled.Load() > 0 || calls.Load() != 1 || p.Count != 3 {
+		t.Error("invoked fresh handlers after stop")
 	}
 }

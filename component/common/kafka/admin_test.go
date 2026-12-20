@@ -84,8 +84,20 @@ func TestAdminCreateDescribeDeleteTopic(t *testing.T) {
 	if err := admin.DeleteTopic(ctx, topic); err != nil {
 		t.Fatalf("DeleteTopic: %v", err)
 	}
-	if _, err := admin.DescribeTopic(ctx, topic); !errors.Is(err, kafka.ErrTopicNotFound) {
-		t.Fatalf("删除后 DescribeTopic error = %v, want ErrTopicNotFound", err)
+	// 删除请求成功后，broker 的元数据可能短暂保留旧主题。只允许在原超时内等待其消失。
+	for {
+		_, err := admin.DescribeTopic(ctx, topic)
+		if errors.Is(err, kafka.ErrTopicNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("删除后 DescribeTopic error = %v, want ErrTopicNotFound", err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("删除后仍可查询到主题 %q: %v", topic, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	if err := admin.DeleteTopic(ctx, topic); !errors.Is(err, kafka.ErrTopicNotFound) {
 		t.Fatalf("重复删除 DeleteTopic error = %v, want ErrTopicNotFound", err)
