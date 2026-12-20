@@ -21,6 +21,8 @@ Go 基础设施库（能力库 + 插件生命周期），不含业务规则。
 
 > 分布式能力见 [yomi-boot-cloud](https://github.com/hwwadmin/yomi-boot-cloud)。
 
+已有幂等表或事件表的项目升级前，请查看[数据库迁移与调用方变更](sql/UPGRADE.md)。
+
 ## 快速启动
 
 业务入口可直接使用根包 `boot` 完成基础设施初始化、路由装配、HTTP 服务构建与优雅停机：

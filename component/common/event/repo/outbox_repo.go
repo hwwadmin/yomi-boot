@@ -12,6 +12,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -39,7 +40,7 @@ LIMIT ?`
 // resetFetchedTimeoutMySQL 在库内把已超时的 FETCHED 改回 PENDING。按取走时间从早到晚，单轮不超过上限。
 const resetFetchedTimeoutMySQL = `
 UPDATE t_sys_event_outbox
-SET status = ?, fetch_time = NULL
+SET status = ?, fetch_time = NULL, fetch_token = ''
 WHERE service_name = ?
   AND status = ?
   AND fetch_time < ?
@@ -50,7 +51,7 @@ LIMIT ?`
 // resetFetchedTimeoutPostgres 与 MySQL 同一语义。PostgreSQL 没有 UPDATE ... LIMIT，上限放在子查询里，主键不回到程序。
 const resetFetchedTimeoutPostgres = `
 UPDATE t_sys_event_outbox
-SET status = ?, fetch_time = NULL
+SET status = ?, fetch_time = NULL, fetch_token = ''
 WHERE id IN (
     SELECT id FROM (
         SELECT id
@@ -62,7 +63,7 @@ WHERE id IN (
         ORDER BY fetch_time ASC
         LIMIT ?
     ) AS picked
-)`
+) AND status = ? AND fetch_time < ? AND delete_time IS NULL`
 
 // OutboxRepo 发件箱仓储
 type OutboxRepo struct {
@@ -107,21 +108,19 @@ func (r *OutboxRepo) ResetFetchedTimeout(ctx context.Context, serviceName string
 	if err != nil {
 		return 0, err
 	}
-	result := tx.Exec(ctx, r.DB).Exec(
-		statement,
-		model.OutboxStatusPending,
-		serviceName,
-		model.OutboxStatusFetched,
-		timeoutBefore,
-		limit,
-	)
+	args := []any{model.OutboxStatusPending, serviceName, model.OutboxStatusFetched, timeoutBefore, limit}
+	if enums.DbType(r.DB.Name()) == enums.Postgres {
+		// 等待行锁后，候选 ID 可能已发送成功或被重新抓取，外层也须按最新行判断。
+		args = append(args, model.OutboxStatusFetched, timeoutBefore)
+	}
+	result := tx.Exec(ctx, r.DB).Exec(statement, args...)
 	if result.Error != nil {
 		return 0, errors.Wrap(result.Error, "重置 FETCHED 超时发件箱事件失败")
 	}
 	return result.RowsAffected, nil
 }
 
-// resetFetchedTimeoutSQL 按数据库方言返回超时回收语句。占位符顺序两边一致。
+// resetFetchedTimeoutSQL 按数据库方言返回超时回收语句。PostgreSQL 的外层条件需额外传入状态和时间。
 func resetFetchedTimeoutSQL(dialector string) (string, error) {
 	switch enums.DbType(dialector) {
 	case enums.MySQL:
@@ -159,40 +158,41 @@ func (r *OutboxRepo) UpdateBatch(ctx context.Context, rows []model.SysEventOutbo
 	return nil
 }
 
-// MarkFetchedBatch 仅将仍为 PENDING 的记录批量标记为 FETCHED，返回实际更新成功的 ID
-func (r *OutboxRepo) MarkFetchedBatch(ctx context.Context, ids []int64, fetchTime time.Time) ([]int64, error) {
+// MarkFetchedBatch 仅抢占 PENDING 行，返回本次实际认领的 ID 和回写时必传的批次标识。
+// fetch_time 在不同数据库的时间精度不同，不能用作批次标识。
+func (r *OutboxRepo) MarkFetchedBatch(ctx context.Context, ids []int64, fetchTime time.Time) ([]int64, string, error) {
 	if len(ids) == 0 {
-		return nil, nil
+		return nil, "", nil
 	}
-	result := tx.Exec(ctx, r.DB).
-		Model(&model.SysEventOutbox{}).
+	token := uuid.NewString()
+	result := tx.Exec(ctx, r.DB).Model(&model.SysEventOutbox{}).
 		Where("id IN ? AND status = ?", ids, model.OutboxStatusPending).
-		Updates(map[string]any{
-			"status":     model.OutboxStatusFetched,
-			"fetch_time": fetchTime,
-		})
+		Updates(map[string]any{"status": model.OutboxStatusFetched, "fetch_time": fetchTime, "fetch_token": token})
 	if result.Error != nil {
-		return nil, errors.Wrap(result.Error, "批量标记发件箱事件为已抓取失败")
+		return nil, "", errors.Wrap(result.Error, "批量标记发件箱事件为已抓取失败")
+	}
+	if result.RowsAffected == 0 {
+		return nil, "", nil
 	}
 	if result.RowsAffected == int64(len(ids)) {
-		return ids, nil
+		return ids, token, nil
 	}
-
 	var fetchedIDs []int64
-	if err := tx.Exec(ctx, r.DB).
-		Model(&model.SysEventOutbox{}).
-		Where("id IN ? AND status = ?", ids, model.OutboxStatusFetched).
-		Pluck("id", &fetchedIDs).Error; err != nil {
-		return nil, errors.Wrap(err, "查询已标记发件箱事件失败")
+	if err := r.claimed(ctx, token).Where("id IN ?", ids).Pluck("id", &fetchedIDs).Error; err != nil {
+		return nil, "", errors.Wrap(err, "查询已标记发件箱事件失败")
 	}
-	return fetchedIDs, nil
+	return fetchedIDs, token, nil
 }
 
-// MarkSentSuccess 仅将仍为 FETCHED 的记录标记为发送成功，返回是否实际更新
-func (r *OutboxRepo) MarkSentSuccess(ctx context.Context, id int64, sentTime time.Time) (bool, error) {
-	result := tx.Exec(ctx, r.DB).
-		Model(&model.SysEventOutbox{}).
-		Where("id = ? AND status = ?", id, model.OutboxStatusFetched).
+// claimed 在同一条更新语句中校验状态与认领标识，防止超时回收后的旧任务跨批次回写。
+func (r *OutboxRepo) claimed(ctx context.Context, token string) *gorm.DB {
+	return tx.Exec(ctx, r.DB).Model(&model.SysEventOutbox{}).
+		Where("status = ? AND fetch_token = ?", model.OutboxStatusFetched, token)
+}
+
+// MarkSentSuccess 仅将本轮认领且仍为 FETCHED 的记录标记为发送成功，返回是否实际更新
+func (r *OutboxRepo) MarkSentSuccess(ctx context.Context, id int64, sentTime time.Time, token string) (bool, error) {
+	result := r.claimed(ctx, token).Where("id = ?", id).
 		Updates(map[string]any{
 			"status":    model.OutboxStatusSentSuccess,
 			"sent_time": sentTime,
@@ -203,11 +203,9 @@ func (r *OutboxRepo) MarkSentSuccess(ctx context.Context, id int64, sentTime tim
 	return result.RowsAffected > 0, nil
 }
 
-// MarkSentFail 仅将仍为 FETCHED 的记录标记为发送失败，返回是否实际更新
-func (r *OutboxRepo) MarkSentFail(ctx context.Context, id int64) (bool, error) {
-	result := tx.Exec(ctx, r.DB).
-		Model(&model.SysEventOutbox{}).
-		Where("id = ? AND status = ?", id, model.OutboxStatusFetched).
+// MarkSentFail 仅将本轮认领且仍为 FETCHED 的记录标记为发送失败，返回是否实际更新
+func (r *OutboxRepo) MarkSentFail(ctx context.Context, id int64, token string) (bool, error) {
+	result := r.claimed(ctx, token).Where("id = ?", id).
 		Updates(map[string]any{
 			"status": model.OutboxStatusSentFail,
 		})
@@ -232,17 +230,16 @@ func (r *OutboxRepo) MarkSentSuccessFromDlq(ctx context.Context, id int64, sentT
 	return result.RowsAffected > 0, nil
 }
 
-// RestorePendingBatch 将指定发件箱记录批量恢复为待处理状态（仅处理 FETCHED 记录）
-func (r *OutboxRepo) RestorePendingBatch(ctx context.Context, ids []int64) error {
+// RestorePendingBatch 将指定发件箱记录批量恢复为待处理状态（仅处理本轮认领的 FETCHED 记录）
+func (r *OutboxRepo) RestorePendingBatch(ctx context.Context, ids []int64, token string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	result := tx.Exec(ctx, r.DB).
-		Model(&model.SysEventOutbox{}).
-		Where("id IN ? AND status = ?", ids, model.OutboxStatusFetched).
+	result := r.claimed(ctx, token).Where("id IN ?", ids).
 		Updates(map[string]any{
-			"status":     model.OutboxStatusPending,
-			"fetch_time": nil,
+			"status":      model.OutboxStatusPending,
+			"fetch_time":  nil,
+			"fetch_token": "",
 		})
 	if result.Error != nil {
 		return errors.Wrap(result.Error, "批量恢复发件箱事件为待处理失败")

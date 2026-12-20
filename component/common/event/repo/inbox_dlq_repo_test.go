@@ -53,6 +53,9 @@ func TestInboxDlqRepoInsertIdempotent(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("期望 1 条死信，实际 %d 条", len(rows))
 	}
+	if rows[0].Revision != 1 {
+		t.Fatalf("同一事件再次失败后应递增版本，实际 %d", rows[0].Revision)
+	}
 	if rows[0].ID != first.ID || rows[0].ErrorMsg != first.ErrorMsg || rows[0].RetryCount != first.RetryCount {
 		t.Fatalf("重复插入应保留首条记录，实际 %+v", rows[0])
 	}

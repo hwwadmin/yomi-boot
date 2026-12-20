@@ -71,7 +71,7 @@ func (f *Fetcher) doTask(ctx context.Context) error {
 		rows[i].FetchTime = &now
 		ids = append(ids, rows[i].ID)
 	}
-	fetchedIDs, err := f.outboxRepo.MarkFetchedBatch(ctx, ids, now)
+	fetchedIDs, token, err := f.outboxRepo.MarkFetchedBatch(ctx, ids, now)
 	if err != nil {
 		return err
 	}
@@ -86,6 +86,7 @@ func (f *Fetcher) doTask(ctx context.Context) error {
 	fetchedRows := make([]model.SysEventOutbox, 0, len(fetchedIDs))
 	for i := range rows {
 		if _, ok := fetchedSet[rows[i].ID]; ok {
+			rows[i].FetchToken = token
 			fetchedRows = append(fetchedRows, rows[i])
 		}
 	}

@@ -86,12 +86,12 @@ return n
 
 // WrapHandler 将业务处理函数包装为 Kafka 消费 handler。
 // 业务失败次数记在 Redis，跨进程累加；达到 InboxDlqMaxRetry 后写入 t_sys_event_inbox_dlq 并 ack。
-// Kafka 的 MaxHandlerRetries 必须为 -1 或不小于该值，否则 Kafka 会先丢弃消息。
+// 所有待重试的结果由收件箱管理，Kafka 不按 MaxHandlerRetries 提前丢弃。
 func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yomikafka.ConsumeHandler {
 	if fn == nil {
 		return func(ctx context.Context, msg yomikafka.Message) yomikafka.ConsumeResult {
 			logger.Warn(ctx, "[消息队列事件]action 未配置")
-			return yomikafka.Retry()
+			return yomikafka.ConsumeRetryManaged
 		}
 	}
 
@@ -113,14 +113,14 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		if err != nil {
 			logger.Error(ctx, "[消息队列事件]消费锁获取失败",
 				"eventId", evt.EventID, "topic", evt.Topic, "error", err)
-			return yomikafka.Retry()
+			return yomikafka.ConsumeRetryManaged
 		}
 		if !held {
 			exists, existErr := r.inboxRepo.Exists(ctx, r.cfg.ServiceName, evt.EventID)
 			if existErr != nil {
 				logger.Error(ctx, "[消息队列事件]重复校验失败",
 					"eventId", evt.EventID, "topic", evt.Topic, "error", existErr)
-				return yomikafka.Retry()
+				return yomikafka.ConsumeRetryManaged
 			}
 			if exists {
 				if trackRetries {
@@ -132,7 +132,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 			}
 			logger.Warn(ctx, "[消息队列事件]正在处理中，暂不 ack",
 				"eventId", evt.EventID, "topic", evt.Topic)
-			return yomikafka.Retry()
+			return yomikafka.ConsumeRetryManaged
 		}
 
 		defer func() {
@@ -187,22 +187,22 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 			if !trackRetries ||
 				errors.Is(txErr, context.Canceled) ||
 				errors.Is(txErr, context.DeadlineExceeded) {
-				return yomikafka.Retry()
+				return yomikafka.ConsumeRetryManaged
 			}
 			retryCount, countErr := r.incrementInboxRetry(ctx, msg)
 			if countErr != nil {
 				logger.Error(ctx, "[消息队列事件]累计重试次数失败",
 					"eventId", evt.EventID, "topic", evt.Topic, "error", countErr)
-				return yomikafka.Retry()
+				return yomikafka.ConsumeRetryManaged
 			}
 			if !r.shouldMoveToInboxDlq(retryCount) {
-				return yomikafka.Retry()
+				return yomikafka.ConsumeRetryManaged
 			}
 			if dlqErr := r.moveToInboxDlq(ctx, evt, txErr, retryCount); dlqErr != nil {
 				logger.Error(ctx, "[消息队列事件]转入收件箱死信失败",
 					"eventId", evt.EventID, "topic", evt.Topic,
 					"retryCount", retryCount, "error", dlqErr)
-				return yomikafka.Retry()
+				return yomikafka.ConsumeRetryManaged
 			}
 			r.resetInboxRetry(ctx, msg)
 			logger.Error(ctx, "[消息队列事件]重试次数已超限，已转入收件箱死信",
@@ -225,7 +225,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 			logger.Warn(ctx, "[消息队列事件]重复", "eventId", evt.EventID, "topic", evt.Topic)
 			return yomikafka.AckOK()
 		default:
-			return yomikafka.Retry()
+			return yomikafka.ConsumeRetryManaged
 		}
 	}
 }

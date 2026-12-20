@@ -33,7 +33,7 @@ import (
 
 const (
 	defaultCacheTTL          = 5 * time.Minute     // defaultCacheTTL 是幂等结果在 Redis 中的默认过期时间
-	resultKeyPrefix          = "sysbiz:result:"    // resultKeyPrefix 是结果缓存 Key 前缀
+	resultKeyPrefix          = "sysbiz:result:v2:" // resultKeyPrefix 是结果缓存 Key 前缀
 	idempotencyLockKeyPrefix = "idempotency:lock:" // idempotencyLockKeyPrefix 是幂等分布式锁 Key 前缀
 	// claimMaxAttempts 是处理权抢占的总尝试次数上限：冲突且反查无记录时重抢一次，
 	// 吸收「冲突的抢占行刚被回滚」的时序（嵌套形态下真实可见）

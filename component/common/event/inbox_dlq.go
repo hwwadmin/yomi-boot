@@ -79,7 +79,7 @@ func (d *InboxDlqHandler) processOne(ctx context.Context, row *model.SysEventInb
 		return
 	}
 	if exists {
-		if err := d.dlqRepo.Delete(ctx, row.ID); err != nil {
+		if err := d.dlqRepo.DeleteReplayed(ctx, row.ID, row.Revision); err != nil {
 			logger.Error(ctx, "[消息队列事件]收件箱死信已消费但清理失败",
 				"eventId", row.EventID, "topic", row.Topic, "error", err)
 		}
@@ -105,7 +105,7 @@ func (d *InboxDlqHandler) processOne(ctx context.Context, row *model.SysEventInb
 		return
 	}
 
-	if err := d.dlqRepo.Delete(ctx, row.ID); err != nil {
+	if err := d.dlqRepo.DeleteReplayed(ctx, row.ID, row.Revision); err != nil {
 		logger.Error(ctx, "[消息队列事件]收件箱死信重新投递成功但清理失败",
 			"eventId", row.EventID, "topic", row.Topic, "error", err)
 		return

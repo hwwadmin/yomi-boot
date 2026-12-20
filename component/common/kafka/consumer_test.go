@@ -38,7 +38,7 @@ func TestInvokeConsumeHandler(t *testing.T) {
 	})
 }
 
-// TestConsumeResultHelpers 验证三态辅助函数与零值
+// TestConsumeResultHelpers 验证结果辅助函数与零值
 func TestConsumeResultHelpers(t *testing.T) {
 	t.Parallel()
 
@@ -410,5 +410,45 @@ func TestConsumerHelpers_Edges(t *testing.T) {
 	notifyConsumeLog("drop")
 	if seen != "drop" {
 		t.Fatalf("观察者收到 %q", seen)
+	}
+}
+
+func TestCloseContextCancelsAllBeforeWaiting(t *testing.T) {
+	m := &consumerManager{entries: make(map[string]*consumerEntry)}
+	for _, id := range []string{"first", "second"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		m.entries[id] = &consumerEntry{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	if err := m.CloseContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("关闭超时错误 = %v", err)
+	}
+	for id, entry := range m.entries {
+		if entry.ctx.Err() == nil {
+			t.Errorf("%s 未收到停止通知", id)
+		}
+		close(entry.done)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopReservesIDUntilConsumerExits(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entry := &consumerEntry{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	m := &consumerManager{entries: map[string]*consumerEntry{"one": entry}}
+	done := make(chan error, 1)
+	go func() { done <- m.Stop("one") }()
+	<-ctx.Done()
+	m.mu.Lock()
+	current := m.entries["one"]
+	m.mu.Unlock()
+	close(entry.done)
+	if err := <-done; err != nil || current != entry {
+		t.Fatalf("停止期间同名消费者仍应保留登记，err=%v", err)
 	}
 }

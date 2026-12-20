@@ -85,3 +85,19 @@ func TestInboxRepoInsertAndExists(t *testing.T) {
 		t.Fatalf("空事件 ID 应直接返回 false: exists=%v err=%v", exists, err)
 	}
 }
+
+func TestInboxRepoRejectsLegacyCaseMismatch(t *testing.T) {
+	db, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInbox{}))
+	defer cleanup()
+	if err := db.Exec("ALTER TABLE t_sys_event_inbox CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error; err != nil {
+		t.Fatal(err)
+	}
+	r := repo.NewInboxRepo(db)
+	ctx := context.Background()
+	if err := r.Insert(ctx, &model.SysEventInbox{ID: 1, ServiceName: "s", EventID: "OrderA", Topic: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.Exists(ctx, "s", "ordera"); ok || err == nil {
+		t.Fatalf("旧表匹配到了其他事件，不应确认消费，exists=%v err=%v", ok, err)
+	}
+}

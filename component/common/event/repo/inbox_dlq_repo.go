@@ -25,10 +25,15 @@ func NewInboxDlqRepo(dbConn *gorm.DB) *InboxDlqRepo {
 	return &InboxDlqRepo{DB: dbConn}
 }
 
-// Insert 插入收件箱死信记录；同一服务下 eventId 已存在时保持原记录不变
+// Insert 插入收件箱死信记录；同一事件保留首条内容并递增版本，令在途重投的删除条件失效
 func (r *InboxDlqRepo) Insert(ctx context.Context, row *model.SysEventInboxDlq) error {
 	if err := tx.Exec(ctx, r.DB).
-		Clauses(clause.OnConflict{DoNothing: true}).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "service_name"}, {Name: "event_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"revision": gorm.Expr("t_sys_event_inbox_dlq.revision + 1"),
+			}),
+		}).
 		Create(row).Error; err != nil {
 		return errors.Wrap(err, "插入收件箱死信记录失败")
 	}
@@ -79,6 +84,14 @@ func (r *InboxDlqRepo) UpdateRetry(
 func (r *InboxDlqRepo) Delete(ctx context.Context, id int64) error {
 	if err := tx.Exec(ctx, r.DB).Unscoped().Where("id = ?", id).Delete(&model.SysEventInboxDlq{}).Error; err != nil {
 		return errors.Wrap(err, "删除收件箱死信记录失败")
+	}
+	return nil
+}
+
+// DeleteReplayed 只清理本轮重投的版本。发送期间再次入死信的记录留给下一轮。
+func (r *InboxDlqRepo) DeleteReplayed(ctx context.Context, id, revision int64) error {
+	if err := tx.Exec(ctx, r.DB).Unscoped().Where("id = ? AND revision = ?", id, revision).Delete(&model.SysEventInboxDlq{}).Error; err != nil {
+		return errors.Wrap(err, "清理已重投的收件箱死信失败")
 	}
 	return nil
 }

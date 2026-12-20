@@ -55,6 +55,10 @@ func (r *Repository) FindByKey(ctx context.Context, bizID, bizSubID string) (*Sy
 		}
 		return nil, errors.Wrap(err, "查询幂等记录失败")
 	}
+	// 未升级的 MySQL 表可能把大小写不同的键匹配到同一行，不能把它写回缓存。
+	if row.BizID != bizID || row.BizSubID != bizSubID {
+		return nil, errors.New("幂等键不完全匹配，请检查 t_sys_biz 的排序规则")
+	}
 	return &row, nil
 }
 

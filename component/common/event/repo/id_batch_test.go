@@ -26,10 +26,10 @@ func TestRepoGuards(t *testing.T) {
 	if err := (&OutboxRepo{}).UpdateBatch(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := (&OutboxRepo{}).MarkFetchedBatch(ctx, nil, time.Now()); err != nil || rows != nil {
+	if rows, _, err := (&OutboxRepo{}).MarkFetchedBatch(ctx, nil, time.Now()); err != nil || rows != nil {
 		t.Fatalf("空 ID 应直接返回: %v %v", rows, err)
 	}
-	if err := (&OutboxRepo{}).RestorePendingBatch(ctx, nil); err != nil {
+	if err := (&OutboxRepo{}).RestorePendingBatch(ctx, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 }

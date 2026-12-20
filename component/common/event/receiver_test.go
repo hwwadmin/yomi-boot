@@ -216,7 +216,7 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 	ctx := context.Background()
 
 	for attempt := 1; attempt <= 2; attempt++ {
-		if result := handler(ctx, msg); result != yomikafka.Retry() {
+		if result := handler(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 			t.Fatalf("第 %d 次失败应重试，实际 %s", attempt, result)
 		}
 	}
@@ -295,10 +295,10 @@ func TestReceiverRetryCountSharedAcrossReceivers(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.Retry() {
+	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("第一个接收器的首次失败应重试，实际 %s", result)
 	}
-	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.Retry() {
+	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("第二个接收器接手前应重试，实际 %s", result)
 	}
 	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.AckOK() {
@@ -352,7 +352,7 @@ func TestReceiverRetryCountRedisFailureStaysRetry(t *testing.T) {
 		Offset:    8,
 		Value:     []byte(`{"eventId":"event-redis-down","topic":"topic","payload":"payload-1"}`),
 	}
-	if result := handler(context.Background(), msg); result != yomikafka.Retry() {
+	if result := handler(context.Background(), msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("Redis 计数失败时应重试，实际 %s", result)
 	}
 
@@ -405,7 +405,7 @@ func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
 		Value:     []byte(`{"eventId":"event-cancel","topic":"topic","payload":"payload-1"}`),
 	}
 	ctx := context.Background()
-	if result := handler(ctx, msg); result != yomikafka.Retry() {
+	if result := handler(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("上下文取消应重试，实际 %s", result)
 	}
 	exists, err := client.Exists(ctx, "event:receiver:retry:svc:topic:0:9").Result()
@@ -417,7 +417,7 @@ func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
 	}
 
 	canceled = false
-	if result := handler(ctx, msg); result != yomikafka.Retry() {
+	if result := handler(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("取消之后的首次业务失败应重试，实际 %s", result)
 	}
 	if result := handler(ctx, msg); result != yomikafka.AckOK() {

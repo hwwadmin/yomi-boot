@@ -304,34 +304,51 @@ func TestPluginSlotCloseReverse(t *testing.T) {
 	}
 }
 
-// TestPluginSlotCloseTimeoutContinues 验证单个插件关闭超时后仍继续关闭前序插件。
+// stubbornPlugin 模拟忽略 ctx 取消的关闭逻辑。
+type stubbornPlugin struct {
+	basePlugin
+	called  chan struct{}
+	release <-chan struct{}
+}
+
+func (p *stubbornPlugin) Close(context.Context) error {
+	close(p.called)
+	if p.release != nil {
+		<-p.release
+	}
+	return nil
+}
+
 func TestPluginSlotCloseTimeoutContinues(t *testing.T) {
-	slow := &basePlugin{Base: NewBase("slow"), blockClose: make(chan struct{})}
-
-	var closed []string
-	fast := &readyPlugin{basePlugin: newBase("fast")}
-	fast.closeOrder = &closed
-
-	slot := newTestSlot(t, fast, slow)
+	release := make(chan struct{})
+	defer close(release)
+	fast := &stubbornPlugin{newBase("fast"), make(chan struct{}), nil}
+	slow := &stubbornPlugin{newBase("slow"), make(chan struct{}), release}
+	slow2 := &stubbornPlugin{newBase("slow2"), make(chan struct{}), release}
+	slot := newTestSlot(t, fast, slow, slow2)
 	if err := slot.Init(context.Background()); err != nil {
 		t.Fatalf("Init 失败: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-
-	start := time.Now()
-	err := slot.Close(ctx)
-	if err == nil {
-		t.Fatal("慢插件超时后 Close 应返回错误")
+	done := make(chan error, 1)
+	go func() { done <- slot.Close(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("关闭超时错误 = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("第二个慢插件阻塞了关闭链")
 	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("Close 应在上限内返回")
+	for _, p := range []*stubbornPlugin{fast, slow, slow2} {
+		select {
+		case <-p.called:
+		case <-time.After(time.Second):
+			t.Fatalf("未通知插件 %s 关闭", p.Name())
+		}
 	}
-	if want := []string{"fast"}; !slices.Equal(closed, want) {
-		t.Fatalf("超时后应继续关闭前序插件，关闭顺序 = %v, want %v", closed, want)
-	}
-	close(slow.blockClose)
 }
 
 // TestPluginSlotInitFailureRollsBack 验证 Init 失败时逆序回滚已初始化插件。

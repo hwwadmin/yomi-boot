@@ -4,8 +4,8 @@
 
 CREATE TABLE IF NOT EXISTS `t_sys_biz` (
     `id` bigint NOT NULL COMMENT '主键ID',
-    `biz_id` varchar(100) NOT NULL COMMENT '业务全局ID（一次 Saga/业务意图）',
-    `biz_sub_id` varchar(100) NOT NULL COMMENT '业务子ID（单次领域写调用）',
+    `biz_id` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '业务全局ID（一次 Saga/业务意图）',
+    `biz_sub_id` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '业务子ID（单次领域写调用）',
     `operation_type` varchar(32) NOT NULL COMMENT '操作类型（如 UPDATE_USER_STATUS）',
     `status` tinyint NOT NULL DEFAULT 1 COMMENT '1-处理中 2-已完成',
     `response_data` json DEFAULT NULL COMMENT '成功时的返回结果缓存（用于重试直接返回）',

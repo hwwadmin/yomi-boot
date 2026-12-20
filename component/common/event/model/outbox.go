@@ -17,6 +17,7 @@ type SysEventOutbox struct {
 	Topic       string         `gorm:"column:topic;size:200;not null"`        // Topic 是事件主题
 	Payload     string         `gorm:"column:payload;type:longtext"`          // Payload 是事件负载
 	Status      OutboxStatus   `gorm:"column:status;size:20;not null;default:PENDING"`
+	FetchToken  string         `gorm:"column:fetch_token;size:36;not null;default:''" json:"-"` // 每轮认领的唯一标识
 	FetchTime   *time.Time     `gorm:"column:fetch_time"`
 	SentTime    *time.Time     `gorm:"column:sent_time"`
 	CreateTime  time.Time      `gorm:"column:create_time;autoCreateTime" json:"createTime"`  // CreateTime 是创建时间

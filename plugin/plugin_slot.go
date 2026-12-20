@@ -175,12 +175,8 @@ func safeInit(ctx context.Context, p Plugin, slot *PluginSlot) (err error) {
 }
 
 // closePlugin 在 ctx 内执行插件 Close；超时返回 ctx.Err()，不阻塞整条关闭链。
-// 预算已耗尽时直接调用，让剩余插件仍有机会响应取消并做快速清理。
+// 预算耗尽后仍异步通知剩余插件清理，不能同步等待不响应取消的插件。
 func closePlugin(ctx context.Context, p Plugin) error {
-	if ctx.Err() != nil {
-		return safeClose(ctx, p)
-	}
-
 	done := make(chan error, 1)
 	go func() {
 		done <- safeClose(ctx, p)

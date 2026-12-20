@@ -56,7 +56,7 @@ type ConsumerManager struct {
 	stopTimeout time.Duration             // stopTimeout 是 Stop 等待协程退出的超时
 	mu          sync.Mutex                // mu 保护 entries、orphans 与 closed
 	entries     map[string]*consumerEntry // entries 是按标识管理的活跃消费者
-	orphans     map[string]*consumerEntry // orphans 是 Stop 超时后仍存活、禁止同 id 再 Start 的协程
+	orphans     map[string]*consumerEntry // orphans 登记停止中、尚未退出的消费者
 	closed      bool                      // closed 标记 Close 之后禁止再 Start
 }
 
@@ -116,7 +116,7 @@ func (m *ConsumerManager) Start(
 	}
 	if _, exists := m.orphans[id]; exists {
 		m.mu.Unlock()
-		return errors.Newf("redisstream: 消费者仍在停止中（上次 Stop 超时，协程尚未退出）: %s", id)
+		return errors.Newf("redisstream: 消费者仍在停止中: %s", id)
 	}
 	m.mu.Unlock()
 
@@ -140,7 +140,7 @@ func (m *ConsumerManager) Start(
 	}
 	if _, exists := m.orphans[id]; exists {
 		m.mu.Unlock()
-		return errors.Newf("redisstream: 消费者仍在停止中（上次 Stop 超时，协程尚未退出）: %s", id)
+		return errors.Newf("redisstream: 消费者仍在停止中: %s", id)
 	}
 	ctx, cancel := appctx.WithCancel(parentCtx)
 	entry := &consumerEntry{cancel: cancel, done: make(chan struct{}), ctx: ctx}
@@ -162,8 +162,8 @@ func (m *ConsumerManager) Start(
 	return nil
 }
 
-// Stop 停止指定消费者；等待退出超时后登记为 orphan 并返回，避免 handler 不响应取消时永久挂起。
-// 超时后同 id 不可再 Start，直至旧协程退出（finish 清理 orphan）。
+// Stop 停止指定消费者；在锁内转入停止中状态，等待超时后返回，避免 handler 不响应取消时永久挂起。
+// 停止期间同 id 不可再 Start，直至旧协程退出（finish 清理 orphan）。
 func (m *ConsumerManager) Stop(id string) error {
 	m.mu.Lock()
 	entry, ok := m.entries[id]
@@ -172,6 +172,7 @@ func (m *ConsumerManager) Stop(id string) error {
 		return nil
 	}
 	delete(m.entries, id)
+	m.orphans[id] = entry
 	m.mu.Unlock()
 
 	entry.cancel()
@@ -181,14 +182,6 @@ func (m *ConsumerManager) Stop(id string) error {
 	case <-entry.done:
 		return nil
 	case <-timer.C:
-		m.mu.Lock()
-		select {
-		case <-entry.done:
-			// 超时临界点协程已退出，无需占用 orphan
-		default:
-			m.orphans[id] = entry
-		}
-		m.mu.Unlock()
 		logger.Error(entry.ctx, "Redis Stream 消费者停止超时，协程仍存活；同 id 禁止再 Start 直至退出",
 			"consumer_id", id,
 			"timeout", m.stopTimeout,

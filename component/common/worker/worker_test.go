@@ -11,53 +11,77 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/panjf2000/ants/v2"
 )
 
-// TestAntsAbandonBlockedSubmit_ResultReady 验证放弃阻塞提交瞬间入队恰好完成的竞态收尾：
-// result 中已有真实提交结果时必须回读（含过载判定），而不是当作已丢弃返回放弃原因。
-//
-// 走完整 submit 路径无法确定性触达结果就绪分支：外层 select 只有在 ctx.Done/stop/timer
-// 先于 result 就绪时才会进入 abandonBlockedSubmit（result 先就绪会被外层 result 分支
-// 直接吃掉），而内层 pool.Submit 的结果要落进外层唤醒到 abandon 内层 select 之间
-// 纳秒级的窗口只能靠概率竞争，小次数有界循环几乎必然全部落在 default 分支
-// （default 分支已由 testAntsSubmitTimeoutNoGhostTask、testCloseWhileSubmitBlocked 覆盖）。
-// 因此按"让 select 两个分支同时就绪"的思路，用预填充的 result channel 直接驱动该方法：
-// select 存在就绪 case 时 default 永不选中，结果分支被确定性命中，断言逐例精确。
-func TestAntsAbandonBlockedSubmit_ResultReady(t *testing.T) {
-	w := &antsWorker{cfg: WorkConfig{Name: "ants-abandon"}}
-	var dropped atomic.Bool
+func TestAntsTrySubmitReusesIdleCapacity(t *testing.T) {
+	pool, err := newAntsWorker(WorkConfig{Name: "reuse", WorkNum: 1, Size: 1}, context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Start()
+	defer pool.Close()
+	for i := 0; i < 5; i++ {
+		if err := pool.TrySubmit(func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("第 %d 次提交时工作池有空位，应接受任务: %v", i+1, err)
+		}
+		pool.taskWg.Wait()
+	}
+}
 
-	// 入队已完成且成功：应回读真实结果 nil，而不是放弃原因
-	result := make(chan error, 1)
-	result <- nil
-	if err := w.abandonBlockedSubmit(result, &dropped, errors.New("abandoned")); err != nil {
-		t.Fatalf("入队已完成且成功时应回读 nil 结果: %v", err)
+func TestAntsCanceledWaitReleasesCapacity(t *testing.T) {
+	pool, err := NewAntsWorker(WorkConfig{Name: "cancel", WorkNum: 1, Size: 1}, context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if dropped.Load() {
-		t.Fatal("回读真实结果时不应标记 dropped")
+	pool.Start()
+	defer pool.Close()
+	release := make(chan struct{})
+	defer close(release)
+	if err := pool.Submit(func(context.Context) error { <-release; return nil }); err != nil {
+		t.Fatal(err)
 	}
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		result := make(chan error, 1)
+		go func() {
+			result <- pool.SubmitContext(ctx, func(context.Context) error { t.Error("已取消任务不应执行"); return nil })
+		}()
+		waitUntil(t, func() bool { return pool.Pending() == 1 })
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) || pool.Pending() != 0 {
+			t.Fatalf("取消后必须释放等候名额，err=%v pending=%d", err, pool.Pending())
+		}
+	}
+}
 
-	// 入队已完成但提交失败：应原样回读真实错误
-	result = make(chan error, 1)
-	realErr := errors.New("enqueue failed")
-	result <- realErr
-	if err := w.abandonBlockedSubmit(result, &dropped, nil); !errors.Is(err, realErr) {
-		t.Fatalf("应回读真实提交错误: %v", err)
+func TestWorkerWatchExitsOnManualClose(t *testing.T) {
+	cfg := WorkConfig{Name: "watch", WorkNum: 1, Size: 1}
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, err := newChannelWorker(cfg, parent)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if dropped.Load() {
-		t.Fatal("回读真实错误时不应标记 dropped")
+	antsPool, err := newAntsWorker(cfg, parent)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// 入队已完成且过载：应判定为 queue_full 而不是放弃原因
-	result = make(chan error, 1)
-	result <- ants.ErrPoolOverload
-	if err := w.abandonBlockedSubmit(result, &dropped, errors.New("abandoned")); err == nil || err.Error() != "worker.ants-abandon.queue_full" {
-		t.Fatalf("入队已完成且过载时应判定为 queue_full: %v", err)
-	}
-	if dropped.Load() {
-		t.Fatal("过载判定分支不应标记 dropped")
+	for _, pool := range []interface {
+		WorkerService
+		watchParentCtx()
+	}{ch, antsPool} {
+		pool.Start()
+		// 用同一监听函数确认手动关闭可终止监听，不依赖父上下文取消。
+		done := make(chan struct{})
+		go func() { pool.watchParentCtx(); close(done) }()
+		if err := pool.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Errorf("%T 关闭后监听协程仍未退出", pool)
+		}
 	}
 }
 
@@ -405,8 +429,11 @@ func testAntsCloseAfterTrySubmitRejected(t *testing.T, factory func(WorkConfig, 
 
 	block := make(chan struct{})
 	started := make(chan struct{})
+	cleaning := make(chan struct{})
 	if err := pool.Submit(func(ctx context.Context) error {
 		close(started)
+		<-ctx.Done()
+		close(cleaning)
 		<-block
 		return nil
 	}); err != nil {
@@ -431,13 +458,22 @@ func testAntsCloseAfterTrySubmitRejected(t *testing.T, factory func(WorkConfig, 
 	}()
 
 	select {
-	case <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-cleaning:
+	case <-time.After(time.Second):
 		close(block)
-		t.Fatal("close deadlocked after rejected try submit")
+		t.Fatal("任务未收到工作池关闭通知")
 	}
-
+	select {
+	case <-done:
+		t.Error("任务仍在清理时 Close 和 Wait 已提前返回")
+	case <-time.After(50 * time.Millisecond):
+	}
 	close(block)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("任务退出后仍然无法关闭工作池")
+	}
 }
 
 // testAntsSubmitTimeoutNoGhostTask 测试 ants 提交超时返回后不应有幽灵任务继续执行
@@ -834,7 +870,6 @@ func TestWorker_GuardBranches(t *testing.T) {
 		t.Fatal("没有 pool 时 Pending 应为 0")
 	}
 	stopChannelTimer(nil)
-	stopAntsTimer(nil)
 
 	if err := channelPool.Submit(func(context.Context) error { return errors.New("job") }); err != nil {
 		t.Fatal(err)

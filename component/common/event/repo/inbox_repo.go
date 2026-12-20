@@ -63,14 +63,21 @@ func (r *InboxRepo) Exists(ctx context.Context, serviceName, eventID string) (bo
 	if serviceName == "" || eventID == "" {
 		return false, nil
 	}
-	var count int64
-	err := tx.Exec(ctx, r.DB).Model(&model.SysEventInbox{}).
+	var row model.SysEventInbox
+	result := tx.Exec(ctx, r.DB).Select("service_name", "event_id").
 		Where("service_name = ? AND event_id = ?", serviceName, eventID).
-		Count(&count).Error
-	if err != nil {
-		return false, errors.Wrap(err, "查询收件箱事件是否存在失败")
+		Limit(1).Find(&row)
+	if result.Error != nil {
+		return false, errors.Wrap(result.Error, "查询收件箱事件是否存在失败")
 	}
-	return count > 0, nil
+	if result.RowsAffected == 0 {
+		return false, nil
+	}
+	// 旧表的大小写不敏感匹配不能作为已消费的依据。
+	if row.ServiceName != serviceName || row.EventID != eventID {
+		return false, errors.New("收件箱键不完全匹配，请检查 t_sys_event_inbox 的排序规则")
+	}
+	return true, nil
 }
 
 // ListConsumedBefore 查询指定服务下已消费且已过保留期的收件箱记录 ID

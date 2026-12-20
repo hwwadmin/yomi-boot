@@ -68,14 +68,16 @@ func (w *channelWorker) Start() {
 		return
 	}
 	w.status = channelStatusRunning
+	w.stopWg.Add(w.cfg.WorkNum)
 	w.mu.Unlock()
 
 	for i := 0; i < w.cfg.WorkNum; i++ {
-		w.stopWg.Add(1)
 		go w.execute(i)
 	}
 
-	go w.watchParentCtx()
+	if w.parentCtx.Done() != nil {
+		go w.watchParentCtx()
+	}
 
 	logger.InfoWithoutCtx(fmt.Sprintf("worker.%s.start", w.cfg.Name), "backend", channelBackend)
 }
@@ -202,8 +204,11 @@ func (w *channelWorker) watchParentCtx() {
 			logger.WarnWithoutCtx(fmt.Sprintf("worker.%s.watch_parent_ctx.panic", w.cfg.Name), "panic", r)
 		}
 	}()
-	<-w.parentCtx.Done()
-	w.shutdown()
+	select {
+	case <-w.parentCtx.Done():
+		w.shutdown()
+	case <-w.stopDone:
+	}
 }
 
 // runChannelHandler 执行任务并统一处理 panic 与 error 日志

@@ -32,7 +32,7 @@ type Conn struct {
 	once     sync.Once
 }
 
-// Open 校验配置并初始化数据源，配置非法时返回错误；ctx 约束启动预热。
+// Open 校验配置并初始化数据源，配置非法时返回错误；ctx 约束首次建连、探活和启动预热。
 // 当 min_idle_conns>0 时会预热并启动保活，返回的 Conn 在 Close 时先停保活再关池。
 func Open(ctx context.Context, cfg Config) (*Conn, error) {
 	if ctx == nil {
@@ -51,10 +51,14 @@ func open(ctx context.Context, cfg Config) (*Conn, error) {
 		return nil, errors.Wrap(err, "生成DSN失败")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var dialector gorm.Dialector
 	switch cfg.Type {
 	case enums.MySQL:
-		dialector = mysql.Open(dsn)
+		// GORM 的版本探测固定使用 Background，按 MySQL 8 默认能力初始化。
+		dialector = mysql.New(mysql.Config{DSN: dsn, SkipInitializeWithVersion: true})
 	case enums.Postgres:
 		dialector = postgres.Open(dsn)
 	default:
@@ -62,7 +66,8 @@ func open(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 
 	gormDB, err := gorm.Open(dialector, &gorm.Config{
-		Logger: newGormLogger(cfg),
+		Logger:               newGormLogger(cfg),
+		DisableAutomaticPing: true,
 	})
 	if err != nil {
 		return nil, errors.Wrap(err, "初始化数据库连接失败")
@@ -77,6 +82,15 @@ func open(ctx context.Context, cfg Config) (*Conn, error) {
 	sqlDB.SetConnMaxLifetime(time.Duration(cfg.ConnMaxLifetimeMinutes) * time.Minute)
 	idleTimeout := time.Duration(cfg.ConnMaxIdleTimeMinutes) * time.Minute
 	sqlDB.SetConnMaxIdleTime(idleTimeout)
+
+	// 禁用 GORM 无上下文的自动 Ping，保留启动时的连通性检查。
+	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.Wrap(err, "初始化数据库连接失败")
+	}
 
 	var stop func()
 	if cfg.MinIdleConns > 0 {

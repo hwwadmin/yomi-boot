@@ -84,13 +84,13 @@ func TestRepo_DeadConnectionErrors(t *testing.T) {
 	if err := outbox.UpdateBatch(ctx, []model.SysEventOutbox{{ID: 1}}); err == nil {
 		t.Fatal("批量更新发件箱应失败")
 	}
-	if _, err := outbox.MarkFetchedBatch(ctx, []int64{1}, now); err == nil {
+	if _, _, err := outbox.MarkFetchedBatch(ctx, []int64{1}, now); err == nil {
 		t.Fatal("标记已抓取应失败")
 	}
-	if _, err := outbox.MarkSentFail(ctx, 1); err == nil {
+	if _, err := outbox.MarkSentFail(ctx, 1, ""); err == nil {
 		t.Fatal("标记发送失败应失败")
 	}
-	if err := outbox.RestorePendingBatch(ctx, []int64{1}); err == nil {
+	if err := outbox.RestorePendingBatch(ctx, []int64{1}, ""); err == nil {
 		t.Fatal("恢复待处理应失败")
 	}
 	ids := make([]int64, idChunkSize+1)

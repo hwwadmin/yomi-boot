@@ -10,8 +10,8 @@
 CREATE TABLE IF NOT EXISTS `t_sys_event_inbox`
 (
     `id`           bigint       NOT NULL COMMENT '主键ID',
-    `service_name` varchar(100) NOT NULL COMMENT '归属业务系统名称',
-    `event_id`     varchar(100) NOT NULL COMMENT '事件ID（全局唯一，用于幂等校验）',
+    `service_name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '归属业务系统名称',
+    `event_id`     varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '事件ID（全局唯一，用于幂等校验）',
     `topic`        varchar(200) NOT NULL COMMENT '事件主题',
     `payload`      longtext              DEFAULT NULL COMMENT '事件内容负载',
     `create_time`  datetime     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
@@ -33,11 +33,12 @@ CREATE TABLE IF NOT EXISTS `t_sys_event_inbox`
 CREATE TABLE IF NOT EXISTS `t_sys_event_outbox`
 (
     `id`           bigint       NOT NULL COMMENT '主键ID',
-    `service_name` varchar(100) NOT NULL COMMENT '归属业务系统名称',
-    `event_id`     varchar(100) NOT NULL COMMENT '事件ID（全局唯一）',
+    `service_name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '归属业务系统名称',
+    `event_id`     varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '事件ID（全局唯一）',
     `topic`        varchar(200) NOT NULL COMMENT '事件主题',
     `payload`      longtext              DEFAULT NULL COMMENT '事件内容负载',
     `status`       varchar(20)  NOT NULL DEFAULT 'PENDING' COMMENT '事件状态: PENDING-待处理, FETCHED-已抓取, SENT_SUCCESS-发送成功, SENT_FAIL-发送失败',
+    `fetch_token`  varchar(36)  NOT NULL DEFAULT '' COMMENT '本轮认领标识',
     `fetch_time`   datetime              DEFAULT NULL COMMENT '事件抓取时间',
     `sent_time`    datetime              DEFAULT NULL COMMENT '事件发送成功时间',
     `create_time`  datetime     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
@@ -60,7 +61,7 @@ CREATE TABLE IF NOT EXISTS `t_sys_event_outbox`
 CREATE TABLE IF NOT EXISTS `t_sys_event_outbox_dlq`
 (
     `id`              bigint       NOT NULL COMMENT '主键ID',
-    `service_name`    varchar(100) NOT NULL COMMENT '归属业务系统名称',
+    `service_name`    varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '归属业务系统名称',
     `event_outbox_id` bigint       NOT NULL COMMENT '发件箱ID',
     `error_msg`       text                  DEFAULT NULL COMMENT '失败信息',
     `retry_count`     int          NOT NULL DEFAULT 0 COMMENT '重试次数',
@@ -85,11 +86,12 @@ CREATE TABLE IF NOT EXISTS `t_sys_event_outbox_dlq`
 CREATE TABLE IF NOT EXISTS `t_sys_event_inbox_dlq`
 (
     `id`           bigint       NOT NULL COMMENT '主键ID',
-    `service_name` varchar(100) NOT NULL COMMENT '归属业务系统名称',
-    `event_id`     varchar(100) NOT NULL COMMENT '事件ID（全局唯一）',
+    `service_name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '归属业务系统名称',
+    `event_id`     varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT '事件ID（全局唯一）',
     `topic`        varchar(200) NOT NULL COMMENT '事件主题',
     `payload`      longtext              DEFAULT NULL COMMENT '事件内容负载',
     `error_msg`    text                  DEFAULT NULL COMMENT '失败信息',
+    `revision`     bigint       NOT NULL DEFAULT 0 COMMENT '再次转入死信时递增',
     `retry_count`  int          NOT NULL DEFAULT 0 COMMENT '已重试次数（不含首次处理）',
     `retry_last_time` datetime           DEFAULT NULL COMMENT '最后重投时间',
     `retry_after_time` datetime          DEFAULT NULL COMMENT '最早可重投时间',

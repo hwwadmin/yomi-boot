@@ -164,7 +164,7 @@ func (m *consumerManager) Stop(id string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	delete(m.entries, id)
+	// 由 finish 在协程退出时释放 ID，停止期间不可启动第二个同名消费者。
 	m.mu.Unlock()
 
 	entry.cancel()
@@ -174,25 +174,34 @@ func (m *consumerManager) Stop(id string) error {
 
 // StopAll 停止并移除全部消费者
 func (m *consumerManager) StopAll() error {
-	m.mu.Lock()
-	ids := make([]string, 0, len(m.entries))
-	for id := range m.entries {
-		ids = append(ids, id)
-	}
-	m.mu.Unlock()
-
-	var joined error
-	for _, id := range ids {
-		if err := m.Stop(id); err != nil {
-			joined = errors.Join(joined, err)
-		}
-	}
-	return joined
+	return m.CloseContext(context.Background())
 }
 
 // Close 停止全部消费者并释放管理器
 func (m *consumerManager) Close() error {
 	return m.StopAll()
+}
+
+// CloseContext 先通知所有消费者停止，再按调用方的剩余时间等待，避免慢 handler 阻塞其他消费者的取消。
+func (m *consumerManager) CloseContext(ctx context.Context) error {
+	m.mu.Lock()
+	entries := make([]*consumerEntry, 0, len(m.entries))
+	for _, entry := range m.entries {
+		entries = append(entries, entry)
+	}
+	m.mu.Unlock()
+	for _, entry := range entries {
+		entry.cancel()
+	}
+	ctx = appctx.OrBackground(ctx)
+	for _, entry := range entries {
+		select {
+		case <-entry.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // register 创建并登记消费者实例，同一标识不可重复注册
@@ -291,7 +300,7 @@ func (c *consumer) processMessageWithRetry(
 	delay := jitterDelay(consumerRetryInitialDelay)
 	for {
 		result := invokeConsumeHandler(ctx, handler, msg)
-		if result != ConsumeOK && result != ConsumeRetry && result != ConsumeDrop {
+		if result != ConsumeOK && result != ConsumeRetry && result != ConsumeRetryManaged && result != ConsumeDrop {
 			logger.Warn(ctx, "Kafka 消费结果未知，已按可重试处理", "status", result.String())
 			result = ConsumeRetry
 		}
@@ -306,7 +315,7 @@ func (c *consumer) processMessageWithRetry(
 			return nil
 		}
 
-		if c.maxHandlerRetries >= 0 && retries >= c.maxHandlerRetries {
+		if result != ConsumeRetryManaged && c.maxHandlerRetries >= 0 && retries >= c.maxHandlerRetries {
 			if err := c.commitMessageWithRetry(ctx, kafkaMsg); err != nil {
 				logConsumeCommitFailed(ctx, msg, err)
 				return err
@@ -316,7 +325,9 @@ func (c *consumer) processMessageWithRetry(
 		}
 
 		logConsumeRetry(ctx, msg, result)
-		retries++
+		if result != ConsumeRetryManaged {
+			retries++
+		}
 		if err := waitForRetry(ctx, delay); err != nil {
 			return err
 		}

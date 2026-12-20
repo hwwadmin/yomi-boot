@@ -17,6 +17,7 @@ type SysEventInboxDlq struct {
 	Topic          string         `gorm:"column:topic;size:200;not null"`                                        // Topic 是事件主题
 	Payload        string         `gorm:"column:payload;type:longtext"`                                          // Payload 是事件负载
 	ErrorMsg       string         `gorm:"column:error_msg;type:text"`                                            // ErrorMsg 是失败信息
+	Revision       int64          `gorm:"column:revision;not null;default:0"`                                    // 同一事件再次转入死信时递增，防止旧重投清理新失败
 	RetryCount     int            `gorm:"column:retry_count;not null;default:0"`                                 // RetryCount 是已重试次数
 	RetryLastTime  *time.Time     `gorm:"column:retry_last_time"`                                                // RetryLastTime 是最后重投时间
 	RetryAfterTime *time.Time     `gorm:"column:retry_after_time"`                                               // RetryAfterTime 是最早可重投时间

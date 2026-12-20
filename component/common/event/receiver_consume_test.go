@@ -40,7 +40,7 @@ func TestReceiverWrapHandlerGuardBranches(t *testing.T) {
 	}
 
 	t.Run("action 未配置返回 Retry", func(t *testing.T) {
-		if result := receiver.WrapHandler(nil)(ctx, validMsg); result != yomikafka.Retry() {
+		if result := receiver.WrapHandler(nil)(ctx, validMsg); result != yomikafka.ConsumeRetryManaged {
 			t.Fatalf("未配置 action 应 Retry，实际 %+v", result)
 		}
 	})
@@ -106,7 +106,7 @@ func TestReceiverWrapHandlerGuardBranches(t *testing.T) {
 		msg := yomikafka.Message{
 			Topic: "topic", Value: []byte(`{"eventId":"event-2","topic":"topic","payload":"p"}`),
 		}
-		if result := handler(ctx, msg); result != yomikafka.Retry() {
+		if result := handler(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 			t.Fatalf("他人持锁且未消费应 Retry，实际 %+v", result)
 		}
 
@@ -141,7 +141,7 @@ func TestReceiverWrapHandlerGuardBranches(t *testing.T) {
 			snowflaketest.NewTestGenerator(),
 		)
 		handler := receiver.WrapHandler(func(context.Context, Event) error { return nil })
-		if result := handler(ctx, validMsg); result != yomikafka.Retry() {
+		if result := handler(ctx, validMsg); result != yomikafka.ConsumeRetryManaged {
 			t.Fatalf("Redis 不可用应 Retry，实际 %+v", result)
 		}
 	})

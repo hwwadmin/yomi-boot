@@ -49,13 +49,16 @@ func (p *Consumer) Init(ctx context.Context, slot *plugin.PluginSlot) error {
 }
 
 // Close 停止全部 Kafka 消费者
-func (p *Consumer) Close(context.Context) error {
+func (p *Consumer) Close(ctx context.Context) error {
 	if p.consumer == nil {
 		return nil
 	}
-	err := p.consumer.Close()
+	consumer := p.consumer
 	p.consumer = nil
-	return err
+	if closer, ok := consumer.(interface{ CloseContext(context.Context) error }); ok {
+		return closer.CloseContext(ctx)
+	}
+	return consumer.Close()
 }
 
 // Service 返回 Kafka 消费者管理器；未启用时返回 nil

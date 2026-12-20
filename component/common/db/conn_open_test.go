@@ -6,6 +6,7 @@ package db
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -305,4 +306,41 @@ func TestIdleKeeperLoopOnClosedDB(t *testing.T) {
 	// 关闭后巡检失败应只记日志，Stop 正常返回
 	time.Sleep(50 * time.Millisecond)
 	k.Stop()
+}
+
+// TCP 可连接但不响应协议握手时，启动也必须遵守 ctx 期限。
+func TestOpenHandshakeDeadline(t *testing.T) {
+	for _, typ := range []enums.DbType{enums.MySQL, enums.Postgres} {
+		t.Run(string(typ), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			port := listener.Addr().(*net.TCPAddr).Port
+			cfg := mockMySQLConfig(port, "test", nil)
+			if typ == enums.Postgres {
+				cfg = mockPostgresConfig(port, "test", nil)
+			}
+			cfg.Host = "127.0.0.1"
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				conn, err := Open(ctx, cfg)
+				if conn != nil {
+					_ = conn.Close()
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("握手超时错误 = %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("数据库握手未响应启动超时")
+			}
+		})
+	}
 }

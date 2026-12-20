@@ -28,7 +28,7 @@ type ConsumerConfig struct {
 	MaxBytes          int           // MaxBytes 是单次拉取最大字节数，0 表示使用默认值
 	MaxWait           time.Duration // MaxWait 是拉取等待时长，0 表示使用默认值
 	StartOffset       int64         // StartOffset 是消费组尚无提交位点时的起始位置。0 沿用管理器；仅支持最早（kafka.FirstOffset，-2）或最新（kafka.LastOffset，-1）
-	MaxHandlerRetries *int          // MaxHandlerRetries 是 handler 返回 Retry 时的最大重试次数；nil 默认 -1（无限），0 不重试，N>0 最多重试 N 次
+	MaxHandlerRetries *int          // MaxHandlerRetries 是普通 handler 返回 Retry 时的最大重试次数；nil 默认 -1（无限），0 不重试，N>0 最多重试 N 次
 }
 
 // Message 表示一条已消费的 Kafka 消息
@@ -42,15 +42,16 @@ type Message struct {
 	Headers   []Header  // Headers 是消息头
 }
 
-// ConsumeResult 是消费处理的三态结果。
+// ConsumeResult 是消费处理结果。
 // 成功和丢弃提交偏移量，重试不提交。零值是重试，handler 漏返回时不会误提交。
 type ConsumeResult int
 
 // 消费处理结果
 const (
-	ConsumeRetry ConsumeResult = iota // 可重试失败，不提交偏移量
-	ConsumeOK                         // 处理成功，提交偏移量
-	ConsumeDrop                       // 不可恢复，提交偏移量后跳过
+	ConsumeRetry        ConsumeResult = iota // 可重试失败，不提交偏移量
+	ConsumeOK                                // 处理成功，提交偏移量
+	ConsumeDrop                              // 不可恢复，提交偏移量后跳过
+	ConsumeRetryManaged                      // 由业务组件管理重试和死信，Kafka 不得按本地次数提交
 )
 
 // String 返回结果名称，未知值带上原始数字
@@ -62,6 +63,8 @@ func (r ConsumeResult) String() string {
 		return "retry"
 	case ConsumeDrop:
 		return "drop"
+	case ConsumeRetryManaged:
+		return "retry-managed"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(r))
 	}

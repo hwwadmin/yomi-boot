@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS t_sys_event_outbox
     topic        VARCHAR(200)  NOT NULL,
     payload      TEXT          DEFAULT NULL,
     status       VARCHAR(20)   NOT NULL DEFAULT 'PENDING',
+    fetch_token  VARCHAR(36)   NOT NULL DEFAULT '',
     fetch_time   TIMESTAMP     DEFAULT NULL,
     sent_time    TIMESTAMP     DEFAULT NULL,
     create_time  TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -74,6 +75,7 @@ COMMENT ON COLUMN t_sys_event_outbox.event_id IS '事件ID（全局唯一）';
 COMMENT ON COLUMN t_sys_event_outbox.topic IS '事件主题';
 COMMENT ON COLUMN t_sys_event_outbox.payload IS '事件内容负载';
 COMMENT ON COLUMN t_sys_event_outbox.status IS '事件状态: PENDING-待处理, FETCHED-已抓取, SENT_SUCCESS-发送成功, SENT_FAIL-发送失败';
+COMMENT ON COLUMN t_sys_event_outbox.fetch_token IS '本轮认领标识';
 COMMENT ON COLUMN t_sys_event_outbox.fetch_time IS '事件抓取时间';
 COMMENT ON COLUMN t_sys_event_outbox.sent_time IS '事件发送成功时间';
 COMMENT ON COLUMN t_sys_event_outbox.create_time IS '创建时间';
@@ -129,6 +131,7 @@ CREATE TABLE IF NOT EXISTS t_sys_event_inbox_dlq
     topic             VARCHAR(200)  NOT NULL,
     payload           TEXT          DEFAULT NULL,
     error_msg         TEXT          DEFAULT NULL,
+    revision          BIGINT        NOT NULL DEFAULT 0,
     retry_count       INT           NOT NULL DEFAULT 0,
     retry_last_time   TIMESTAMP     DEFAULT NULL,
     retry_after_time  TIMESTAMP     DEFAULT NULL,
@@ -152,6 +155,7 @@ COMMENT ON COLUMN t_sys_event_inbox_dlq.event_id IS '事件ID（全局唯一）'
 COMMENT ON COLUMN t_sys_event_inbox_dlq.topic IS '事件主题';
 COMMENT ON COLUMN t_sys_event_inbox_dlq.payload IS '事件内容负载';
 COMMENT ON COLUMN t_sys_event_inbox_dlq.error_msg IS '失败信息';
+COMMENT ON COLUMN t_sys_event_inbox_dlq.revision IS '再次转入死信时递增';
 COMMENT ON COLUMN t_sys_event_inbox_dlq.retry_count IS '已重试次数（不含首次处理）';
 COMMENT ON COLUMN t_sys_event_inbox_dlq.retry_last_time IS '最后重投时间';
 COMMENT ON COLUMN t_sys_event_inbox_dlq.retry_after_time IS '最早可重投时间';

@@ -185,7 +185,7 @@ func (p *Processor) push(ctx context.Context, row model.SysEventOutbox) error {
 		logger.Error(ctx, "[消息队列事件]推送失败",
 			"eventId", row.EventID, "topic", row.Topic, "error", err)
 		if txErr := p.txExecutor.Run(ctx, func(txCtx context.Context) error {
-			updated, updateErr := p.outboxRepo.MarkSentFail(txCtx, row.ID)
+			updated, updateErr := p.outboxRepo.MarkSentFail(txCtx, row.ID, row.FetchToken)
 			if updateErr != nil {
 				return updateErr
 			}
@@ -209,7 +209,7 @@ func (p *Processor) push(ctx context.Context, row model.SysEventOutbox) error {
 	row.SentTime = &sentTime
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistGraceTimeout)
 	defer cancel()
-	updated, updateErr := p.outboxRepo.MarkSentSuccess(persistCtx, row.ID, sentTime)
+	updated, updateErr := p.outboxRepo.MarkSentSuccess(persistCtx, row.ID, sentTime, row.FetchToken)
 	if updateErr != nil {
 		logger.Error(ctx, "[消息队列事件]发送成功但状态回写失败",
 			"eventId", row.EventID, "topic", row.Topic, "error", updateErr)
@@ -234,17 +234,20 @@ func (p *Processor) restoreFetchedEvents(ctx context.Context, rows []model.SysEv
 	if len(rows) == 0 {
 		return
 	}
-	ids := make([]int64, 0, len(rows))
+	byToken := make(map[string][]int64)
 	for i := range rows {
-		ids = append(ids, rows[i].ID)
+		token := rows[i].FetchToken
+		byToken[token] = append(byToken[token], rows[i].ID)
 	}
 	logger.Error(ctx, "[消息队列事件]提交发送线程池失败，准备批量恢复为 PENDING",
-		"count", len(ids), "error", cause, "sample", buildOutboxSample(rows))
+		"count", len(rows), "error", cause, "sample", buildOutboxSample(rows))
 	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistGraceTimeout)
 	defer cancel()
-	if err := p.outboxRepo.RestorePendingBatch(restoreCtx, ids); err != nil {
-		logger.Error(ctx, "[消息队列事件]批量恢复 PENDING 失败，将依赖 FETCHED 超时回收",
-			"count", len(ids), "error", err)
+	for token, ids := range byToken {
+		if err := p.outboxRepo.RestorePendingBatch(restoreCtx, ids, token); err != nil {
+			logger.Error(ctx, "[消息队列事件]批量恢复 PENDING 失败，将依赖 FETCHED 超时回收",
+				"count", len(ids), "error", err)
+		}
 	}
 }
 
@@ -253,7 +256,7 @@ func (p *Processor) markSentSuccessWithRetry(ctx context.Context, row *model.Sys
 	row.Status = model.OutboxStatusSentSuccess
 	row.SentTime = &sentTime
 	for retry := 1; retry <= sentSuccessPersistRetryTimes; retry++ {
-		updated, updateErr := p.outboxRepo.MarkSentSuccess(ctx, row.ID, sentTime)
+		updated, updateErr := p.outboxRepo.MarkSentSuccess(ctx, row.ID, sentTime, row.FetchToken)
 		if updateErr == nil {
 			if updated {
 				return true

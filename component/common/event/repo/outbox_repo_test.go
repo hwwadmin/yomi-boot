@@ -171,7 +171,7 @@ func TestOutboxRepoMarkFetchedBatchOnlyPending(t *testing.T) {
 
 	r := repo.NewOutboxRepo(gormDB)
 	now := time.Now()
-	fetched, err := r.MarkFetchedBatch(context.Background(), []int64{1, 2, 3}, now)
+	fetched, _, err := r.MarkFetchedBatch(context.Background(), []int64{1, 2, 3}, now)
 	if err != nil {
 		t.Fatalf("标记 FETCHED 失败: %v", err)
 	}
@@ -296,13 +296,13 @@ func TestOutboxRepoMarkSentSuccessOnlyFetched(t *testing.T) {
 
 	r := repo.NewOutboxRepo(gormDB)
 	now := time.Now()
-	if updated, err := r.MarkSentSuccess(context.Background(), 1, now); err != nil || !updated {
+	if updated, err := r.MarkSentSuccess(context.Background(), 1, now, ""); err != nil || !updated {
 		t.Fatalf("FETCHED 记录应更新成功: updated=%v err=%v", updated, err)
 	}
-	if updated, err := r.MarkSentSuccess(context.Background(), 2, now); err != nil || updated {
+	if updated, err := r.MarkSentSuccess(context.Background(), 2, now, ""); err != nil || updated {
 		t.Fatalf("SENT_SUCCESS 记录不应再次更新: updated=%v err=%v", updated, err)
 	}
-	if updated, err := r.MarkSentSuccess(context.Background(), 3, now); err != nil || updated {
+	if updated, err := r.MarkSentSuccess(context.Background(), 3, now, ""); err != nil || updated {
 		t.Fatalf("PENDING 记录不应被覆盖: updated=%v err=%v", updated, err)
 	}
 }
@@ -324,10 +324,10 @@ func TestOutboxRepoMarkSentFailOnlyFetched(t *testing.T) {
 	}
 
 	r := repo.NewOutboxRepo(gormDB)
-	if updated, err := r.MarkSentFail(context.Background(), 1); err != nil || !updated {
+	if updated, err := r.MarkSentFail(context.Background(), 1, ""); err != nil || !updated {
 		t.Fatalf("FETCHED 记录应更新为 SENT_FAIL: updated=%v err=%v", updated, err)
 	}
-	if updated, err := r.MarkSentFail(context.Background(), 2); err != nil || updated {
+	if updated, err := r.MarkSentFail(context.Background(), 2, ""); err != nil || updated {
 		t.Fatalf("SENT_SUCCESS 记录不应被覆盖: updated=%v err=%v", updated, err)
 	}
 }
@@ -377,7 +377,7 @@ func TestOutboxRepoRestorePendingBatch(t *testing.T) {
 	}
 
 	r := repo.NewOutboxRepo(gormDB)
-	if err := r.RestorePendingBatch(context.Background(), []int64{1, 2, 3}); err != nil {
+	if err := r.RestorePendingBatch(context.Background(), []int64{1, 2, 3}, ""); err != nil {
 		t.Fatalf("批量恢复失败: %v", err)
 	}
 
