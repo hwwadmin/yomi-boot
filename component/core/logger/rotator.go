@@ -196,6 +196,7 @@ func (r *FileRotator) rotateLocked(today string) (err error) {
 		r.file = nil
 	}
 	active := r.activePath()
+	var compressPath string
 	info, err := os.Stat(active)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -212,15 +213,7 @@ func (r *FileRotator) rotateLocked(today string) (err error) {
 			return errors.Wrap(err, "滚动日志 rename 失败")
 		}
 		if r.compress {
-			// 本包自带的 goroutine 不得因 panic 打崩进程；日志走 Stderr，避免再经写日志路径递归
-			go func() {
-				defer func() {
-					if rec := recover(); rec != nil {
-						_, _ = fmt.Fprintf(os.Stderr, "日志压缩 goroutine panic: %v\n", rec)
-					}
-				}()
-				compressHistoryFile(historyPath)
-			}()
+			compressPath = historyPath
 		}
 	}
 
@@ -230,7 +223,7 @@ func (r *FileRotator) rotateLocked(today string) (err error) {
 	}
 
 	// 锁内只做 rename / 开新文件；目录遍历与删除放到异步清理，避免阻塞业务 Write
-	r.scheduleCleanup()
+	r.scheduleCleanup(compressPath)
 
 	f, err := os.OpenFile(active, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -269,14 +262,17 @@ func (r *FileRotator) reopenActiveLocked() error {
 	return nil
 }
 
-// scheduleCleanup 异步执行历史清理；已有清理在跑则跳过，避免叠跑
-func (r *FileRotator) scheduleCleanup() {
+// scheduleCleanup 在后台先完成本次压缩，再用归档后的体积执行清理。
+func (r *FileRotator) scheduleCleanup(compressPath string) {
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "日志清理 goroutine panic: %v\n", rec)
 			}
 		}()
+		if compressPath != "" {
+			compressHistoryFile(compressPath)
+		}
 		if !r.cleanupMu.TryLock() {
 			return
 		}
@@ -325,8 +321,16 @@ type historyFile struct {
 	size    int64
 }
 
+// 同一日志根目录下不同类型的 rotator 会清理彼此的文件。压缩之间可并行，
+// 清理只扫描稳定的历史文件，避免把正在压缩的 .log 和 .log.gz 算作两份。
+// 只在后台任务中使用，不占用 Write 所需的锁。
+var historyMu sync.RWMutex
+
 // cleanup 按 retention / max_backups / max_total_mb 优先级清理历史文件（不持 Write 锁）
 func (r *FileRotator) cleanup() error {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+
 	// 1) 按 retention 删除过期
 	cutoff := time.Now().In(r.location).AddDate(0, 0, -r.retentionDays)
 	cutoffDate := cutoff.Format("20060102")
@@ -400,6 +404,8 @@ func compressHistoryFile(path string) {
 	if strings.HasSuffix(path, ".gz") {
 		return
 	}
+	historyMu.RLock()
+	defer historyMu.RUnlock()
 	in, err := os.Open(path)
 	if err != nil {
 		return

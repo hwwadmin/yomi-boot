@@ -417,3 +417,60 @@ func TestDlqHandler_DeadRepoErrors(t *testing.T) {
 		ID: 2, Status: model.OutboxStatusFetched, EventID: "event-1", Topic: "topic",
 	})
 }
+
+type cancelOnSuccessPublisher struct {
+	*stubPublisher
+	cancel context.CancelFunc
+}
+
+func (p *cancelOnSuccessPublisher) PublishJSON(ctx context.Context, topic, key string, value any) error {
+	err := p.stubPublisher.PublishJSON(ctx, topic, key, value)
+	p.cancel()
+	return err
+}
+
+func TestOutboxDlqCompletesAfterAckOnShutdown(t *testing.T) {
+	db, out, dead, done := newOutboxTestDB(t)
+	defer done()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pub := &cancelOnSuccessPublisher{stubPublisher: &stubPublisher{}, cancel: cancel}
+	h := NewDlqHandler(cfg.Runtime{ServiceName: "svc", OutboxDlqMaxRetry: 5, OutboxDlqSize: 5}, out, dead, pub, tx.NewLocalRunner(db), nil)
+	row := model.SysEventOutbox{ID: 1, Status: model.OutboxStatusSentFail, Topic: "jobs", Payload: "value", EventID: "e", ServiceName: "svc"}
+	mustInsertOutboxRow(t, db, row)
+	mustInsertDlqRow(t, db, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "failure"})
+
+	// 首次清理失败后，补偿只应重试数据库事务，不能再次发布消息。
+	attempts := 0
+	if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail-first-cleanup", func(stmt *gorm.DB) {
+		attempts++
+		persistCtx := stmt.Statement.Context
+		bound, ok := tx.FromContext(persistCtx, db)
+		_, bounded := persistCtx.Deadline()
+		if !ok || !tx.IsTransaction(bound) || !bounded || persistCtx.Err() != nil {
+			t.Errorf("第 %d 次清理没有使用有效的限时事务", attempts)
+		}
+		if attempts == 1 {
+			_ = stmt.AddError(errors.New("transient delete error"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.processDlq(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var after model.SysEventOutbox
+	if err := db.First(&after, 1).Error; err != nil {
+		t.Fatal(err)
+	}
+	pending := countDlqRows(t, db)
+	if err := h.processDlq(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 {
+		t.Fatalf("预期首次清理失败后补偿一次，实际清理 %d 次", attempts)
+	}
+	if pub.calls() != 1 || pending != 0 || after.Status != model.OutboxStatusSentSuccess || after.SentTime == nil {
+		t.Fatalf("已确认的重投应回写成功且只发布一次: status=%s pending=%d calls=%d", after.Status, pending, pub.calls())
+	}
+}

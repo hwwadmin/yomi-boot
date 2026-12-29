@@ -122,6 +122,9 @@ func (d *DlqHandler) processDlq(ctx context.Context) error {
 	}
 
 	for _, dlq := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		d.processOne(ctx, dlq, outboxMap[dlq.EventOutboxID])
 	}
 	return nil
@@ -178,13 +181,12 @@ func (d *DlqHandler) processOne(ctx context.Context, dlq model.SysEventOutboxDlq
 	}
 
 	logger.Info(ctx, "[消息队列事件]DLQ 消息推送成功", "eventId", outbox.EventID, "topic", outbox.Topic)
-	if err := d.dlqRepo.DeleteWithOutboxSuccess(ctx, &outbox, &dlq, now, d.outboxRepo); err != nil {
-		logger.Error(ctx, "[消息队列事件]DLQ 消息已发送成功但状态回写失败",
-			"eventId", outbox.EventID, "topic", outbox.Topic, "error", err)
-		if !d.markSentSuccessAndClearDlqWithRetry(ctx, &outbox, &dlq, now) {
-			logger.Error(ctx, "[消息队列事件]DLQ 消息已发送成功但状态或 DLQ 清理仍未完成，请尽快人工核查，避免重复发送",
-				"eventId", outbox.EventID, "topic", outbox.Topic)
-		}
+	// 首次回写与补偿都在事务中完成，共享独立于停机信号的时间预算。
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistGraceTimeout)
+	defer cancel()
+	if !d.markSentSuccessAndClearDlqWithRetry(persistCtx, &outbox, &dlq, time.Now()) {
+		logger.Error(ctx, "[消息队列事件]DLQ 消息已发送成功但状态或 DLQ 清理仍未完成，请尽快人工核查，避免重复发送",
+			"eventId", outbox.EventID, "topic", outbox.Topic)
 	}
 }
 
@@ -195,17 +197,21 @@ func (d *DlqHandler) markSentSuccessAndClearDlqWithRetry(
 	dlq *model.SysEventOutboxDlq,
 	sentTime time.Time,
 ) bool {
-	for retry := 1; retry <= sentSuccessPersistRetryTimes; retry++ {
+	for retry := 0; retry <= sentSuccessPersistRetryTimes; retry++ {
 		err := d.txExecutor.Run(ctx, func(txCtx context.Context) error {
 			return d.dlqRepo.DeleteWithOutboxSuccess(txCtx, outbox, dlq, sentTime, d.outboxRepo)
 		})
 		if err == nil {
 			return true
 		}
-		logger.Error(ctx, "[消息队列事件]DLQ 消息发送成功后的状态回写补偿失败",
+		logger.Error(ctx, "[消息队列事件]DLQ 消息发送成功后的状态回写失败",
 			"retry", retry, "eventId", outbox.EventID, "topic", outbox.Topic, "error", err)
 		if retry < sentSuccessPersistRetryTimes {
-			time.Sleep(sentSuccessPersistRetryInterval)
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(sentSuccessPersistRetryInterval):
+			}
 		}
 	}
 	return false

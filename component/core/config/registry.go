@@ -31,6 +31,11 @@ func NewRegistry() *Registry {
 	}
 }
 
+// sectionKey 与 Viper 的大小写不敏感查找规则保持一致。Keys 仍返回注册时的原名。
+func sectionKey(key string) string {
+	return strings.ToLower(strings.TrimSpace(key))
+}
+
 // Register 注册配置段；key 为空或重复时 panic（Fail Fast）
 func (r *Registry) Register(sections ...Section) *Registry {
 	if r == nil {
@@ -43,12 +48,12 @@ func (r *Registry) Register(sections ...Section) *Registry {
 		if s == nil {
 			panic(errors.New("配置段不能为空"))
 		}
-		key := strings.TrimSpace(s.Key())
+		key := sectionKey(s.Key())
 		if key == "" {
 			panic(errors.New("配置段 key 不能为空"))
 		}
-		if _, exists := r.index[key]; exists {
-			panic(errors.Newf("配置段 key 重复注册: %s", key))
+		if previous, exists := r.index[key]; exists {
+			panic(errors.Newf("配置段 key 重复注册: %s 与 %s", previous.Key(), s.Key()))
 		}
 		target := reflect.ValueOf(s.Target())
 		if !target.IsValid() || target.Kind() != reflect.Pointer || target.IsNil() {
@@ -78,7 +83,7 @@ func (r *Registry) Has(key string) bool {
 	if r == nil || r.index == nil {
 		return false
 	}
-	_, ok := r.index[strings.TrimSpace(key)]
+	_, ok := r.index[sectionKey(key)]
 	return ok
 }
 
@@ -93,7 +98,7 @@ func (c *Config) Has(key string) bool {
 	if c == nil || c.sections == nil {
 		return false
 	}
-	_, ok := c.sections[strings.TrimSpace(key)]
+	_, ok := c.sections[sectionKey(key)]
 	return ok
 }
 
@@ -112,7 +117,7 @@ func MustSection[T any](c *Config, key string) *T {
 	if c == nil || c.sections == nil {
 		panic(errors.New("配置不能为空"))
 	}
-	normalized := strings.TrimSpace(key)
+	normalized := sectionKey(key)
 	s, ok := c.sections[normalized]
 	if !ok {
 		panic(errors.Newf("配置段不存在: %s", normalized))

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -950,4 +951,69 @@ func TestWorker_QueueAndDirectConstructors(t *testing.T) {
 		t.Fatal("队列满时 Submit 应超时")
 	}
 	close(hold)
+}
+
+func TestChannelCloseDrainsAcceptedWork(t *testing.T) {
+	pool, err := newChannelWorker(WorkConfig{Name: "drain", WorkNum: 1, Size: 1}, context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Start()
+	started, release := make(chan struct{}), make(chan struct{})
+	states := make(chan error, 2)
+	if err := pool.Submit(func(ctx context.Context) error {
+		close(started)
+		<-release
+		states <- ctx.Err()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := pool.Submit(func(ctx context.Context) error {
+		states <- ctx.Err()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- pool.Close() }()
+	<-pool.stopSubmit
+	close(release)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	close(states)
+	if len(states) != 2 {
+		t.Fatalf("应完成两个已接收的任务，实际 %d", len(states))
+	}
+	for err := range states {
+		if err != nil {
+			t.Fatalf("主动排空期间不应取消任务: %v", err)
+		}
+	}
+}
+
+func TestChannelDrainTimeoutCancelsActiveTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, err := NewWorker(WorkConfig{Name: "timeout", WorkNum: 1, Size: 1}, context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.Start()
+		started := make(chan struct{})
+		if err := pool.Submit(func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		start := time.Now()
+		if err := pool.Close(); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != channelDrainTimeout {
+			t.Fatalf("未按排空超时取消任务: elapsed=%v err=%v", time.Since(start), err)
+		}
+		pool.Wait()
+	})
 }

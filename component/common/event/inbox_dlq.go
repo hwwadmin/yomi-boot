@@ -68,6 +68,9 @@ func (d *InboxDlqHandler) processDlq(ctx context.Context) error {
 		return err
 	}
 	for i := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		d.processOne(ctx, &rows[i])
 	}
 	return nil
@@ -110,7 +113,10 @@ func (d *InboxDlqHandler) processOne(ctx context.Context, row *model.SysEventInb
 		return
 	}
 
-	if err := d.dlqRepo.DeleteReplayed(ctx, row.ID, row.Revision); err != nil {
+	// 已收到 broker 确认，允许当前版本的清理在轮询取消后限时完成。
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inboxDlqPersistTimeout)
+	defer cancel()
+	if err := d.dlqRepo.DeleteReplayed(persistCtx, row.ID, row.Revision); err != nil {
 		logger.Error(ctx, "[消息队列事件]收件箱死信重新投递成功但清理失败",
 			"eventId", row.EventID, "topic", row.Topic, "error", err)
 		return

@@ -257,3 +257,66 @@ func TestFileRotator_ValidationReopenAndCleanup(t *testing.T) {
 		t.Fatal("关闭后写入应失败")
 	}
 }
+
+func TestCleanupDuringHistoryCompression(t *testing.T) {
+	opts := RotatorOptions{
+		RootDir: t.TempDir(), LogType: "info", MaxSizeMB: 50,
+		RetentionDays: 7, MaxBackups: 2, MaxTotalMB: 128, Compress: true,
+	}
+	r, err := NewFileRotator(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	old := filepath.Join(r.dir, r.curDate+"-0000001.log")
+	path := filepath.Join(r.dir, r.curDate+"-0000002.log")
+	if err := os.WriteFile(old, []byte("prior"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	earlier := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(old, earlier, earlier); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	// 另一个日志类型的清理也会遍历同一根目录。等待 .gz 创建后立刻触发。
+	opts.LogType = "error"
+	other, err := NewFileRotator(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		compressHistoryFile(path)
+	}()
+	defer func() { <-done }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(path + ".gz"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("未产生压缩日志")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := other.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("压缩与清理重叠时误删了第一份历史: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("压缩后原文件未清理: %v", err)
+	}
+	if _, err := os.Stat(path + ".gz"); err != nil {
+		t.Fatal(err)
+	}
+}

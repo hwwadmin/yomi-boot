@@ -20,7 +20,8 @@ type WorkerService interface {
 	TrySubmit(handler WorkerHandler) error
 	// Pending 返回当前待处理任务数
 	Pending() int
-	// Close 停止接收新任务并排空已排队任务
+	// Close 停止接收新任务并等待任务退出。channel 后端主动关闭时先排空队列，
+	// 10 秒后取消任务上下文并在退出后返回 context.DeadlineExceeded。父上下文取消立即生效。
 	Close() error
 	// Wait 阻塞直至工作池停机完成
 	Wait()

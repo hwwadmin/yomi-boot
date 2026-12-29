@@ -66,8 +66,8 @@ const (
 // consumeLockUnlockTimeout 释放消费锁时调用 Redis 的最长等待，避免 Redis 不可用时永久阻塞（非持锁时长）
 const consumeLockUnlockTimeout = 5 * time.Second
 
-// inboxDlqInsertTimeout 写入收件箱死信的最长等待
-const inboxDlqInsertTimeout = 5 * time.Second
+// inboxDlqPersistTimeout 保存或清理收件箱死信的最长等待
+const inboxDlqPersistTimeout = 5 * time.Second
 
 // inboxDlqErrorMsgLimit 是收件箱死信错误信息的最大字符数，避免超过 text 列上限
 const inboxDlqErrorMsgLimit = 4000
@@ -97,7 +97,15 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 	}
 
 	trackRetries := r.trackInboxRetries()
-	return func(ctx context.Context, msg yomikafka.Message) yomikafka.ConsumeResult {
+	return func(ctx context.Context, msg yomikafka.Message) (outcome yomikafka.ConsumeResult) {
+		// 依赖或事务清理的 panic 不能降级为普通 Retry，否则 Kafka 可能按次数直接提交。
+		defer func() {
+			if fault := recover(); fault != nil {
+				outcome = yomikafka.ConsumeRetryManaged
+				logger.Error(ctx, "[消息队列事件]收件箱消费异常，保留重试",
+					"topic", msg.Topic, "partition", msg.Partition, "offset", msg.Offset, "panic", fault)
+			}
+		}()
 		if len(msg.Value) == 0 {
 			logger.Warn(ctx, "[消息队列事件]消息为空，已被抛弃")
 			return yomikafka.AckDrop()
@@ -106,6 +114,21 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		evt, ok := ParseAndValidate(msg.Value, true)
 		if !ok {
 			return yomikafka.AckDrop()
+		}
+
+		// 迁移主题后正文可能仍携带旧路由。业务处理、持久化和重投统一使用实际来源。
+		if msg.Topic != "" && evt.Topic != msg.Topic {
+			if columnTooLong(msg.Topic, maxTopicLen) {
+				logger.Error(ctx, "[消息队列事件]来源主题超过列宽，保留消息等待处理", "topic", msg.Topic)
+				return yomikafka.ConsumeRetryManaged
+			}
+			logger.Warn(ctx, "[消息队列事件]事件主题与来源不一致，采用 Kafka 主题",
+				"eventId", evt.EventID, "topic", msg.Topic, "payloadTopic", evt.Topic)
+			evt.Topic = msg.Topic
+		}
+		var retryKey string
+		if trackRetries {
+			retryKey = r.cfg.EventRetryCountKey(evt.Topic, msg.Partition, msg.Offset, evt.EventID)
 		}
 
 		// 在抢锁和重复查询前拒绝外层事务，避免未提交的 inbox 被当成已消费。
@@ -131,7 +154,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 			}
 			if exists {
 				if trackRetries {
-					r.resetInboxRetry(ctx, msg)
+					r.resetInboxRetry(ctx, retryKey)
 				}
 				logger.Warn(ctx, "[消息队列事件]重复且已入 inbox",
 					"eventId", evt.EventID, "topic", evt.Topic)
@@ -200,7 +223,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 				errors.Is(txErr, context.DeadlineExceeded) {
 				return yomikafka.ConsumeRetryManaged
 			}
-			retryCount, countErr := r.incrementInboxRetry(ctx, msg)
+			retryCount, countErr := r.incrementInboxRetry(ctx, retryKey)
 			if countErr != nil {
 				logger.Error(ctx, "[消息队列事件]累计重试次数失败",
 					"eventId", evt.EventID, "topic", evt.Topic, "error", countErr)
@@ -215,7 +238,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 					"retryCount", retryCount, "error", dlqErr)
 				return yomikafka.ConsumeRetryManaged
 			}
-			r.resetInboxRetry(ctx, msg)
+			r.resetInboxRetry(ctx, retryKey)
 			logger.Error(ctx, "[消息队列事件]重试次数已超限，已转入收件箱死信",
 				"eventId", evt.EventID, "topic", evt.Topic,
 				"retryCount", retryCount, "error", txErr)
@@ -225,13 +248,13 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		switch result {
 		case receiveSuccess:
 			if trackRetries {
-				r.resetInboxRetry(ctx, msg)
+				r.resetInboxRetry(ctx, retryKey)
 			}
 			logger.Info(ctx, "[消息队列事件]接收成功", "eventId", evt.EventID, "topic", evt.Topic)
 			return yomikafka.AckOK()
 		case receiveDuplicate:
 			if trackRetries {
-				r.resetInboxRetry(ctx, msg)
+				r.resetInboxRetry(ctx, retryKey)
 			}
 			logger.Warn(ctx, "[消息队列事件]重复", "eventId", evt.EventID, "topic", evt.Topic)
 			return yomikafka.AckOK()
@@ -263,14 +286,14 @@ func (r *Receiver) shouldMoveToInboxDlq(retryCount int) bool {
 
 // incrementInboxRetry 累加该 Kafka 消息的失败次数，返回不含首次处理的重试次数。
 // Redis 不可用时返回错误，调用方应继续重试，不能据此转入死信。
-func (r *Receiver) incrementInboxRetry(ctx context.Context, msg yomikafka.Message) (int, error) {
+func (r *Receiver) incrementInboxRetry(ctx context.Context, key string) (int, error) {
 	if r.redis == nil {
 		return 0, errors.New("event: Redis 服务未初始化")
 	}
 	result, err := r.redis.OpsScript4Eval(
 		ctx,
 		luaInboxRetryIncr,
-		[]string{r.cfg.RetryCountKey(msg.Topic, msg.Partition, msg.Offset)},
+		[]string{key},
 		inboxRetryCountTTL.Milliseconds(),
 	)
 	if err != nil {
@@ -284,14 +307,13 @@ func (r *Receiver) incrementInboxRetry(ctx context.Context, msg yomikafka.Messag
 }
 
 // resetInboxRetry 删除该 Kafka 消息的失败次数。删除失败只记日志，键会按 TTL 过期。
-func (r *Receiver) resetInboxRetry(ctx context.Context, msg yomikafka.Message) {
+func (r *Receiver) resetInboxRetry(ctx context.Context, key string) {
 	if r.redis == nil {
 		return
 	}
-	key := r.cfg.RetryCountKey(msg.Topic, msg.Partition, msg.Offset)
 	if err := r.redis.OpsKey4Delete(ctx, key); err != nil {
 		logger.Error(ctx, "[消息队列事件]清除重试计数失败",
-			"topic", msg.Topic, "partition", msg.Partition, "offset", msg.Offset, "error", err)
+			"retryKey", key, "error", err)
 	}
 }
 
@@ -316,7 +338,7 @@ func (r *Receiver) moveToInboxDlq(ctx context.Context, evt Event, cause error, r
 	if err != nil {
 		return err
 	}
-	dlqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inboxDlqInsertTimeout)
+	dlqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inboxDlqPersistTimeout)
 	defer cancel()
 	return r.inboxDlqRepo.Insert(dlqCtx, &model.SysEventInboxDlq{
 		ID:          id,

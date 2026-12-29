@@ -18,6 +18,9 @@ var _ WorkerService = (*channelWorker)(nil)
 
 const channelBackend = "channel"
 
+// 主动关闭先给已接收任务留出执行时间，再通知仍未完成的任务取消。
+const channelDrainTimeout = 10 * time.Second
+
 // channelStatus channel 工作池状态
 type channelStatus int
 
@@ -29,17 +32,19 @@ const (
 
 // channelWorker 基于 channel 的任务队列工作池
 type channelWorker struct {
-	status    channelStatus
-	mu        sync.Mutex
-	stopOnce  sync.Once
-	stopDone  chan struct{}
-	submitWg  sync.WaitGroup
-	stopWg    sync.WaitGroup
-	cfg       WorkConfig
-	parentCtx context.Context
-	ctx       context.Context
-	cancel    context.CancelFunc
-	jobs      chan WorkerHandler
+	status     channelStatus
+	mu         sync.Mutex
+	stopOnce   sync.Once
+	stopDone   chan struct{}
+	stopSubmit chan struct{}
+	stopErr    error
+	submitWg   sync.WaitGroup
+	stopWg     sync.WaitGroup
+	cfg        WorkConfig
+	parentCtx  context.Context
+	ctx        context.Context
+	cancel     context.CancelFunc
+	jobs       chan WorkerHandler
 }
 
 // newChannelWorker 创建 channel 工作池
@@ -50,13 +55,14 @@ func newChannelWorker(cfg WorkConfig, parentCtx context.Context) (*channelWorker
 	parentCtx = appctx.OrBackground(parentCtx)
 	ctx, cancel := context.WithCancel(parentCtx)
 	return &channelWorker{
-		status:    channelStatusInit,
-		stopDone:  make(chan struct{}),
-		cfg:       cfg,
-		parentCtx: parentCtx,
-		ctx:       ctx,
-		cancel:    cancel,
-		jobs:      make(chan WorkerHandler, cfg.Size),
+		status:     channelStatusInit,
+		stopDone:   make(chan struct{}),
+		stopSubmit: make(chan struct{}),
+		cfg:        cfg,
+		parentCtx:  parentCtx,
+		ctx:        ctx,
+		cancel:     cancel,
+		jobs:       make(chan WorkerHandler, cfg.Size),
 	}, nil
 }
 
@@ -105,7 +111,7 @@ func (w *channelWorker) SubmitContext(ctx context.Context, handler WorkerHandler
 	}
 
 	w.mu.Lock()
-	if w.status != channelStatusRunning {
+	if w.status != channelStatusRunning || w.ctx.Err() != nil {
 		w.mu.Unlock()
 		return errors.Newf("worker.%s.not_run", w.cfg.Name)
 	}
@@ -125,7 +131,7 @@ func (w *channelWorker) SubmitContext(ctx context.Context, handler WorkerHandler
 	select {
 	case w.jobs <- handler:
 		return nil
-	case <-w.ctx.Done():
+	case <-w.stopSubmit:
 		return errors.Newf("worker.%s.stopped", w.cfg.Name)
 	case <-ctx.Done():
 		return ctx.Err()
@@ -141,7 +147,7 @@ func (w *channelWorker) TrySubmit(handler WorkerHandler) error {
 	}
 
 	w.mu.Lock()
-	if w.status != channelStatusRunning {
+	if w.status != channelStatusRunning || w.ctx.Err() != nil {
 		w.mu.Unlock()
 		return errors.Newf("worker.%s.not_run", w.cfg.Name)
 	}
@@ -152,7 +158,7 @@ func (w *channelWorker) TrySubmit(handler WorkerHandler) error {
 	select {
 	case w.jobs <- handler:
 		return nil
-	case <-w.ctx.Done():
+	case <-w.stopSubmit:
 		return errors.Newf("worker.%s.stopped", w.cfg.Name)
 	default:
 		return errors.Newf("worker.%s.queue_full", w.cfg.Name)
@@ -167,7 +173,7 @@ func (w *channelWorker) Pending() int {
 // Close 停止接收新任务并排空已排队任务
 func (w *channelWorker) Close() error {
 	w.shutdown()
-	return nil
+	return w.stopErr
 }
 
 // Wait 阻塞直至工作池停机完成
@@ -188,10 +194,16 @@ func (w *channelWorker) shutdown() {
 		w.status = channelStatusClosed
 		w.mu.Unlock()
 
-		w.cancel()
+		// 唤醒阻塞提交者，任务上下文仍随父上下文取消。
+		close(w.stopSubmit)
 		w.submitWg.Wait()
 		close(w.jobs)
+		timer := time.AfterFunc(channelDrainTimeout, w.cancel)
 		w.stopWg.Wait()
+		if !timer.Stop() {
+			w.stopErr = context.DeadlineExceeded
+		}
+		w.cancel()
 
 		logger.InfoWithoutCtx(fmt.Sprintf("worker.%s.stop", w.cfg.Name), "backend", channelBackend)
 	})

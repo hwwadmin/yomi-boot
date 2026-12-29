@@ -26,7 +26,7 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "加载配置文件失败")
 	}
-	expanded, err := ExpandEnvDefaults(string(raw))
+	expanded, err := expandYAMLScalars(string(raw))
 	if err != nil {
 		return nil, errors.Wrap(err, "展开配置占位符失败")
 	}
@@ -48,11 +48,12 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	defer reg.loadMu.Unlock()
 	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys()}
 	for i, s := range reg.sections {
+		key := sectionKey(s.Key())
 		target := cloneSetting(reg.defaults[i]).Interface()
-		if err := v.UnmarshalKey(s.Key(), target); err != nil {
+		if err := v.UnmarshalKey(key, target); err != nil {
 			return nil, errors.Wrap(err, "解析配置段失败: %s", s.Key())
 		}
-		cfg.sections[s.Key()] = target
+		cfg.sections[key] = target
 	}
 
 	for _, s := range reg.sections {
@@ -63,7 +64,7 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	// 全部校验通过才更新注册目标，保持返回的快照与注册目标相互独立。
 	for _, s := range reg.sections {
 		dst := reflect.ValueOf(s.Target()).Elem()
-		dst.Set(cloneSetting(reflect.ValueOf(cfg.sections[s.Key()])).Elem())
+		dst.Set(cloneSetting(reflect.ValueOf(cfg.sections[sectionKey(s.Key())])).Elem())
 	}
 	return cfg, nil
 }
@@ -78,12 +79,13 @@ func validateSection(s Section, cfg *Config) error {
 	value := target.Elem()
 	previous := reflect.New(value.Type()).Elem()
 	previous.Set(value)
-	candidate := reflect.ValueOf(cfg.sections[s.Key()])
+	key := sectionKey(s.Key())
+	candidate := reflect.ValueOf(cfg.sections[key])
 	value.Set(candidate.Elem())
-	cfg.sections[s.Key()] = target.Interface()
+	cfg.sections[key] = target.Interface()
 	defer func() {
 		candidate.Elem().Set(value)
-		cfg.sections[s.Key()] = candidate.Interface()
+		cfg.sections[key] = candidate.Interface()
 		value.Set(previous)
 	}()
 	return s.Validate(cfg)
@@ -96,7 +98,13 @@ func yamlRootKeys(expanded string) ([]string, error) {
 		return nil, err
 	}
 	keys := make([]string, 0, len(root))
+	seen := make(map[string]string, len(root))
 	for k := range root {
+		key := sectionKey(k)
+		if other, found := seen[key]; found {
+			return nil, errors.Newf("配置根 key 重复: %s 与 %s", other, k)
+		}
+		seen[key] = k
 		keys = append(keys, k)
 	}
 	return keys, nil

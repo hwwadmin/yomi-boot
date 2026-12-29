@@ -302,3 +302,20 @@ func TestRunContextCanceledBeforeFactory(t *testing.T) {
 		t.Fatal("ctx 已取消时不应调用 factory")
 	}
 }
+
+func TestRunContextReleasePanicPreservesDrainError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	drainErr := errors.New("drain fault")
+	calls := 0
+	app := &App{
+		HTTPServer: &http.Server{Addr: "127.0.0.1:0"},
+		OnReady:    []Hook{func(context.Context) error { cancel(); return nil }},
+		OnDraining: []Hook{func(context.Context) error { return drainErr }},
+		Release:    func(context.Context) error { calls++; panic("release fault") },
+	}
+	err := RunContext(ctx, func(context.Context) *App { return app })
+	if calls != 1 || !errors.Is(err, drainErr) || !strings.Contains(err.Error(), "release fault") {
+		t.Fatalf("释放次数或聚合错误不符: calls=%d err=%v", calls, err)
+	}
+}

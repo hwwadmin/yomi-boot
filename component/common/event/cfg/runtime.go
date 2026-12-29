@@ -42,11 +42,17 @@ func (c Runtime) LockKey(eventID string) string {
 	return "event:receiver:lock:" + c.ServiceName + ":" + eventID
 }
 
-// RetryCountKey 返回单条 Kafka 消息的消费失败次数 Redis Key。
-// 键按位点区分：死信重投会生成新偏移量，并重新获得一份重试额度。
+// RetryCountKey 返回旧版按位点记录的计数键。存量键按原 TTL 过期。
+// Deprecated: 请改用 EventRetryCountKey，防止主题重建后不同事件共用计数。
 func (c Runtime) RetryCountKey(topic string, partition int, offset int64) string {
 	return "event:receiver:retry:" + c.ServiceName + ":" + topic + ":" +
 		strconv.Itoa(partition) + ":" + strconv.FormatInt(offset, 10)
+}
+
+// EventRetryCountKey 同时区分事件和位点。主题重建、死信重投都应获得新额度。
+func (c Runtime) EventRetryCountKey(topic string, partition int, offset int64, eventID string) string {
+	return "event:receiver:retry_v2:" + c.ServiceName + ":" + topic + ":" +
+		strconv.Itoa(partition) + ":" + strconv.FormatInt(offset, 10) + ":" + eventID
 }
 
 // RoundRobinName 构造轮询任务名

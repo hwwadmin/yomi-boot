@@ -67,14 +67,14 @@ func TestInboxRetryCountInRedis(t *testing.T) {
 		cfg:   cfg.Runtime{ServiceName: "svc"},
 	}
 	msg := yomikafka.Message{Topic: "topic", Partition: 1, Offset: 10}
-	key := receiver.cfg.RetryCountKey(msg.Topic, msg.Partition, msg.Offset)
-	if key != "event:receiver:retry:svc:topic:1:10" {
+	key := receiver.cfg.EventRetryCountKey(msg.Topic, msg.Partition, msg.Offset, "event-1")
+	if key != "event:receiver:retry_v2:svc:topic:1:10:event-1" {
 		t.Fatalf("重试计数键不符: %s", key)
 	}
 
 	ctx := context.Background()
 	for i := 0; i < 3; i++ {
-		got, err := receiver.incrementInboxRetry(ctx, msg)
+		got, err := receiver.incrementInboxRetry(ctx, key)
 		if err != nil {
 			t.Fatalf("第 %d 次累加失败: %v", i+1, err)
 		}
@@ -91,7 +91,7 @@ func TestInboxRetryCountInRedis(t *testing.T) {
 		t.Fatalf("重试计数 TTL 应接近 7 天，实际 %s", ttl)
 	}
 
-	receiver.resetInboxRetry(ctx, msg)
+	receiver.resetInboxRetry(ctx, key)
 	exists, err := client.Exists(ctx, key).Result()
 	if err != nil {
 		t.Fatalf("检查重试计数键失败: %v", err)
@@ -99,7 +99,7 @@ func TestInboxRetryCountInRedis(t *testing.T) {
 	if exists != 0 {
 		t.Fatal("重置后重试计数键应被删除")
 	}
-	got, err := receiver.incrementInboxRetry(ctx, msg)
+	got, err := receiver.incrementInboxRetry(ctx, key)
 	if err != nil {
 		t.Fatalf("重置后累加失败: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestInboxRetryCountInRedis(t *testing.T) {
 		t.Fatalf("重置后第一次累加期望 0，实际 %d", got)
 	}
 
-	if _, err := (&Receiver{cfg: receiver.cfg}).incrementInboxRetry(ctx, msg); err == nil {
+	if _, err := (&Receiver{cfg: receiver.cfg}).incrementInboxRetry(ctx, key); err == nil {
 		t.Fatal("Redis 未初始化时累加应返回错误")
 	}
 }
@@ -245,7 +245,7 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 	if inboxCount != 0 {
 		t.Fatalf("业务事务应回滚，inbox 期望 0 条，实际 %d 条", inboxCount)
 	}
-	exists, err := client.Exists(ctx, "event:receiver:retry:svc:topic:0:1").Result()
+	exists, err := client.Exists(ctx, "event:receiver:retry_v2:svc:topic:0:1:event-1").Result()
 	if err != nil {
 		t.Fatalf("检查重试计数键失败: %v", err)
 	}
@@ -408,7 +408,7 @@ func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
 	if result := handler(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("上下文取消应重试，实际 %s", result)
 	}
-	exists, err := client.Exists(ctx, "event:receiver:retry:svc:topic:0:9").Result()
+	exists, err := client.Exists(ctx, "event:receiver:retry_v2:svc:topic:0:9:event-cancel").Result()
 	if err != nil {
 		t.Fatalf("检查重试计数键失败: %v", err)
 	}
@@ -484,11 +484,11 @@ func TestReceiver_RetryCounterAndDlqID(t *testing.T) {
 		inboxDlqRepo: &repo.InboxDlqRepo{},
 		idGen:        failIDGen{},
 	}
-	msg := yomikafka.Message{Topic: "topic", Partition: 1, Offset: 2}
-	if _, err := receiver.incrementInboxRetry(context.Background(), msg); err == nil {
+	key := receiver.cfg.EventRetryCountKey("topic", 1, 2, "event-1")
+	if _, err := receiver.incrementInboxRetry(context.Background(), key); err == nil {
 		t.Fatal("异常计数类型应返回错误")
 	}
-	receiver.resetInboxRetry(context.Background(), msg)
+	receiver.resetInboxRetry(context.Background(), key)
 	if err := receiver.moveToInboxDlq(context.Background(), Event{EventID: "event-1"}, errors.New("boom"), 2); err == nil {
 		t.Fatal("ID 生成失败应返回错误")
 	}
@@ -496,7 +496,7 @@ func TestReceiver_RetryCounterAndDlqID(t *testing.T) {
 
 func TestReceiver_GuardBranches(t *testing.T) {
 	receiver := &Receiver{}
-	receiver.resetInboxRetry(context.Background(), yomikafka.Message{})
+	receiver.resetInboxRetry(context.Background(), "")
 	if _, err := redisInteger(7); err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ package kafka_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -269,5 +270,41 @@ func TestPublisherSameKeySamePartition(t *testing.T) {
 	}
 	if len(partitions) != 3 {
 		t.Fatalf("应收到 3 个键，实际 %v", partitions)
+	}
+}
+
+func TestPublisherKeepsSnapshotAfterTimeout(t *testing.T) {
+	topic := fmt.Sprintf("sync-buffers-%d", time.Now().UnixNano())
+	b := kafkatest.NewMockBroker(t, kafkatest.SeedTopics(1, topic))
+	cfg := b.PublisherConfig()
+	cfg.BatchSize = 8
+	cfg.BatchTimeoutSeconds = 30
+	p, err := kafka.NewPublisher(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	req := kafka.PublishRequest{
+		Topic: topic, Key: []byte("key-A"), Value: []byte("value-A"),
+		Headers: []kafka.Header{{Key: "record", Value: []byte("header-A")}},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = p.Publish(ctx, req)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("unexpected publish result", err)
+	}
+	copy(req.Key, "key-B")
+	copy(req.Value, "value-B")
+	copy(req.Headers[0].Value, "header-B")
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	msg := readOne(t, b, topic)
+	if len(msg.Headers) != 1 {
+		t.Fatal("missing header")
+	}
+	if string(msg.Key) != "key-A" || string(msg.Value) != "value-A" || string(msg.Headers[0].Value) != "header-A" {
+		t.Fatalf("超时返回后在途消息被改写: %+v", msg)
 	}
 }

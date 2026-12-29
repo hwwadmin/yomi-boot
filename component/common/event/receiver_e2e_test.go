@@ -13,6 +13,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 	"github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
@@ -23,7 +24,7 @@ import (
 
 // TestReceiverCommittedOffsets 在真实 Kafka 上检查已提交位点和持久化结果。
 func TestReceiverCommittedOffsets(t *testing.T) {
-	for _, mode := range []string{"overlap", "budget", "case"} {
+	for _, mode := range []string{"overlap", "budget", "case", "id-panic"} {
 		t.Run(mode, func(t *testing.T) {
 			db, finish := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 			defer finish()
@@ -55,11 +56,19 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 				rc.InboxDlqMaxRetry = n
 			}
 			inbox, dlq := repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db)
-			r := NewReceiver(inbox, dlq, tx.NewLocalRunner(db), lock, redis.NewRedisHelper(client), rc, snowflake.MustNewGenerator(1))
+			ids := snowflake.MustNewGenerator(1)
+			fault := &panicOnceIDs{}
+			if mode == "id-panic" {
+				zero := 0
+				conf.MaxHandlerRetries = &zero
+				rc.InboxDlqMaxRetry = 3
+				ids = fault
+			}
+			r := NewReceiver(inbox, dlq, tx.NewLocalRunner(db), lock, redis.NewRedisHelper(client), rc, ids)
 			var called atomic.Int32
 			rx := r.WrapHandler(func(ctx context.Context, evt Event) error {
 				attempt := called.Add(1)
-				if mode == "case" {
+				if mode == "case" || mode == "id-panic" {
 					return nil
 				}
 				if mode == "budget" && attempt == 1 {
@@ -131,6 +140,12 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 				}
 				return
 			}
+			if mode == "id-panic" {
+				if fault.attempts.Load() != 2 || called.Load() != 1 || n != 1 || d != 0 {
+					t.Fatalf("依赖 panic 后应先重试再提交，ID 生成次数 %d", fault.attempts.Load())
+				}
+				return
+			}
 			wantCalls := int32(2)
 			if mode == "budget" {
 				wantCalls = 3
@@ -139,5 +154,71 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 				t.Error("消费次数或死信记录数不符")
 			}
 		})
+	}
+}
+
+type panicOnceIDs struct{ attempts atomic.Int32 }
+
+func (g *panicOnceIDs) NextID() (int64, error) {
+	if g.attempts.Add(1) == 1 {
+		panic("generator unavailable")
+	}
+	return 99, nil
+}
+
+// 仅在真实 Kafka 确认后触发停机，用于覆盖确认到 MySQL 清理之间的窗口。
+type cancelAfterAckPublisher struct {
+	kafka.PublisherService
+	cancel context.CancelFunc
+	sent   int
+}
+
+func (p *cancelAfterAckPublisher) PublishJSON(ctx context.Context, topic, key string, payload any) error {
+	if err := p.PublisherService.PublishJSON(ctx, topic, key, payload); err != nil {
+		return err
+	}
+	p.sent++
+	p.cancel()
+	return nil
+}
+
+func TestInboxDlqCompletesAfterAckOnShutdown(t *testing.T) {
+	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	topic := "inbox-shutdown"
+	b := kafkatest.NewMockBroker(t, kafkatest.SeedTopics(1, topic))
+	pub := kafkatest.NewPublisher(t, b)
+	if err := kafka.RequireBrokerAck(pub); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	first, stop := context.WithCancel(ctx)
+	defer stop()
+	sink := &cancelAfterAckPublisher{PublisherService: pub, cancel: stop}
+	dead := repo.NewInboxDlqRepo(db)
+	seed := model.SysEventInboxDlq{ID: 11, ServiceName: "s", EventID: "same-event", Topic: topic, Payload: "value"}
+	if err := dead.Insert(ctx, &seed); err != nil {
+		t.Fatal(err)
+	}
+	h := NewInboxDlqHandler(cfg.Runtime{ServiceName: "s", InboxDlqSize: 5}, dead, repo.NewInboxRepo(db), sink)
+	if err := h.processDlq(first); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := dead.Fetch(ctx, "s", 10, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.processDlq(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 || sink.sent != 1 {
+		t.Fatalf("已确认的消息不应再次重投: dead=%d sent=%d", len(pending), sink.sent)
+	}
+	reader := b.NewReader(kg.ReaderConfig{Topic: topic})
+	defer func() { _ = reader.Close() }()
+	m, err := reader.ReadMessage(ctx)
+	if err != nil || string(m.Key) != seed.EventID {
+		t.Fatalf("实际消息不符: key=%s err=%v", m.Key, err)
 	}
 }

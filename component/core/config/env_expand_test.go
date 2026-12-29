@@ -110,3 +110,38 @@ snowflake:
 		t.Fatalf("错误不应带上替换值: %v", err)
 	}
 }
+
+func TestLoadConfigEnvPreservesStringScalars(t *testing.T) {
+	type settings struct {
+		Label   string
+		Quoted  string
+		Items   []string
+		Port    int
+		Enabled bool
+	}
+	var target settings
+	reg := config.NewRegistry().Register(config.NewSection("jobs", &target, nil))
+	path := writeTempYAML(t, `
+jobs:
+  label: ${YOMI_LABEL:default}
+  quoted: "${YOMI_LABEL}"
+  items: [${YOMI_LABEL}, 'prefix-${YOMI_LABEL}']
+  port: ${YOMI_PORT}
+  enabled: ${YOMI_ENABLED}
+`)
+	t.Setenv("YOMI_PORT", "8081")
+	t.Setenv("YOMI_ENABLED", "true")
+	for _, value := range []string{"orders #2", "00123", "false", "", "null", `a: "b" \path 'c'`, "${YOMI_PORT}", "  keep spaces  "} {
+		t.Setenv("YOMI_LABEL", value)
+		if _, err := config.LoadConfig(path, reg); err != nil {
+			t.Fatalf("加载 %q 失败: %v", value, err)
+		}
+		if target.Label != value || target.Quoted != value || len(target.Items) != 2 || target.Items[0] != value || target.Items[1] != "prefix-"+value || target.Port != 8081 || !target.Enabled {
+			t.Fatalf("标量未保真或目标类型转换错误: input=%q result=%+v", value, target)
+		}
+	}
+	t.Setenv("YOMI_PORT", "invalid")
+	if _, err := config.LoadConfig(path, reg); err == nil || target.Port != 8081 {
+		t.Fatalf("无效数值不能覆盖上次配置: err=%v port=%d", err, target.Port)
+	}
+}

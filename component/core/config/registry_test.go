@@ -262,3 +262,20 @@ func TestExpandEnvDefaults_StopsAfterNewline(t *testing.T) {
 	}
 	_ = os.Unsetenv("YOMI_NEWLINE")
 }
+
+func TestSectionNamesUseViperCaseRules(t *testing.T) {
+	dest := &testHTTPConfig{Port: 1}
+	reg := config.NewRegistry().Register(config.NewSection("Jobs", dest, nil))
+	expectPanic(t, func() { reg.Register(config.NewSection("jobs", &testHTTPConfig{}, nil)) })
+	cfg, err := config.LoadConfig(writeTempYAML(t, "JOBS:\n  port: 30\n"), reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reg.Has("jobs") || !cfg.Has("JoBs") || cfg.Keys()[0] != "Jobs" || config.MustSection[testHTTPConfig](cfg, "jobs").Port != 30 {
+		t.Fatalf("注册、加载和查找的段名不一致: keys=%v target=%+v", cfg.Keys(), dest)
+	}
+	_, err = config.LoadConfig(writeTempYAML(t, "jobs: {port: 10}\nJobs: {port: 20}\n"), reg)
+	if err == nil || !strings.Contains(err.Error(), "重复") || dest.Port != 30 {
+		t.Fatalf("大小写冲突不能覆盖上一次成功配置: err=%v port=%d", err, dest.Port)
+	}
+}

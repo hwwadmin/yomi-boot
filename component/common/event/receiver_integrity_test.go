@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
@@ -121,5 +122,66 @@ func TestReceiverOnlyConfirmsDurableFailures(t *testing.T) {
 				t.Fatalf("恢复死信时必须使旧版本失效: %+v", current)
 			}
 		})
+	}
+}
+
+func TestInboxDlqUsesKafkaSourceTopic(t *testing.T) {
+	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	ctx := context.Background()
+	in, dlq := repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db)
+	ids := sequentialIDs(500)
+	rt := cfg.Runtime{ServiceName: "orders", InboxDlqMaxRetry: 0, InboxDlqSize: 10}
+	r := NewReceiver(in, dlq, tx.NewLocalRunner(db), newTestLockFactory(t), newTestRedisService(t), rt, &ids)
+	var received Event
+	h := r.WrapHandler(func(_ context.Context, e Event) error {
+		received = e
+		return errors.New("downstream unavailable")
+	})
+	msg := kafka.Message{Topic: "orders.v2", Value: []byte(`{"eventId":"order-1","topic":"orders.v1","payload":"abc"}`)}
+	result := h(ctx, msg)
+	sink := &stubPublisher{}
+	d := NewInboxDlqHandler(rt, dlq, in, sink)
+	if err := d.processDlq(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := dlq.Fetch(ctx, rt.ServiceName, 10, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Event{EventID: "order-1", Topic: msg.Topic, Payload: "abc"}
+	if result != kafka.ConsumeOK || received != want || sink.calls != 1 ||
+		sink.topic != msg.Topic || sink.published != want || len(pending) != 0 {
+		t.Fatalf("来源主题未贯穿消费与重投: result=%v received=%+v sink=%+v pending=%d", result, received, sink, len(pending))
+	}
+}
+
+func TestReceiverRetryBudgetIsolatedAfterOffsetReuse(t *testing.T) {
+	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	ctx := context.Background()
+	in, dlq := repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db)
+	ids := sequentialIDs(600)
+	rt := cfg.Runtime{ServiceName: "orders", InboxDlqMaxRetry: 1, InboxDlqSize: 10}
+	r := NewReceiver(in, dlq, tx.NewLocalRunner(db), newTestLockFactory(t), newTestRedisService(t), rt, &ids)
+	h := r.WrapHandler(func(ctx context.Context, e Event) error { return errors.New("downstream unavailable") })
+	first := kafka.Message{Topic: "orders", Partition: 0, Offset: 0, Value: []byte(`{"eventId":"first","topic":"orders","payload":"A"}`)}
+	next := first
+	next.Value = []byte(`{"eventId":"second","topic":"orders","payload":"B"}`)
+	a := h(ctx, first)
+	b := h(ctx, next)
+	rows, err := dlq.Fetch(ctx, rt.ServiceName, 10, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != kafka.ConsumeRetryManaged || b != kafka.ConsumeRetryManaged || len(rows) != 0 {
+		t.Fatalf("不同事件不应共用额度: first=%v second=%v dead=%d", a, b, len(rows))
+	}
+	if h(ctx, first) != kafka.ConsumeOK || h(ctx, next) != kafka.ConsumeOK {
+		t.Fatal("同一事件应累计计数，重置首条不应清除第二条")
+	}
+	next.Offset++
+	if h(ctx, next) != kafka.ConsumeRetryManaged {
+		t.Fatal("相同事件换位点后应重新获得重试额度")
 	}
 }

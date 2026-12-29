@@ -14,7 +14,8 @@ import (
 	kafkago "github.com/segmentio/kafka-go"
 )
 
-// PublisherService 表示 Kafka 消息发布能力接口
+// PublisherService 表示 Kafka 消息发布能力接口。
+// 同步调用返回后可以复用请求缓冲区。超时或取消时，在途消息的投递结果仍可能未知。
 type PublisherService interface {
 	// Publish 向指定主题发布一条消息。相同内容的消息键进入同一分区；nil 键按轮询分散
 	Publish(ctx context.Context, req PublishRequest) error
@@ -267,12 +268,12 @@ func validatePublishRequest(req PublishRequest) error {
 	return nil
 }
 
-// toKafkaMessage 将发布请求转换为 kafka-go 消息
+// toKafkaMessage 复制所有字节切片。WriteMessages 因取消提前返回后，writer 仍可能发送在途批次。
 func toKafkaMessage(req PublishRequest) kafkago.Message {
 	return kafkago.Message{
 		Topic:   req.Topic,
-		Key:     req.Key,
-		Value:   req.Value,
+		Key:     cloneBytes(req.Key),
+		Value:   cloneBytes(req.Value),
 		Headers: toKafkaHeaders(req.Headers),
 	}
 }
@@ -287,7 +288,7 @@ func toKafkaHeaders(headers []Header) []kafkago.Header {
 	for _, header := range headers {
 		result = append(result, kafkago.Header{
 			Key:   header.Key,
-			Value: header.Value,
+			Value: cloneBytes(header.Value),
 		})
 	}
 	return result

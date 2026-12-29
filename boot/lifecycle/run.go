@@ -180,7 +180,7 @@ func onceRelease(release func(context.Context) error, timeout time.Duration) fun
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
-			err = release(ctx)
+			err = runHook(release, ctx)
 		})
 		return err
 	}
