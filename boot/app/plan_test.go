@@ -202,7 +202,7 @@ func TestRemovedPluginExplicitConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := New(Options{ConfigPath: path})
-			if err := b.Section(func() config.Section { return config.NewSection("demo", &settings{}, nil) }); err != nil {
+			if err := b.Section(func() config.Section { return config.NewSection("demo", &settings{}, nil, "enabled") }); err != nil {
 				t.Fatal(err)
 			}
 			d := plugin.Configured("sample", "demo", func(s *settings) plugin.Spec { return plugin.Spec{Enabled: true, Fallback: !s.Enabled} })
@@ -214,7 +214,7 @@ func TestRemovedPluginExplicitConfig(t *testing.T) {
 			}
 			_, err := b.Build(t.Context())
 			if tc.conflict {
-				if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "sample") {
+				if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "demo.enabled") {
 					t.Fatal(err)
 				}
 			} else if err != nil {
@@ -296,5 +296,45 @@ func TestScopedConfigAndReplacementContext(t *testing.T) {
 	}
 	if len(r.Plan().Steps[0].Optional) != 0 {
 		t.Fatal(r.Plan())
+	}
+}
+
+func TestSharedActivationRequiresEffectiveOwner(t *testing.T) {
+	type settings struct {
+		Enabled bool `mapstructure:"enabled"`
+	}
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte("demo: {enabled: true}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fallback := plugin.Fixed("other", plugin.Spec{Enabled: true, Fallback: true, New: func() plugin.Unit { return &testUnit{} }})
+	for _, tc := range []struct {
+		name        string
+		replacement plugin.Definition
+		want        error
+	}{
+		{"inherit", def("other", nil, nil), nil},
+		{"opt out", def("other", nil, nil).ActivatedBy(), ErrConfig},
+		{"disabled", plugin.Fixed("other", plugin.Disabled("off")), ErrConfig},
+		{"fallback", fallback, ErrConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := New(Options{ConfigPath: path})
+			if err := b.Section(func() config.Section { return config.NewSection("demo", &settings{}, nil, "enabled") }); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Use(def("first", nil, nil).ActivatedBy("demo.enabled"), def("other", nil, nil).ActivatedBy("demo.enabled")); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Remove("first"); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Replace("other", tc.replacement); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Build(t.Context()); !errors.Is(err, tc.want) {
+				t.Fatalf("Build = %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

@@ -320,19 +320,11 @@ type resolvedGroupConfig struct {
 
 // consumer 表示单个消费组订阅的运行实例
 type consumer struct {
-	work    *task.Work
-	polling *redisv9.Client // 仅用于忽略 context 截止时间的外部客户端，共享原连接池
+	work *task.Work
 
 	client  *redisv9.Client     // client 是底层 Redis 客户端
 	runtime RuntimeConfig       // runtime 是运行时默认参数
 	cfg     resolvedGroupConfig // cfg 是已解析的订阅参数
-}
-
-func (c *consumer) reader() *redisv9.Client {
-	if c.polling != nil {
-		return c.polling
-	}
-	return c.client
 }
 
 // intakeContext 约束完整的网络往返。Redis 的 BLOCK 只限制服务端等待消息的时间。
@@ -352,7 +344,7 @@ func (c *consumer) readWindow(remaining time.Duration) (block, pause time.Durati
 	}
 	if c.work != nil && c.work.MaxIntakeBlock > 0 {
 		limit := c.work.MaxIntakeBlock
-		if c.polling != nil || limit < 100*time.Millisecond {
+		if limit < 100*time.Millisecond {
 			return -1, min(max(time.Millisecond, block), 25*time.Millisecond)
 		}
 		block = min(block, limit)
@@ -382,9 +374,14 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 			}
 			nextClaim = time.Now().Add(interval)
 		}
+		if c.work != nil {
+			if err := c.work.WaitForIntake(); err != nil {
+				return err
+			}
+		}
 		block, pause := c.readWindow(time.Until(nextClaim))
 		readCtx, cancel := c.intakeContext(ctx)
-		streams, err := c.reader().XReadGroup(readCtx, &redisv9.XReadGroupArgs{
+		streams, err := c.client.XReadGroup(readCtx, &redisv9.XReadGroupArgs{
 			Group:    c.cfg.group,
 			Consumer: c.cfg.consumer,
 			Streams:  []string{c.cfg.streamKey, ">"},
@@ -442,7 +439,7 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 
 // ensureGroup 仅建组，遇到其他实例已创建的组时不能重置其进度。
 func (c *consumer) ensureGroup(ctx context.Context, start string) error {
-	err := c.reader().XGroupCreateMkStream(ctx, c.cfg.streamKey, c.cfg.group, start).Err()
+	err := c.client.XGroupCreateMkStream(ctx, c.cfg.streamKey, c.cfg.group, start).Err()
 	if err == nil || isBusyGroup(err) {
 		return nil
 	}
@@ -462,8 +459,11 @@ func (c *consumer) claimPending(ctx context.Context, handler Handler) {
 		if ctx.Err() != nil {
 			return
 		}
+		if c.work != nil && c.work.WaitForIntake() != nil {
+			return
+		}
 		claimCtx, cancel := c.intakeContext(ctx)
-		messages, next, err := c.reader().XAutoClaim(claimCtx, &redisv9.XAutoClaimArgs{
+		messages, next, err := c.client.XAutoClaim(claimCtx, &redisv9.XAutoClaimArgs{
 			Stream:   c.cfg.streamKey,
 			Group:    c.cfg.group,
 			Consumer: c.cfg.consumer,
@@ -498,27 +498,52 @@ func (c *consumer) claimPending(ctx context.Context, handler Handler) {
 	}
 }
 
-// processMessages 串行调用 Handler，收集本批待确认 ID，结束后一次批量 XACK。
-// HandleDead 在独立的原子操作内完成转存与确认。
-func (c *consumer) processMessages(
-	ctx context.Context,
-	handler Handler,
-	messages []redisv9.XMessage,
-) error {
-	if len(messages) == 0 {
-		return nil
+func (c *consumer) pauseCount() uint64 {
+	if c.work == nil || c.work.PauseCount == nil {
+		return 0
 	}
-	intake := ctx
+	return c.work.PauseCount()
+}
+
+// 正常批次只查询一次投递代次。暂停时先确认已处理的前缀，恢复后重新验证剩余消息。
+func (c *consumer) processMessages(intake context.Context, handler Handler, messages []redisv9.XMessage) error {
+	active := intake
 	if c.work != nil {
-		ctx = c.work.Active
+		active = c.work.Active
 	}
-	lookup, cancel := c.intakeContext(intake)
-	attempts, err := c.deliveryAttempts(lookup, messages)
-	cancel()
-	if err != nil {
-		logger.Warn(ctx, "读取 Redis Stream 投递次数失败，保留在 PEL", "stream", c.cfg.logicalStream, "error", err)
-		return ctx.Err()
+	var original []int64
+	for len(messages) > 0 {
+		pauses := c.pauseCount()
+		lookup, cancel := c.intakeContext(intake)
+		attempts, err := c.deliveryAttempts(lookup, messages)
+		cancel()
+		if err != nil {
+			logger.Warn(active, "读取 Redis Stream 投递次数失败，保留在 PEL", "stream", c.cfg.logicalStream, "error", err)
+			return active.Err()
+		}
+		if original == nil {
+			original = attempts
+		} else {
+			for i, attempt := range attempts {
+				if attempt != original[i] {
+					attempts[i] = 0
+				}
+			}
+		}
+		n, err := c.consumeSegment(intake, active, handler, messages, attempts, pauses)
+		if err != nil || n == len(messages) || c.work == nil || c.work.AwaitResume == nil || intake.Err() != nil {
+			return err
+		}
+		if err := c.work.WaitForIntake(); err != nil {
+			return err
+		}
+		messages, original = messages[n:], original[n:]
 	}
+	return nil
+}
+
+// consumeSegment 返回已检查的前缀长度。确认结束后才释放准入计数，等待恢复时不占用在途数。
+func (c *consumer) consumeSegment(intake, ctx context.Context, handler Handler, messages []redisv9.XMessage, attempts []int64, pauses uint64) (int, error) {
 	ackIDs := make([]delivery, 0, len(messages))
 	for i, msg := range messages {
 		if attempts[i] == 0 {
@@ -531,15 +556,19 @@ func (c *consumer) processMessages(
 		}
 		// 已收到 Stop 时不能启动新的业务调用。
 		if intake.Err() != nil || ctx.Err() != nil {
-			break
+			return i, c.flushAcks(ctx, ackIDs)
 		}
 		if c.work != nil {
 			done, ok := c.work.Admit()
 			if !ok {
-				break
+				return i, c.flushAcks(ctx, ackIDs)
 			}
 			// 批次最终确认或死信写入后才释放计数。
 			defer done()
+			// 前一条处理器运行期间可能已完整经历一次暂停与恢复。
+			if c.pauseCount() != pauses {
+				return i, c.flushAcks(ctx, ackIDs)
+			}
 		}
 		if attempts[i] > 1 {
 			if m := telemetry.From(ctx); m != nil {
@@ -554,12 +583,16 @@ func (c *consumer) processMessages(
 
 		shouldAck, err := c.finalizeHandleResult(ctx, entry, result, attempts[i])
 		if err != nil {
-			return err
+			return i, err
 		}
 		if shouldAck {
 			ackIDs = append(ackIDs, delivery{id: entry.ID, attempt: attempts[i]})
 		}
 	}
+	return len(messages), c.flushAcks(ctx, ackIDs)
+}
+
+func (c *consumer) flushAcks(ctx context.Context, ackIDs []delivery) error {
 	if len(ackIDs) == 0 {
 		return ctx.Err()
 	}
@@ -834,6 +867,10 @@ type Subscriptions interface {
 
 // Subscribe 先预留 ID，再准备消费组，应用就绪后才读取消息。退出凭据包括最后一批确认。
 func (m *ConsumerManager) Subscribe(ctx context.Context, g task.Gate, id string, cfg GroupConfig, handler Handler) error {
+	// 直接使用借入的客户端，保证所有读写都经过原命令钩子。WithTimeout 丢失钩子。
+	if !m.client.Options().ContextTimeoutEnabled {
+		return errors.New("redisstream: 托管订阅要求 Redis 客户端设置 ContextTimeoutEnabled=true")
+	}
 	if handler == nil || strings.TrimSpace(id) == "" {
 		return errors.New("redisstream: 缺少订阅标识或处理器")
 	}
@@ -861,10 +898,6 @@ func (m *ConsumerManager) Subscribe(ctx context.Context, g task.Gate, id string,
 			return err
 		}
 		c.work = &w
-		// WithTimeout 沿用连接池与钩子。禁用 BLOCK，避免驱动额外放宽套接字读时限。
-		if w.MaxIntakeBlock > 0 && !c.client.Options().ContextTimeoutEnabled {
-			c.polling = c.client.WithTimeout(w.MaxIntakeBlock)
-		}
 		return c.run(entry.ctx, handler)
 	})
 	if err != nil {

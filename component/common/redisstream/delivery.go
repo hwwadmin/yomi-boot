@@ -57,5 +57,5 @@ func (c *consumer) deliveryAttempts(ctx context.Context, messages []redisv9.XMes
 	for _, msg := range messages {
 		args = append(args, msg.ID)
 	}
-	return readAttempts.Run(ctx, c.reader(), []string{c.cfg.streamKey}, args...).Int64Slice()
+	return readAttempts.Run(ctx, c.client, []string{c.cfg.streamKey}, args...).Int64Slice()
 }

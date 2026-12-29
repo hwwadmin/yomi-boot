@@ -41,6 +41,7 @@ func (r *Runtime) setResource(n *node, state ResourceState) {
 		n.lifecycle.resource = state
 	}
 }
+
 func (r *Runtime) resource(n *node) ResourceState {
 	r.mu.Lock()
 	defer r.mu.Unlock()

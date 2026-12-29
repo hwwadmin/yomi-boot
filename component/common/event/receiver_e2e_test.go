@@ -11,8 +11,10 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
+	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 	"github.com/hwwadmin/yomi-boot/component/common/redis"
@@ -66,7 +68,7 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 			}
 			r := NewReceiver(inbox, dlq, tx.NewLocalRunner(db), lock, redis.NewRedisHelper(client), rc, ids)
 			var called atomic.Int32
-			rx := r.WrapHandler(func(ctx context.Context, evt Event) error {
+			rx := kafkaadapter.Wrap(r, func(ctx context.Context, evt Event) error {
 				attempt := called.Add(1)
 				if mode == "case" || mode == "id-panic" {
 					return nil
@@ -130,7 +132,7 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 				if err := db.Callback().Delete().Before("gorm:begin_transaction").Register("test:wait-for-replay", func(*gorm.DB) { awaitCommit(2) }); err != nil {
 					t.Fatal(err)
 				}
-				replay := NewInboxDlqHandler(rc, dlq, inbox, pub)
+				replay := NewInboxDlqHandler(rc, dlq, inbox, kafkaadapter.Transport{Sender: pub})
 				if err := replay.processDlq(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -169,13 +171,13 @@ func (g *panicOnceIDs) NextID() (int64, error) {
 
 // 仅在真实 Kafka 确认后触发停机，用于覆盖确认到 MySQL 清理之间的窗口。
 type cancelAfterAckPublisher struct {
-	kafka.PublisherService
+	wire.Transport
 	cancel context.CancelFunc
 	sent   int
 }
 
-func (p *cancelAfterAckPublisher) PublishJSON(ctx context.Context, topic, key string, payload any) error {
-	if err := p.PublisherService.PublishJSON(ctx, topic, key, payload); err != nil {
+func (p *cancelAfterAckPublisher) Send(ctx context.Context, evt wire.Event) error {
+	if err := p.Transport.Send(ctx, evt); err != nil {
 		return err
 	}
 	p.sent++
@@ -196,7 +198,7 @@ func TestInboxDlqCompletesAfterAckOnShutdown(t *testing.T) {
 	defer cancel()
 	first, stop := context.WithCancel(ctx)
 	defer stop()
-	sink := &cancelAfterAckPublisher{PublisherService: pub, cancel: stop}
+	sink := &cancelAfterAckPublisher{Transport: kafkaadapter.Transport{Sender: pub}, cancel: stop}
 	dead := repo.NewInboxDlqRepo(db)
 	seed := model.SysEventInboxDlq{ID: 11, ServiceName: "s", EventID: "same-event", Topic: topic, Payload: "value"}
 	if err := dead.Insert(ctx, &seed); err != nil {

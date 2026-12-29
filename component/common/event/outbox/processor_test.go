@@ -11,13 +11,13 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
+	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
+	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
-
-	"github.com/hwwadmin/yomi-boot/component/common/kafka"
-	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 	kg "github.com/segmentio/kafka-go"
 	"gorm.io/gorm"
 )
@@ -85,19 +85,19 @@ func TestProcessorAvailableCapacity(t *testing.T) {
 func newTestProcessor(
 	t *testing.T,
 	w worker.WorkerService,
-	pub kafka.Sender,
+	pub wire.Transport,
 ) (*Processor, *gorm.DB, func()) {
 	t.Helper()
 	gormDB, outboxRepo, dlqRepo, cleanup := newOutboxTestDB(t)
 	runner := tx.NewLocalRunner(gormDB)
 	p := &Processor{
-		cfg:            cfg.Runtime{ServiceName: "svc"},
-		outboxRepo:     outboxRepo,
-		dlq:            NewDlqHandler(cfg.Runtime{ServiceName: "svc"}, outboxRepo, dlqRepo, pub, runner, snowflaketest.NewTestGenerator()),
-		kafkaPublisher: pub,
-		txExecutor:     runner,
-		worker:         w,
-		queueSize:      256,
+		cfg:        cfg.Runtime{ServiceName: "svc"},
+		outboxRepo: outboxRepo,
+		dlq:        NewDlqHandler(cfg.Runtime{ServiceName: "svc"}, outboxRepo, dlqRepo, pub, runner, snowflaketest.NewTestGenerator()),
+		transport:  pub,
+		txExecutor: runner,
+		worker:     w,
+		queueSize:  256,
 	}
 	return p, gormDB, cleanup
 }
@@ -215,7 +215,7 @@ func TestNewProcessorValidation(t *testing.T) {
 		t.Fatal("dlq 为空应返回错误")
 	}
 	if _, err := NewProcessor(runtime, outboxRepo, dlq, nil, passthroughExecutor{}, ctx); err == nil {
-		t.Fatal("kafkaPublisher 为空应返回错误")
+		t.Fatal("transport 为空应返回错误")
 	}
 	if _, err := NewProcessor(runtime, outboxRepo, dlq, pub, nil, ctx); err == nil {
 		t.Fatal("txExecutor 为空应返回错误")
@@ -344,10 +344,10 @@ func TestProcessorMarkSentSuccessWithRetry(t *testing.T) {
 
 	t.Run("持续失败重试耗尽", func(t *testing.T) {
 		p := &Processor{
-			cfg:            cfg.Runtime{ServiceName: "svc"},
-			outboxRepo:     repo.NewOutboxRepo(newDeadDB(t)),
-			kafkaPublisher: &stubPublisher{},
-			txExecutor:     passthroughExecutor{},
+			cfg:        cfg.Runtime{ServiceName: "svc"},
+			outboxRepo: repo.NewOutboxRepo(newDeadDB(t)),
+			transport:  &stubPublisher{},
+			txExecutor: passthroughExecutor{},
 		}
 		row := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusFetched}
 		row.ID = 1
@@ -509,10 +509,10 @@ func TestProcessor_SubmitAndPushFailures(t *testing.T) {
 
 	pub := &stubPublisher{err: errors.New("down")}
 	p := &Processor{
-		kafkaPublisher: pub,
-		txExecutor:     passthroughExecutor{},
-		outboxRepo:     dead,
-		dlq:            NewDlqHandler(cfg.Runtime{ServiceName: "svc"}, dead, repo.NewOutboxDlqRepo(newDeadDB(t)), pub, passthroughExecutor{}, nil),
+		transport:  pub,
+		txExecutor: passthroughExecutor{},
+		outboxRepo: dead,
+		dlq:        NewDlqHandler(cfg.Runtime{ServiceName: "svc"}, dead, repo.NewOutboxDlqRepo(newDeadDB(t)), pub, passthroughExecutor{}, nil),
 	}
 	if err := p.push(ctx, row); err == nil || pub.calls() != 0 {
 		t.Fatalf("无法确认认领时不能发送: calls=%d err=%v", pub.calls(), err)
@@ -586,7 +586,7 @@ func TestOutboxRecoveryAfterBrokerAck(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	p, db, cleanup := newTestProcessor(t, &stubWorker{}, pub)
+	p, db, cleanup := newTestProcessor(t, &stubWorker{}, kafkaadapter.Transport{Sender: pub})
 	defer cleanup()
 	row := mustInsertFetched(t, db, 305, "recovery")
 	unavailable := errors.New("writeback unavailable")

@@ -48,5 +48,5 @@ func (c BootConfig) Validate() error {
 func ConfigSection() config.Section {
 	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
 		return c.Validate()
-	})
+	}, "enabled")
 }

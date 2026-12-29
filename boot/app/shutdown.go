@@ -85,6 +85,9 @@ func (r *Runtime) drain(ctx context.Context, n *node) error {
 	if err := r.await(ctx, n, "drain.health", n.monitorDone); err != nil {
 		return &LifecycleError{ErrPhase, "drain", n.id, err}
 	}
+	if r.resource(n) == Protected {
+		return nil
+	}
 	if d, ok := n.unit.(plugin.Drainer); ok {
 		err := r.call(ctx, n, "drain", func() error { return d.Drain(n.bind(ctx)) })
 		return n.lifecycle.drainResult(err)
@@ -123,18 +126,17 @@ func (r *Runtime) stop(ctx context.Context, n *node) error {
 		return r.block(n, "stop.health", err)
 	}
 	pendingErr := r.settlePending(ctx, n)
-	if r.resource(n) == Protected {
-		return errors.Join(pendingErr, n.lifecycle.drainBusy)
-	}
-
+	// 资源保护禁止调用实例钩子，已登记任务仍须在同一截止点前退出并汇报错误。
 	var stopErr error
 	confirmed := false
-	if s, ok := n.unit.(plugin.Stopper); ok && r.resource(n) == Acquired {
-		stopErr = r.call(ctx, n, "stop", func() error { return s.Stop(n.bind(ctx)) })
-		if n.lifecycle.pending != nil || uncertain(ctx, stopErr) {
-			return errors.Join(pendingErr, n.lifecycle.drainBusy, r.block(n, "stop", stopErr))
+	if r.resource(n) == Acquired {
+		if s, ok := n.unit.(plugin.Stopper); ok {
+			stopErr = r.call(ctx, n, "stop", func() error { return s.Stop(n.bind(ctx)) })
+			if n.lifecycle.pending != nil || uncertain(ctx, stopErr) {
+				stopErr = r.block(n, "stop", stopErr)
+			}
+			confirmed = stopErr == nil
 		}
-		confirmed = stopErr == nil
 	}
 	return errors.Join(pendingErr, stopErr, r.joinWork(ctx, n, confirmed))
 }
@@ -160,6 +162,9 @@ func (r *Runtime) joinWork(ctx context.Context, n *node, confirmed bool) error {
 		return errors.Join(n.lifecycle.drainBusy, r.block(n, "task", ErrBusy))
 	}
 	if err := n.lifecycle.drainBusy; err != nil {
+		if r.resource(n) == Protected {
+			return err
+		}
 		if !confirmed || !onlyCause(err, ErrBusy) {
 			return r.block(n, "drain", err)
 		}

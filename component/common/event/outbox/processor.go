@@ -9,17 +9,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
-
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
 // ErrTransactionMismatch 表示发件箱与死信无法在同一事务中更新。
@@ -36,24 +33,24 @@ const (
 
 // Processor 发件箱发送处理器
 type Processor struct {
-	cfg            cfg.Runtime
-	outboxRepo     *repo.OutboxRepo
-	dlq            *DlqHandler
-	kafkaPublisher yomikafka.Sender
-	txExecutor     tx.Executor
-	worker         worker.WorkerService
-	queueSize      int        // queueSize 是发送队列的实际容量
-	closeMu        sync.Mutex // closeMu 保护 closed 并发调用
-	closed         bool       // closed 标记是否已关闭
+	cfg        cfg.Runtime
+	outboxRepo *repo.OutboxRepo
+	dlq        *DlqHandler
+	transport  wire.Transport
+	txExecutor tx.Executor
+	worker     worker.WorkerService
+	queueSize  int        // queueSize 是发送队列的实际容量
+	closeMu    sync.Mutex // closeMu 保护 closed 并发调用
+	closed     bool       // closed 标记是否已关闭
 }
 
 // NewProcessor 创建发件箱发送处理器
-// outboxRepo、dlq、kafkaPublisher、txExecutor 为必填依赖，缺失时返回错误
+// outboxRepo、dlq、transport、txExecutor 为必填依赖，缺失时返回错误
 func NewProcessor(
 	runtime cfg.Runtime,
 	outboxRepo *repo.OutboxRepo,
 	dlq *DlqHandler,
-	kafkaPublisher yomikafka.Sender,
+	transport wire.Transport,
 	txExecutor tx.Executor,
 	parentCtx context.Context,
 ) (*Processor, error) {
@@ -63,10 +60,10 @@ func NewProcessor(
 	if dlq == nil {
 		return nil, errors.New("event: dlq 不能为 nil")
 	}
-	if kafkaPublisher == nil {
-		return nil, errors.New("event: kafkaPublisher 不能为 nil")
+	if transport == nil {
+		return nil, errors.New("event: transport 不能为 nil")
 	}
-	if err := yomikafka.RequireBrokerAck(kafkaPublisher); err != nil {
+	if err := wire.RequireAck(transport); err != nil {
 		return nil, err
 	}
 	if txExecutor == nil {
@@ -100,13 +97,13 @@ func NewProcessor(
 	w.Start()
 
 	return &Processor{
-		cfg:            runtime,
-		outboxRepo:     outboxRepo,
-		dlq:            dlq,
-		kafkaPublisher: kafkaPublisher,
-		txExecutor:     txExecutor,
-		worker:         w,
-		queueSize:      workCfg.Size,
+		cfg:        runtime,
+		outboxRepo: outboxRepo,
+		dlq:        dlq,
+		transport:  transport,
+		txExecutor: txExecutor,
+		worker:     w,
+		queueSize:  workCfg.Size,
 	}, nil
 }
 
@@ -200,7 +197,7 @@ func (p *Processor) shutdown(stop func() error) error {
 	return err
 }
 
-// push 将发件箱事件推送到 Kafka，成功则标记 SentSuccess，失败则写入 DLQ
+// push 将发件箱事件推送到消息代理，成功则标记 SentSuccess，失败则写入 DLQ
 func (p *Processor) push(ctx context.Context, row model.SysEventOutbox) error {
 	token, err := p.outboxRepo.BeginDelivery(ctx, row.ID, row.FetchToken)
 	if err != nil {
@@ -222,7 +219,7 @@ func (p *Processor) publishClaimed(ctx context.Context, row model.SysEventOutbox
 		Payload: row.Payload,
 	}
 	sentTime := time.Now()
-	if err := p.kafkaPublisher.PublishJSON(ctx, row.Topic, row.EventID, evt); err != nil {
+	if err := p.transport.Send(ctx, evt); err != nil {
 		logger.Error(ctx, "[消息队列事件]推送失败",
 			"eventId", row.EventID, "topic", row.Topic, "error", err)
 		if txErr := p.txExecutor.Run(ctx, func(txCtx context.Context) error {

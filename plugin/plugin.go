@@ -77,7 +77,7 @@ func Collect[T any](s Scope, g Group[T]) ([]T, error) {
 type Definition struct {
 	fixed          bool
 	Sections       []string             // 非 nil 时只注入声明的配置段。
-	ActivationKeys []string             // 移除后仍需检查的显式启用键，独立于配置读取范围。
+	ActivationKeys []string             // 显式布尔开关，Replace 默认继承，ActivatedBy() 清空。
 	Context        []Key[ContextBinder] // Replace 默认继承，显式空切片清除。
 	ID             string
 	Decide         func(*config.Config) (Spec, error)

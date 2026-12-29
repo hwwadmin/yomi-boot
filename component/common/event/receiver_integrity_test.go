@@ -9,6 +9,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
+	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
@@ -32,7 +33,7 @@ func TestReceiverRejectsOuterTransactionBeforeAck(t *testing.T) {
 	r := NewReceiver(in, dlq, runner, newTestLockFactory(t), newTestRedisService(t),
 		cfg.Runtime{ServiceName: "s", InboxDlqMaxRetry: 0}, &ids)
 	calls := 0
-	handle := r.WrapHandler(func(context.Context, Event) error { calls++; return nil })
+	handle := kafkaadapter.Wrap(r, func(context.Context, Event) error { calls++; return nil })
 	msg := kafka.Message{Topic: "op", Value: []byte(`{"eventId":"outer","topic":"op","payload":"v"}`)}
 	rollback := errors.New("rollback")
 	err := runner.Run(ctx, func(tc context.Context) error {
@@ -88,7 +89,7 @@ func TestReceiverOnlyConfirmsDurableFailures(t *testing.T) {
 			ids := sequentialIDs(10)
 			r := NewReceiver(in, dlq, runner, newTestLockFactory(t), newTestRedisService(t), cfg.Runtime{ServiceName: "s", InboxDlqMaxRetry: 0}, &ids)
 			calls := 0
-			handler := r.WrapHandler(func(context.Context, Event) error { calls++; return errors.New("failed") })
+			handler := kafkaadapter.Wrap(r, func(context.Context, Event) error { calls++; return errors.New("failed") })
 			msg := kafka.Message{Topic: "op", Value: []byte("{\"eventId\":\"current\",\"topic\":\"op\",\"payload\":\"value\"}")}
 			result := handler(ctx, msg)
 			seen, err := in.Exists(ctx, "s", "current")
@@ -134,7 +135,7 @@ func TestInboxDlqUsesKafkaSourceTopic(t *testing.T) {
 	rt := cfg.Runtime{ServiceName: "orders", InboxDlqMaxRetry: 0, InboxDlqSize: 10}
 	r := NewReceiver(in, dlq, tx.NewLocalRunner(db), newTestLockFactory(t), newTestRedisService(t), rt, &ids)
 	var received Event
-	h := r.WrapHandler(func(_ context.Context, e Event) error {
+	h := kafkaadapter.Wrap(r, func(_ context.Context, e Event) error {
 		received = e
 		return errors.New("downstream unavailable")
 	})
@@ -164,7 +165,7 @@ func TestReceiverRetryBudgetIsolatedAfterOffsetReuse(t *testing.T) {
 	ids := sequentialIDs(600)
 	rt := cfg.Runtime{ServiceName: "orders", InboxDlqMaxRetry: 1, InboxDlqSize: 10}
 	r := NewReceiver(in, dlq, tx.NewLocalRunner(db), newTestLockFactory(t), newTestRedisService(t), rt, &ids)
-	h := r.WrapHandler(func(ctx context.Context, e Event) error { return errors.New("downstream unavailable") })
+	h := kafkaadapter.Wrap(r, func(ctx context.Context, e Event) error { return errors.New("downstream unavailable") })
 	first := kafka.Message{Topic: "orders", Partition: 0, Offset: 0, Value: []byte(`{"eventId":"first","topic":"orders","payload":"A"}`)}
 	next := first
 	next.Value = []byte(`{"eventId":"second","topic":"orders","payload":"B"}`)

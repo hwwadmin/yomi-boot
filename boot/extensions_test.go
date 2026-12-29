@@ -85,7 +85,7 @@ func extensionPlan(t *testing.T, yaml string, remove ...string) (app.Plan, error
 
 func TestSharedSectionsAndIndependentProviders(t *testing.T) {
 	const redis = "redis: {enabled: true, addr: 'localhost:6379'}\n"
-	const streams = redis + "redis_stream: {enabled: true}\n"
+	const streams = redis + "redis_stream: {consumer_enabled: true}\n"
 	p, err := extensionPlan(t, streams, "http.access", "http.guard", "http.listen", "redis-lock", "redisstream-publisher")
 	if err != nil {
 		t.Fatal(err)
@@ -111,14 +111,14 @@ func TestSharedSectionsAndIndependentProviders(t *testing.T) {
 	if _, err = extensionPlan(t, streams, "redisstream-publisher", "redisstream-consumer"); !errors.Is(err, app.ErrConfig) {
 		t.Fatal(err)
 	}
-	if _, err = extensionPlan(t, redis+"redis_stream: {enabled: true, block_ms: 15000}\n"); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "redisstream-consumer") {
+	if _, err = extensionPlan(t, redis+"redis_stream: {consumer_enabled: true, block_ms: 15000}\n"); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "redisstream-consumer") {
 		t.Fatal(err)
 	}
 }
 
 func TestOutboxWithoutScheduler(t *testing.T) {
 	const cfg = `db: {enabled: true, type: mysql, host: localhost, port: 3306, user: demo, database: demo, max_open_conns: 5, max_idle_conns: 2, conn_max_lifetime_minutes: 10, conn_max_idle_time_minutes: 5}
-event: {outbox_enabled: true}
+event: {publisher_enabled: true}
 `
 	p, err := extensionPlan(t, cfg, "event-scheduler")
 	if err != nil {
@@ -190,6 +190,23 @@ func TestAccessRemovalUsesNestedActivationKey(t *testing.T) {
 		_, err := b.Build(t.Context())
 		if enabled && (!errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "log.access.enabled")) || !enabled && err != nil {
 			t.Fatal(enabled, err)
+		}
+	}
+}
+
+func TestStreamRoleSelection(t *testing.T) {
+	const redis = "redis: {enabled: true, addr: 'localhost:6379'}\n"
+	for _, tc := range []struct{ flags, enabled, disabled string }{
+		{"publisher_enabled: true, block_ms: -1", "redisstream-publisher", "redisstream-consumer"},
+		{"consumer_enabled: true, publish_worker: {work_num: -1}", "redisstream-consumer", "redisstream-publisher"},
+	} {
+		cfg := redis + "redis_stream: {" + tc.flags + "}\n"
+		p, err := extensionPlan(t, cfg)
+		if err != nil || !slices.Contains(p.CloseOrder, tc.enabled) || slices.Contains(p.CloseOrder, tc.disabled) {
+			t.Fatal(tc, err, p)
+		}
+		if _, err := extensionPlan(t, cfg, tc.enabled); !errors.Is(err, app.ErrConfig) {
+			t.Fatal(tc, err)
 		}
 	}
 }

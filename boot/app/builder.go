@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -14,14 +15,16 @@ import (
 )
 
 type Options struct {
-	ConfigPath      string
-	HealthInterval  time.Duration // 0 关闭周期检查
-	HealthTimeout   time.Duration // 单次检查时限，默认 3s
-	StartupTimeout  time.Duration
-	ShutdownTimeout time.Duration
-	StopReserve     time.Duration
-	CloseReserve    time.Duration
-	Observer        func(Event)
+	ConfigPath             string
+	HealthPolicies         map[string]HealthPolicy // 按插件 ID 配置，未指定的周期检查允许降级。
+	PauseOnCriticalFailure bool
+	HealthInterval         time.Duration // 0 关闭周期检查
+	HealthTimeout          time.Duration // 单次检查时限，默认 3s
+	StartupTimeout         time.Duration
+	ShutdownTimeout        time.Duration
+	StopReserve            time.Duration
+	CloseReserve           time.Duration
+	Observer               func(Event)
 }
 
 func (o *Options) defaults() error {
@@ -54,7 +57,6 @@ func (o *Options) defaults() error {
 type Builder struct {
 	opts     Options
 	defs     []plugin.Definition
-	removed  []plugin.Definition
 	sections []config.Section
 	frozen   bool
 }
@@ -114,7 +116,6 @@ func (b *Builder) Use(defs ...plugin.Definition) error {
 		}
 		b.defs = append(b.defs, d)
 	}
-	b.removed = slices.DeleteFunc(b.removed, func(d plugin.Definition) bool { return b.index(d.ID) >= 0 })
 	return nil
 }
 
@@ -129,6 +130,9 @@ func (b *Builder) Replace(id string, d plugin.Definition) error {
 	if d.Context == nil {
 		d.Context = slices.Clone(b.defs[i].Context)
 	}
+	if d.ActivationKeys == nil {
+		d.ActivationKeys = slices.Clone(b.defs[i].ActivationKeys)
+	}
 	b.defs[i] = d
 	return nil
 }
@@ -140,9 +144,6 @@ func (b *Builder) Remove(id string) error {
 	i := b.index(id)
 	if i < 0 {
 		return fmt.Errorf("%w: unknown plugin %q", ErrDefinition, id)
-	}
-	if len(b.defs[i].ActivationKeys) != 0 {
-		b.removed = append(b.removed, b.defs[i])
 	}
 	b.defs = slices.Delete(b.defs, i, i+1)
 	return nil
@@ -176,40 +177,40 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 			return nil, &LifecycleError{ErrConfig, "load", "config", err}
 		}
 	}
-	if err := b.checkRemoved(&cfg); err != nil {
-		return nil, err
-	}
-	g, err := compile(ctx, b.defs, &cfg, b.opts.budget())
+	g, err := b.compile(ctx, &cfg)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	b.opts.HealthPolicies = maps.Clone(b.opts.HealthPolicies)
 	return newRuntime(b.opts, g), nil
 }
 
-func (b *Builder) checkRemoved(cfg *config.Config) error {
-	// 共享同一个启用开关的定义只有全部移除后才构成冲突。
-	owners := make(map[string]bool)
-	for _, d := range b.defs {
-		for _, key := range d.ActivationKeys {
-			owners[strings.ToLower(key)] = true
+// 校验只依赖配置段和最终清单。精简入口没注册某个角色时，仍然检查该角色的开关。
+func (b *Builder) checkActivation(cfg *config.Config, selected map[string]*entry) error {
+	var keys []string
+	for _, section := range b.sections {
+		if schema, ok := section.(interface{ Switches() []string }); ok {
+			for _, key := range schema.Switches() {
+				keys = append(keys, section.Key()+"."+key)
+			}
 		}
 	}
-	for _, d := range b.removed {
-		index := slices.IndexFunc(d.ActivationKeys, func(key string) bool {
-			return cfg.Supplied(key) && !owners[strings.ToLower(key)]
-		})
-		if index < 0 {
-			continue
+	owners := make(map[string]bool)
+	for _, d := range b.defs {
+		active := selected[d.ID]
+		for _, key := range d.ActivationKeys {
+			keys = append(keys, key)
+			if active != nil && !active.spec.Fallback {
+				owners[strings.ToLower(strings.TrimSpace(key))] = true
+			}
 		}
-		spec, err := decide(d, cfg)
-		if err != nil {
-			return err
-		}
-		if spec.Enabled && !spec.Fallback {
-			return fmt.Errorf("%w: removed plugin %s is enabled by %s", ErrConfig, d.ID, d.ActivationKeys[index])
+	}
+	for _, key := range keys {
+		if cfg.ExplicitlyEnabled(key) && !owners[strings.ToLower(strings.TrimSpace(key))] {
+			return fmt.Errorf("%w: %s enabled without an active plugin", ErrConfig, key)
 		}
 	}
 	return nil

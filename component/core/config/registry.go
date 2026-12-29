@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -89,13 +90,22 @@ func (r *Registry) Has(key string) bool {
 
 // Config 已绑定的配置
 type Config struct {
-	supplied map[string]bool
+	supplied map[string]bool // 键存在表示用户提供了该路径，值为布尔开关的解析结果。
 	sections map[string]any
 	order    []string
 }
 
 // Supplied 只报告实际出现在文件中的根段或叶子字段路径，区别于注册时注入的默认值。
-func (c *Config) Supplied(key string) bool { return c != nil && c.supplied[sectionKey(key)] }
+func (c *Config) Supplied(key string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.supplied[sectionKey(key)]
+	return ok
+}
+
+// ExplicitlyEnabled 只检查文件中明确打开的布尔开关，不使用注册默认值。
+func (c *Config) ExplicitlyEnabled(key string) bool { return c != nil && c.supplied[sectionKey(key)] }
 
 // Has 判断配置是否包含指定根 key
 func (c *Config) Has(key string) bool {
@@ -135,22 +145,27 @@ func MustSection[T any](c *Config, key string) *T {
 
 // typedSection 泛型配置段实现
 type typedSection[T any] struct {
+	switches []string
 	key      string
 	target   *T
 	validate func(*T, *Config) error
 }
 
-// NewSection 创建指向已有 target 的配置段
-func NewSection[T any](key string, target *T, validate func(*T, *Config) error) Section {
+// NewSection 创建配置段。switches 为本段中需要插件承接的布尔开关相对路径。
+func NewSection[T any](key string, target *T, validate func(*T, *Config) error, switches ...string) Section {
 	if target == nil {
 		panic(errors.Newf("配置段 target 不能为空: %s", key))
 	}
 	return &typedSection[T]{
+		switches: slices.Clone(switches),
 		key:      strings.TrimSpace(key),
 		target:   target,
 		validate: validate,
 	}
 }
+
+// Switches 即使没有任何插件注册也能列出当前配置段的角色开关。
+func (s *typedSection[T]) Switches() []string { return slices.Clone(s.switches) }
 
 // Key 返回配置段根 key
 func (s *typedSection[T]) Key() string {

@@ -51,3 +51,22 @@ func TestPrometheusReturnsWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecoveredAndReleaseMetrics(t *testing.T) {
+	var out strings.Builder
+	err := WritePrometheus(&out, app.Snapshot{
+		Inflight:  map[string]int{"worker": 0},
+		History:   []app.PhaseResult{{PluginID: "worker", Phase: "drain", Failed: true, Recovered: true}},
+		Resources: map[string]app.ResourceState{"worker": app.Released},
+		Shutdown:  app.ShutdownStatus{Elapsed: time.Second, Stages: []app.StageTiming{{Stage: app.Draining, Elapsed: time.Second, Remaining: 2 * time.Second}}},
+		Health:    map[string]app.HealthStatus{"worker": {LastHealthyAt: time.Unix(35, 0), ChangedAt: time.Unix(42, 0)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`plugin_phase_recovered_total{plugin="worker",phase="drain"} 1`, `plugin_resource_state{plugin="worker",state="released"} 1`, `shutdown_stage_remaining_seconds{stage="draining"} 2`, `plugin_health_changed_timestamp_seconds{plugin="worker"} 42`, `plugin_last_healthy_timestamp_seconds{plugin="worker"} 35`} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+}

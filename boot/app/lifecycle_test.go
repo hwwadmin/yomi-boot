@@ -3,10 +3,11 @@ package app
 import (
 	"context"
 	"errors"
-	"github.com/hwwadmin/yomi-boot/plugin"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
 type onlyStop struct {
@@ -16,6 +17,7 @@ type onlyStop struct {
 
 func (u *onlyStop) Drain(context.Context) error { u.drained.Store(true); return nil }
 func (u *onlyStop) Stop(context.Context) error  { u.stopped.Store(true); return ErrBusy }
+
 func TestLifecycleStopper(t *testing.T) {
 	for _, starter := range []bool{false, true} {
 		var r *Runtime
@@ -38,6 +40,7 @@ func TestLifecycleStopper(t *testing.T) {
 type addedStart struct{ *onlyStop }
 
 func (u *addedStart) Start(context.Context, plugin.Tasks) error { return nil }
+
 func TestLifecycleStartupBusy(t *testing.T) {
 	for _, phase := range []string{"init", "start", "check", "task"} {
 		var closed atomic.Bool
@@ -74,3 +77,43 @@ func TestLifecyclePendingStartupBusy(t *testing.T) {
 		t.Fatal(err, r.Snapshot())
 	}
 }
+
+// 保护资源时也要等待 Serve 的收尾错误，Run 与 Wait 必须得到同一结果。
+func TestProtectedNodeJoinsTasks(t *testing.T) {
+	flush := errors.New("flush failed")
+	for _, atStop := range []bool{false, true} {
+		entered := make(chan struct{})
+		u := &testUnit{
+			start: func(g plugin.Tasks) error {
+				return g.Serve("listener", func(w plugin.Work) error {
+					close(entered)
+					<-w.Active.Done()
+					time.Sleep(20 * time.Millisecond)
+					return flush
+				})
+			},
+			check: func(context.Context) error {
+				<-entered
+				if atStop {
+					return errors.New("rollback")
+				}
+				return ErrBusy
+			},
+			close: func() error { t.Error("protected resource closed"); return nil },
+		}
+		var instance plugin.Unit = u
+		if atStop {
+			instance = &busyOnStop{u}
+		}
+		r := build(t, Options{ShutdownTimeout: time.Second}, unit("job", instance))
+		err := r.Run(t.Context())
+		s := r.Snapshot()
+		if !errors.Is(err, ErrBusy) || !errors.Is(err, flush) || !errors.Is(r.Wait(t.Context()), flush) || s.Tasks["job"] != 0 || s.Resources["job"] != Protected {
+			t.Fatal(atStop, err, s)
+		}
+	}
+}
+
+type busyOnStop struct{ *testUnit }
+
+func (*busyOnStop) Stop(context.Context) error { return ErrBusy }

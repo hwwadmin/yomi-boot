@@ -92,7 +92,13 @@ func (r *Runtime) runTask(n *node, detail *TaskStatus, fn func(plugin.Work) erro
 		detail.State = TaskRunning
 		detail.StartedAt = time.Now()
 		r.mu.Unlock()
-		w := plugin.Work{MaxIntakeBlock: r.opts.budget().MaxIntakeBlock, Intake: n.intake, Active: n.active, Admit: func() (func(), bool) { return r.admit(n) }}
+		w := plugin.Work{
+			MaxIntakeBlock: r.opts.budget().MaxIntakeBlock,
+			Intake:         n.intake, Active: n.active,
+			PauseCount:  r.pauses.Load,
+			AwaitResume: r.awaitResume,
+			Admit:       func() (func(), bool) { return r.admit(n) },
+		}
 		err = protect(func() error { return fn(w) })
 	}
 	canceled := onlyCanceled(err)
@@ -122,7 +128,7 @@ func (r *Runtime) runTask(n *node, detail *TaskStatus, fn func(plugin.Work) erro
 func (r *Runtime) admit(n *node) (func(), bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state != Running {
+	if r.state != Running || r.resume != nil {
 		return nil, false
 	}
 	if n.inflight == 0 {

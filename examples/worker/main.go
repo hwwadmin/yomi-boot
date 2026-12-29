@@ -27,7 +27,7 @@ func (worker) Start(_ context.Context, tasks plugin.Tasks) error {
 			case <-w.Intake.Done():
 				return nil
 			case <-ticker.C:
-				done, ok := w.Admit()
+				done, ok := w.AwaitAdmission()
 				if !ok {
 					return nil
 				}

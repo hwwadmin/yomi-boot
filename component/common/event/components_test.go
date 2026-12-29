@@ -13,9 +13,11 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
+	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/outbox"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
@@ -95,22 +97,23 @@ func TestEventRejectsKafkaWithoutBrokerAcknowledgements(t *testing.T) {
 	cfgPub := broker.PublisherConfig()
 	zero := 0
 	cfgPub.RequiredAcks = &zero
-	pub, err := yomikafka.NewPublisher(ctx, cfgPub)
+	sender, err := yomikafka.NewPublisher(ctx, cfgPub)
 	if err != nil {
 		t.Fatalf("普通发布应允许零确认: %v", err)
 	}
-	defer func() { _ = pub.Close() }()
+	defer func() { _ = sender.Close() }()
+	pub := kafkaadapter.Transport{Sender: sender}
 	conn := newDeadDB(t) // 任何 SQL 或后台任务开始之前应完成校验
-	deps := Deps{DB: conn, TxExecutor: passthroughExecutor{}, KafkaPublisher: pub, IDGenerator: snowflaketest.NewTestGenerator()}
+	deps := Deps{DB: conn, TxExecutor: passthroughExecutor{}, Transport: pub, IDGenerator: snowflaketest.NewTestGenerator()}
 	for _, c := range []Config{{OutboxEnabled: true}, {InboxEnabled: true}} {
-		if _, err := NewComponents(deps, c); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+		if _, err := NewComponents(deps, c); !errors.Is(err, wire.ErrAckRequired) {
 			t.Fatalf("事件组件不能使用零确认: %v", err)
 		}
 	}
 	runtime := cfg.Runtime{ServiceName: "test"}
 	r := repo.NewOutboxRepo(conn)
 	dlq := outbox.NewDlqHandler(runtime, r, repo.NewOutboxDlqRepo(conn), pub, deps.TxExecutor, deps.IDGenerator)
-	if p, err := outbox.NewProcessor(runtime, r, dlq, pub, deps.TxExecutor, ctx); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+	if p, err := outbox.NewProcessor(runtime, r, dlq, pub, deps.TxExecutor, ctx); !errors.Is(err, wire.ErrAckRequired) {
 		if p != nil {
 			if err := p.Close(); err != nil {
 				t.Fatal(err)
@@ -120,7 +123,7 @@ func TestEventRejectsKafkaWithoutBrokerAcknowledgements(t *testing.T) {
 	}
 	in := NewInboxDlqHandler(runtime, repo.NewInboxDlqRepo(conn), repo.NewInboxRepo(conn), pub)
 	for _, start := range []func(context.Context, distlock.DistLockFactory) error{dlq.Start, in.Start} {
-		if err := start(ctx, nil); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+		if err := start(ctx, nil); !errors.Is(err, wire.ErrAckRequired) {
 			t.Fatalf("死信重投应拒绝零确认: %v", err)
 		}
 	}
@@ -143,7 +146,7 @@ func TestNewComponentsValidation(t *testing.T) {
 		deps := Deps{
 			DB:              gormDB,
 			TxExecutor:      executor,
-			KafkaPublisher:  pub,
+			Transport:       pub,
 			DistLockFactory: factory,
 			Redis:           redisSvc,
 			IDGenerator:     idGen,
@@ -166,16 +169,16 @@ func TestNewComponentsValidation(t *testing.T) {
 	if _, err := NewComponents(buildDeps(func(d *Deps) { d.IDGenerator = nil }), Config{OutboxEnabled: true}); err == nil {
 		t.Fatal("ID 生成器缺失应返回错误")
 	}
-	if _, err := NewComponents(buildDeps(func(d *Deps) { d.KafkaPublisher = nil }), Config{OutboxEnabled: true}); err == nil {
+	if _, err := NewComponents(buildDeps(func(d *Deps) { d.Transport = nil }), Config{OutboxEnabled: true}); err == nil {
 		t.Fatal("发布侧启用但 Kafka 发布者缺失应返回错误")
 	}
 	for _, cfg := range []Config{{OutboxEnabled: true}, {InboxEnabled: true}} {
-		unknown := buildDeps(func(d *Deps) { d.KafkaPublisher = edgePublisher{} })
-		if _, err := NewComponents(unknown, cfg); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+		unknown := buildDeps(func(d *Deps) { d.Transport = edgePublisher{} })
+		if _, err := NewComponents(unknown, cfg); !errors.Is(err, wire.ErrAckRequired) {
 			t.Fatalf("不能确认投递保证时应拒绝启动: %v", err)
 		}
 	}
-	if _, err := NewComponents(buildDeps(func(d *Deps) { d.KafkaPublisher = nil }), Config{InboxEnabled: true, InboxReplay: ReplayRequired}); err == nil {
+	if _, err := NewComponents(buildDeps(func(d *Deps) { d.Transport = nil }), Config{InboxEnabled: true, InboxReplay: ReplayRequired}); err == nil {
 		t.Fatal("required replay without publisher")
 	}
 	both, err := NewComponents(buildDeps(func(*Deps) {}), Config{OutboxEnabled: true, InboxEnabled: true, InboxReplay: ReplayOff})
@@ -224,7 +227,7 @@ func TestNewComponentsAndClose(t *testing.T) {
 		Deps{
 			DB:              gormDB,
 			TxExecutor:      passthroughExecutor{},
-			KafkaPublisher:  &stubPublisher{},
+			Transport:       &stubPublisher{},
 			DistLockFactory: newTestLockFactory(t),
 			Redis:           newTestRedisService(t),
 			IDGenerator:     snowflaketest.NewTestGenerator(),
@@ -275,7 +278,7 @@ func TestComponentsResetDlqRequiresOutbox(t *testing.T) {
 		Deps{
 			DB:              gormDB,
 			TxExecutor:      passthroughExecutor{},
-			KafkaPublisher:  &stubPublisher{},
+			Transport:       &stubPublisher{},
 			DistLockFactory: newTestLockFactory(t),
 			Redis:           newTestRedisService(t),
 			IDGenerator:     snowflaketest.NewTestGenerator(),
@@ -299,12 +302,12 @@ func TestComponentsStartRequiresFactory(t *testing.T) {
 
 	c, err := NewComponents(
 		Deps{
-			DB:             gormDB,
-			TxExecutor:     passthroughExecutor{},
-			KafkaPublisher: &stubPublisher{},
-			IDGenerator:    snowflaketest.NewTestGenerator(),
-			DbType:         enums.MySQL,
-			AppName:        "app",
+			DB:          gormDB,
+			TxExecutor:  passthroughExecutor{},
+			Transport:   &stubPublisher{},
+			IDGenerator: snowflaketest.NewTestGenerator(),
+			DbType:      enums.MySQL,
+			AppName:     "app",
 		},
 		Config{OutboxEnabled: true},
 	)
@@ -326,12 +329,12 @@ func TestNewAndStartFailureClosesComponents(t *testing.T) {
 
 	c, err := NewAndStart(
 		Deps{
-			DB:             gormDB,
-			TxExecutor:     passthroughExecutor{},
-			KafkaPublisher: &stubPublisher{},
-			IDGenerator:    snowflaketest.NewTestGenerator(),
-			DbType:         enums.MySQL,
-			AppName:        "app",
+			DB:          gormDB,
+			TxExecutor:  passthroughExecutor{},
+			Transport:   &stubPublisher{},
+			IDGenerator: snowflaketest.NewTestGenerator(),
+			DbType:      enums.MySQL,
+			AppName:     "app",
 		},
 		Config{OutboxEnabled: true},
 	)
@@ -355,7 +358,7 @@ func TestNewAndStartSuccessRunsOutboxPipeline(t *testing.T) {
 		Deps{
 			DB:              gormDB,
 			TxExecutor:      passthroughExecutor{},
-			KafkaPublisher:  pub,
+			Transport:       pub,
 			DistLockFactory: newTestLockFactory(t),
 			IDGenerator:     snowflaketest.NewTestGenerator(),
 			DbType:          enums.MySQL,
@@ -413,7 +416,7 @@ func TestComponentsStartAfterCanceledContext(t *testing.T) {
 	db, done := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
 	defer done()
 	c, err := NewComponents(Deps{
-		DB: db, TxExecutor: tx.NewLocalRunner(db), KafkaPublisher: &stubPublisher{},
+		DB: db, TxExecutor: tx.NewLocalRunner(db), Transport: &stubPublisher{},
 		DistLockFactory: newTestLockFactory(t), IDGenerator: snowflaketest.NewTestGenerator(),
 		DbType: enums.MySQL, AppName: "startup-retry",
 	}, Config{OutboxEnabled: true, FetchFrequencyMS: 50})
@@ -467,7 +470,7 @@ func TestComponentsStartAndClose(t *testing.T) {
 		Deps{
 			DB:              gormDB,
 			TxExecutor:      passthroughExecutor{},
-			KafkaPublisher:  &stubPublisher{},
+			Transport:       &stubPublisher{},
 			DistLockFactory: newTestLockFactory(t),
 			IDGenerator:     snowflaketest.NewTestGenerator(),
 			DbType:          enums.MySQL,
@@ -515,20 +518,8 @@ func modelSysEventTables() []schema.Tabler {
 
 type edgePublisher struct{}
 
-func (edgePublisher) Publish(context.Context, yomikafka.PublishRequest) error { return nil }
-func (edgePublisher) PublishBatch(context.Context, []yomikafka.PublishRequest) error {
-	return nil
-}
-
-func (edgePublisher) PublishJSON(context.Context, string, string, any) error {
-	return errors.New("publish")
-}
-func (edgePublisher) PublishAsync(context.Context, yomikafka.PublishRequest) error { return nil }
-func (edgePublisher) PublishBatchAsync(context.Context, []yomikafka.PublishRequest) error {
-	return nil
-}
-func (edgePublisher) PublishJSONAsync(context.Context, string, string, any) error { return nil }
-func (edgePublisher) Close() error                                                { return nil }
+func (edgePublisher) WaitsForAck() bool                      { return false }
+func (edgePublisher) Send(context.Context, wire.Event) error { return errors.New("publish") }
 
 func TestScheduler_StartGuards(t *testing.T) {
 	skipped := &Scheduler{lockFactory: stubDistLockFactory{}, cfg: cfg.Runtime{InboxEnabled: true}}
@@ -552,10 +543,10 @@ func TestScheduler_StartGuards(t *testing.T) {
 		lockFactory: stubDistLockFactory{},
 		cfg:         cfg.Runtime{InboxEnabled: true},
 		inboxDlqHandler: &InboxDlqHandler{
-			dlqRepo:        &repo.InboxDlqRepo{},
-			inboxRepo:      &repo.InboxRepo{},
-			kafkaPublisher: &stubPublisher{},
-			cfg:            cfg.Runtime{InboxDlqFrequency: time.Millisecond},
+			dlqRepo:   &repo.InboxDlqRepo{},
+			inboxRepo: &repo.InboxRepo{},
+			transport: &stubPublisher{},
+			cfg:       cfg.Runtime{InboxDlqFrequency: time.Millisecond},
 		},
 	}
 	if err := replay.Start(context.TODO()); err == nil {

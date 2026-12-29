@@ -14,14 +14,13 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/outbox"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 
 	"gorm.io/gorm"
 )
@@ -30,7 +29,7 @@ import (
 type Deps struct {
 	DB              *gorm.DB
 	TxExecutor      tx.Executor
-	KafkaPublisher  yomikafka.Sender // 事件投递要求同步发布等待确认，自定义实现须提供 WaitsForAck() bool
+	Transport       wire.Transport // 调度投递和死信重投需要同步确认
 	DistLockFactory distlock.DistLockFactory
 	Redis           yomiredis.RedisService
 	IDGenerator     snowflake.Generator
@@ -56,7 +55,7 @@ type Scheduler struct {
 	skipInboxReplay  bool
 	retentionCleaner *RetentionCleaner
 	processor        *outbox.Processor
-	kafkaPublisher   yomikafka.Sender
+	transport        wire.Transport
 	txExecutor       tx.Executor
 	lockFactory      distlock.DistLockFactory
 
@@ -159,11 +158,11 @@ func NewScheduler(deps Deps, eventCfg Config) (*Scheduler, error) {
 	if err != nil {
 		return nil, err
 	}
-	if eventCfg.InboxEnabled && eventCfg.InboxReplay == ReplayRequired && deps.KafkaPublisher == nil {
+	if eventCfg.InboxEnabled && eventCfg.InboxReplay == ReplayRequired && deps.Transport == nil {
 		return nil, errors.New("event: 收件箱死信重投需要支持确认的发布者")
 	}
-	if deps.KafkaPublisher != nil && (eventCfg.OutboxEnabled || eventCfg.InboxReplay != ReplayOff) {
-		if err := yomikafka.RequireBrokerAck(deps.KafkaPublisher); err != nil {
+	if deps.Transport != nil && (eventCfg.OutboxEnabled || eventCfg.InboxReplay != ReplayOff) {
+		if err := wire.RequireAck(deps.Transport); err != nil {
 			return nil, err
 		}
 	}
@@ -177,22 +176,22 @@ func NewScheduler(deps Deps, eventCfg Config) (*Scheduler, error) {
 	inboxRepo := repo.NewInboxRepo(deps.DB)
 
 	if runtime.OutboxEnabled {
-		if deps.KafkaPublisher == nil {
-			return nil, errors.New("event: Kafka 发布者未初始化")
+		if deps.Transport == nil {
+			return nil, errors.New("event: 事件传输未初始化")
 		}
 		dlqRepo := repo.NewOutboxDlqRepo(deps.DB)
 		c.outboxRepo = outboxRepo
 		c.dlqHandler = outbox.NewDlqHandler(
-			runtime, outboxRepo, dlqRepo, deps.KafkaPublisher, deps.TxExecutor, deps.IDGenerator,
+			runtime, outboxRepo, dlqRepo, deps.Transport, deps.TxExecutor, deps.IDGenerator,
 		)
-		c.kafkaPublisher = deps.KafkaPublisher
+		c.transport = deps.Transport
 	}
 
 	if runtime.InboxEnabled {
 		inboxDlqRepo := repo.NewInboxDlqRepo(deps.DB)
-		c.skipInboxReplay = eventCfg.InboxReplay == ReplayOff || deps.KafkaPublisher == nil
+		c.skipInboxReplay = eventCfg.InboxReplay == ReplayOff || deps.Transport == nil
 		if !c.skipInboxReplay {
-			c.inboxDlqHandler = NewInboxDlqHandler(runtime, inboxDlqRepo, inboxRepo, deps.KafkaPublisher)
+			c.inboxDlqHandler = NewInboxDlqHandler(runtime, inboxDlqRepo, inboxRepo, deps.Transport)
 		}
 
 	}
@@ -299,7 +298,7 @@ func (c *Scheduler) scheduleTasks(runCtx context.Context, schedule roundrobin.Sc
 	if c.cfg.OutboxEnabled {
 		if c.processor == nil {
 			processor, err := outbox.NewProcessor(
-				c.cfg, c.outboxRepo, c.dlqHandler, c.kafkaPublisher, c.txExecutor, runCtx,
+				c.cfg, c.outboxRepo, c.dlqHandler, c.transport, c.txExecutor, runCtx,
 			)
 			if err != nil {
 				return err

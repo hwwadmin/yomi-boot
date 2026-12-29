@@ -8,19 +8,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
-
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
 const (
@@ -31,12 +28,12 @@ const (
 
 // DlqHandler 发件箱死信处理器
 type DlqHandler struct {
-	cfg            cfg.Runtime
-	outboxRepo     *repo.OutboxRepo
-	dlqRepo        *repo.OutboxDlqRepo
-	kafkaPublisher yomikafka.Sender
-	txExecutor     tx.Executor
-	idGen          snowflake.Generator
+	cfg        cfg.Runtime
+	outboxRepo *repo.OutboxRepo
+	dlqRepo    *repo.OutboxDlqRepo
+	transport  wire.Transport
+	txExecutor tx.Executor
+	idGen      snowflake.Generator
 }
 
 // NewDlqHandler 创建死信处理器
@@ -44,17 +41,17 @@ func NewDlqHandler(
 	runtime cfg.Runtime,
 	outboxRepo *repo.OutboxRepo,
 	dlqRepo *repo.OutboxDlqRepo,
-	kafkaPublisher yomikafka.Sender,
+	transport wire.Transport,
 	txExecutor tx.Executor,
 	idGen snowflake.Generator,
 ) *DlqHandler {
 	return &DlqHandler{
-		cfg:            runtime,
-		outboxRepo:     outboxRepo,
-		dlqRepo:        dlqRepo,
-		kafkaPublisher: kafkaPublisher,
-		txExecutor:     txExecutor,
-		idGen:          idGen,
+		cfg:        runtime,
+		outboxRepo: outboxRepo,
+		dlqRepo:    dlqRepo,
+		transport:  transport,
+		txExecutor: txExecutor,
+		idGen:      idGen,
 	}
 }
 
@@ -93,7 +90,7 @@ func (d *DlqHandler) Start(ctx context.Context, factory distlock.DistLockFactory
 }
 
 func (d *DlqHandler) Schedule(schedule roundrobin.Schedule, factory distlock.DistLockFactory) error {
-	if err := yomikafka.RequireBrokerAck(d.kafkaPublisher); err != nil {
+	if err := wire.RequireAck(d.transport); err != nil {
 		return err
 	}
 	name := d.cfg.RoundRobinName("MqEventPublisherDlq")
@@ -162,7 +159,7 @@ func (d *DlqHandler) processOne(ctx context.Context, dlq model.SysEventOutboxDlq
 		Topic:   outbox.Topic,
 		Payload: outbox.Payload,
 	}
-	if err := d.kafkaPublisher.PublishJSON(ctx, outbox.Topic, outbox.EventID, evt); err != nil {
+	if err := d.transport.Send(ctx, evt); err != nil {
 		logger.Error(ctx, "[消息队列事件]DLQ 消息推送失败",
 			"eventId", outbox.EventID, "eventOutboxId", dlq.EventOutboxID, "topic", outbox.Topic, "error", err)
 		dlq.RetryCount++

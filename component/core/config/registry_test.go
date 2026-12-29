@@ -301,3 +301,24 @@ func TestLoadConfigRejectsDiscardedInputWithoutChangingActiveConfig(t *testing.T
 		})
 	}
 }
+
+func TestExplicitSwitchesSurviveScopedCopies(t *testing.T) {
+	type flags struct {
+		Enabled   bool `mapstructure:"enabled"`
+		Consumer  bool `mapstructure:"consumer"`
+		DefaultOn bool `mapstructure:"default_on"`
+	}
+	file := writeTempYAML(t, "demo: {enabled: true, consumer: false}\n")
+	cfg, err := config.LoadConfig(file, config.NewRegistry().Register(config.NewSection("demo", &flags{DefaultOn: true}, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*config.Config{cfg, cfg.Clone(), cfg.CloneSections("DEMO")} {
+		if !c.ExplicitlyEnabled("Demo.Enabled") || !c.Supplied("demo.consumer") || c.ExplicitlyEnabled("demo.consumer") || c.ExplicitlyEnabled("demo.default_on") || !config.MustSection[flags](c, "demo").DefaultOn {
+			t.Fatal("explicit true, explicit false and defaults must stay distinct")
+		}
+	}
+	if cfg.CloneSections().ExplicitlyEnabled("demo.enabled") {
+		t.Fatal("unexpected switch outside scope")
+	}
+}

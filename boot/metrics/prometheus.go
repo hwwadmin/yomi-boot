@@ -22,6 +22,17 @@ func WritePrometheus(out io.Writer, s app.Snapshot) error {
 	}
 	scalar("app_ready", "gauge", flag(s.Ready))
 	scalar("app_degraded", "gauge", flag(s.Degraded))
+	scalar("app_admitting", "gauge", flag(s.Admitting))
+	scalar("shutdown_duration_seconds", "gauge", s.Shutdown.Elapsed.Seconds())
+	scalar("shutdown_remaining_seconds", "gauge", s.Shutdown.Remaining.Seconds())
+	line("# TYPE shutdown_stage_duration_seconds gauge")
+	for _, v := range s.Shutdown.Stages {
+		line("shutdown_stage_duration_seconds{stage=%q} %g", v.Stage, v.Elapsed.Seconds())
+	}
+	line("# TYPE shutdown_stage_remaining_seconds gauge")
+	for _, v := range s.Shutdown.Stages {
+		line("shutdown_stage_remaining_seconds{stage=%q} %g", v.Stage, v.Remaining.Seconds())
+	}
 	line("# TYPE app_inflight gauge")
 	ids := make([]string, 0, len(s.Inflight))
 	for id := range s.Inflight {
@@ -41,6 +52,24 @@ func WritePrometheus(out io.Writer, s app.Snapshot) error {
 			line("plugin_healthy{plugin=%q} %d", id, flag(h.Healthy))
 		}
 	}
+	line("# TYPE plugin_health_changed_timestamp_seconds gauge")
+	for _, id := range ids {
+		if changed := s.Health[id].ChangedAt; !changed.IsZero() {
+			line("plugin_health_changed_timestamp_seconds{plugin=%q} %d", id, changed.Unix())
+		}
+	}
+	line("# TYPE plugin_last_healthy_timestamp_seconds gauge")
+	for _, id := range ids {
+		if last := s.Health[id].LastHealthyAt; !last.IsZero() {
+			line("plugin_last_healthy_timestamp_seconds{plugin=%q} %d", id, last.Unix())
+		}
+	}
+	line("# TYPE plugin_resource_state gauge")
+	for _, id := range ids {
+		if state := s.Resources[id]; state != "" {
+			line("plugin_resource_state{plugin=%q,state=%q} 1", id, state)
+		}
+	}
 	scalar("shutdown_unfinished_total", "counter", len(s.Busy))
 	scalar("observer_dropped_total", "counter", s.DroppedEvents)
 	line("# TYPE plugin_phase_duration_seconds gauge")
@@ -50,6 +79,11 @@ func WritePrometheus(out io.Writer, s app.Snapshot) error {
 	line("# TYPE plugin_phase_failures_total counter")
 	for _, p := range s.History {
 		line("plugin_phase_failures_total{plugin=%q,phase=%q} %d", p.PluginID, p.Phase, flag(p.Failed))
+	}
+
+	line("# TYPE plugin_phase_recovered_total counter")
+	for _, p := range s.History {
+		line("plugin_phase_recovered_total{plugin=%q,phase=%q} %d", p.PluginID, p.Phase, flag(p.Recovered))
 	}
 
 	c := s.Components

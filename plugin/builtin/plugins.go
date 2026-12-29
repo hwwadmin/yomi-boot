@@ -38,6 +38,7 @@ func Definitions() []plugin.Definition {
 		redisplugin.LockDefinition(),
 		redisratelimitplugin.Definition(),
 		kafkaplugin.PublisherDefinition(),
+		kafkaplugin.EventTransportDefinition(),
 		kafkaplugin.ConsumerDefinition(),
 		redisstreamplugin.PublisherDefinition(),
 		redisstreamplugin.ConsumerDefinition(),

@@ -7,25 +7,22 @@ import (
 	"context"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
-
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
 // InboxDlqHandler 收件箱死信后台重投处理器
 type InboxDlqHandler struct {
-	cfg            cfg.Runtime
-	dlqRepo        *repo.InboxDlqRepo
-	inboxRepo      *repo.InboxRepo
-	kafkaPublisher yomikafka.Sender
+	cfg       cfg.Runtime
+	dlqRepo   *repo.InboxDlqRepo
+	inboxRepo *repo.InboxRepo
+	transport wire.Transport
 }
 
 // NewInboxDlqHandler 创建收件箱死信后台重投处理器
@@ -33,13 +30,13 @@ func NewInboxDlqHandler(
 	runtime cfg.Runtime,
 	dlqRepo *repo.InboxDlqRepo,
 	inboxRepo *repo.InboxRepo,
-	kafkaPublisher yomikafka.Sender,
+	transport wire.Transport,
 ) *InboxDlqHandler {
 	return &InboxDlqHandler{
-		cfg:            runtime,
-		dlqRepo:        dlqRepo,
-		inboxRepo:      inboxRepo,
-		kafkaPublisher: kafkaPublisher,
+		cfg:       runtime,
+		dlqRepo:   dlqRepo,
+		inboxRepo: inboxRepo,
+		transport: transport,
 	}
 }
 
@@ -52,11 +49,11 @@ func (d *InboxDlqHandler) Schedule(schedule roundrobin.Schedule, factory distloc
 	if d == nil || d.dlqRepo == nil || d.inboxRepo == nil {
 		return errors.New("event: 收件箱死信仓储未初始化")
 	}
-	if d.kafkaPublisher == nil {
-		logger.WarnWithoutCtx("[消息队列事件]收件箱死信重投未启动：Kafka 发布者未初始化")
+	if d.transport == nil {
+		logger.WarnWithoutCtx("[消息队列事件]收件箱死信重投未启动：事件传输未初始化")
 		return nil
 	}
-	if err := yomikafka.RequireBrokerAck(d.kafkaPublisher); err != nil {
+	if err := wire.RequireAck(d.transport); err != nil {
 		return err
 	}
 	name := d.cfg.RoundRobinName("MqEventInboxDlqReplay")
@@ -103,7 +100,7 @@ func (d *InboxDlqHandler) processOne(ctx context.Context, row *model.SysEventInb
 		Topic:   row.Topic,
 		Payload: row.Payload,
 	}
-	if err := d.kafkaPublisher.PublishJSON(ctx, row.Topic, row.EventID, evt); err != nil {
+	if err := d.transport.Send(ctx, evt); err != nil {
 		now := time.Now()
 		retryCount := row.RetryCount + 1
 		afterTime := now.Add(d.cfg.InboxDlqFrequency)

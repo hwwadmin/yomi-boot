@@ -7,6 +7,5 @@ import (
 
 var (
 	Publish   = plugin.Define[kafka.Sender]("kafka.publish")
-	Confirmed = plugin.Define[kafka.Sender]("kafka.publish.ack")
 	Consumers = plugin.Define[kafka.Subscriptions]("kafka.subscriptions")
 )

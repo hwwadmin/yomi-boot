@@ -15,9 +15,9 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
 
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"gorm.io/gorm"
 )
 
@@ -54,7 +54,7 @@ func TestCoreErrorMessage(t *testing.T) {
 // newTestDlqHandler 构造带真实仓储的死信处理器
 func newTestDlqHandler(
 	t *testing.T,
-	publisher yomikafka.PublisherService,
+	publisher wire.Transport,
 	executor tx.Executor,
 ) (*DlqHandler, *gorm.DB, *repo.OutboxRepo, *repo.OutboxDlqRepo, func()) {
 	t.Helper()
@@ -423,8 +423,8 @@ type cancelOnSuccessPublisher struct {
 	cancel context.CancelFunc
 }
 
-func (p *cancelOnSuccessPublisher) PublishJSON(ctx context.Context, topic, key string, value any) error {
-	err := p.stubPublisher.PublishJSON(ctx, topic, key, value)
+func (p *cancelOnSuccessPublisher) Send(ctx context.Context, evt wire.Event) error {
+	err := p.stubPublisher.Send(ctx, evt)
 	p.cancel()
 	return err
 }

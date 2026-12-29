@@ -25,9 +25,20 @@ func (w *streamWorker) Start(ctx context.Context, tasks plugin.Tasks) error {
 	return w.manager.Subscribe(ctx, tasks, "consume", GroupConfig{Stream: "orders", Group: "g", Consumer: "worker", Start: "0"}, w.handler)
 }
 
+func managedClient(t *testing.T) *redisv9.Client {
+	t.Helper()
+	addr, db, _ := redistest.NewServer(t)
+	client := redisv9.NewClient(&redisv9.Options{Addr: addr, DB: db, ContextTimeoutEnabled: true})
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return client
+}
+
 func TestManagedStopMidBatch(t *testing.T) {
-	client, cleanup := redistest.NewClient(t)
-	defer cleanup()
+	client := managedClient(t)
 	zero := int64(0)
 	components, err := NewComponents(t.Context(), Config{DefaultMaxLen: &zero, Count: 5, BlockMS: 100}, client)
 	if err != nil {
@@ -84,8 +95,7 @@ func TestManagedStopMidBatch(t *testing.T) {
 }
 
 func TestDuplicateSubscriptionFailsBeforeDelivery(t *testing.T) {
-	client, cleanup := redistest.NewClient(t)
-	defer cleanup()
+	client := managedClient(t)
 	c, err := NewComponents(t.Context(), Config{BlockMS: 50}, client)
 	if err != nil {
 		t.Fatal(err)

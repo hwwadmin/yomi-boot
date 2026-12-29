@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/internal/telemetry"
@@ -103,6 +104,7 @@ type Runtime struct {
 	finishedAt    time.Time
 	stages        []StageTiming
 	resume        chan struct{}
+	pauses        atomic.Uint64
 	cancelStart   context.CancelFunc
 	result        error
 	history       []PhaseResult
@@ -171,7 +173,7 @@ func (r *Runtime) Snapshot() Snapshot {
 	for _, n := range r.nodes {
 		if !n.health.CheckedAt.IsZero() {
 			s.Health[n.id] = n.health
-			if !n.health.Healthy {
+			if !n.health.Healthy && n.health.Policy != Informational {
 				s.Degraded = true
 				s.Ready = false
 			}
@@ -300,6 +302,11 @@ func (r *Runtime) start(ctx context.Context) error {
 			if n.unit == nil {
 				return fmt.Errorf("%w: nil unit", ErrContract)
 			}
+			if _, explicit := r.opts.HealthPolicies[n.id]; explicit {
+				if _, ok := n.unit.(plugin.HealthChecker); !ok {
+					return fmt.Errorf("%w: %s has no health probe", ErrContract, n.id)
+				}
+			}
 			r.setResource(n, Acquiring)
 			if err := n.unit.Init(ctx, s); err != nil {
 				return err
@@ -323,7 +330,6 @@ func (r *Runtime) start(ctx context.Context) error {
 		if starter, ok := n.unit.(plugin.Starter); ok {
 			group := &tasks{r: r, n: n, names: make(map[string]bool)}
 			err := r.startHook(ctx, n, "start", func() error {
-
 				return starter.Start(n.bind(ctx), group)
 			})
 			count += group.seal()
@@ -345,11 +351,10 @@ func (r *Runtime) start(ctx context.Context) error {
 	if count == 0 {
 		return fmt.Errorf("%w: no listener or worker registered", ErrConfig)
 	}
-	if err := r.advance(ctx, Running); err != nil {
+	if err := r.startMonitors(ctx); err != nil {
 		return err
 	}
-	r.startMonitors()
-	return nil
+	return r.advance(ctx, Running)
 }
 
 func (r *Runtime) advance(ctx context.Context, state State) error {

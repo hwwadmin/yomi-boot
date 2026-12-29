@@ -16,13 +16,13 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
+	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
-
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
 // TestReceiverShouldMoveToInboxDlq 验证死信转存阈值与无限重试配置
@@ -67,8 +67,8 @@ func TestInboxRetryCountInRedis(t *testing.T) {
 		cfg:   cfg.Runtime{ServiceName: "svc"},
 	}
 	msg := yomikafka.Message{Topic: "topic", Partition: 1, Offset: 10}
-	key := receiver.cfg.EventRetryCountKey(msg.Topic, msg.Partition, msg.Offset, "event-1")
-	if key != "event:receiver:retry_v3:3:svc:5:topic:1:10:event-1" {
+	key := receiver.cfg.EventRetryCountKey(msg.Topic, kafkaadapter.Delivery(msg).Position, "event-1")
+	if key != "event:receiver:retry:3:svc:5:topic:10:kafka:1:10:event-1" {
 		t.Fatalf("重试计数键不符: %s", key)
 	}
 
@@ -204,7 +204,7 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 		cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 2},
 		gen,
 	)
-	handler := receiver.WrapHandler(func(context.Context, Event) error {
+	handler := kafkaadapter.Wrap(receiver, func(context.Context, Event) error {
 		return fmt.Errorf("business failed")
 	})
 	msg := yomikafka.Message{
@@ -245,7 +245,7 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 	if inboxCount != 0 {
 		t.Fatalf("业务事务应回滚，inbox 期望 0 条，实际 %d 条", inboxCount)
 	}
-	exists, err := client.Exists(ctx, receiver.cfg.EventRetryCountKey(msg.Topic, msg.Partition, msg.Offset, "event-1")).Result()
+	exists, err := client.Exists(ctx, receiver.cfg.EventRetryCountKey(msg.Topic, kafkaadapter.Delivery(msg).Position, "event-1")).Result()
 	if err != nil {
 		t.Fatalf("检查重试计数键失败: %v", err)
 	}
@@ -295,13 +295,13 @@ func TestReceiverRetryCountSharedAcrossReceivers(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.ConsumeRetryManaged {
+	if result := kafkaadapter.Wrap(newReceiver(), fail)(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("第一个接收器的首次失败应重试，实际 %s", result)
 	}
-	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.ConsumeRetryManaged {
+	if result := kafkaadapter.Wrap(newReceiver(), fail)(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("第二个接收器接手前应重试，实际 %s", result)
 	}
-	if result := newReceiver().WrapHandler(fail)(ctx, msg); result != yomikafka.AckOK() {
+	if result := kafkaadapter.Wrap(newReceiver(), fail)(ctx, msg); result != yomikafka.AckOK() {
 		t.Fatalf("跨接收器累加到上限后应提交并转入死信，实际 %s", result)
 	}
 
@@ -343,7 +343,7 @@ func TestReceiverRetryCountRedisFailureStaysRetry(t *testing.T) {
 		cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 0},
 		gen,
 	)
-	handler := receiver.WrapHandler(func(context.Context, Event) error {
+	handler := kafkaadapter.Wrap(receiver, func(context.Context, Event) error {
 		return fmt.Errorf("business failed")
 	})
 	msg := yomikafka.Message{
@@ -392,7 +392,7 @@ func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
 		gen,
 	)
 	canceled := true
-	handler := receiver.WrapHandler(func(context.Context, Event) error {
+	handler := kafkaadapter.Wrap(receiver, func(context.Context, Event) error {
 		if canceled {
 			return context.Canceled
 		}
@@ -408,7 +408,7 @@ func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
 	if result := handler(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("上下文取消应重试，实际 %s", result)
 	}
-	exists, err := client.Exists(ctx, receiver.cfg.EventRetryCountKey(msg.Topic, msg.Partition, msg.Offset, "event-cancel")).Result()
+	exists, err := client.Exists(ctx, receiver.cfg.EventRetryCountKey(msg.Topic, kafkaadapter.Delivery(msg).Position, "event-cancel")).Result()
 	if err != nil {
 		t.Fatalf("检查重试计数键失败: %v", err)
 	}
@@ -484,7 +484,7 @@ func TestReceiver_RetryCounterAndDlqID(t *testing.T) {
 		inboxDlqRepo: &repo.InboxDlqRepo{},
 		idGen:        failIDGen{},
 	}
-	key := receiver.cfg.EventRetryCountKey("topic", 1, 2, "event-1")
+	key := receiver.cfg.EventRetryCountKey("topic", "kafka:1:2", "event-1")
 	if _, err := receiver.incrementInboxRetry(context.Background(), key); err == nil {
 		t.Fatal("异常计数类型应返回错误")
 	}
@@ -513,8 +513,8 @@ func TestEventRetryKeysIsolateServiceTopicAndEventBoundaries(t *testing.T) {
 	defer done()
 	ctx := context.Background()
 	r := &Receiver{redis: yomiredis.NewRedisHelper(client)}
-	a := (cfg.Runtime{ServiceName: "ship:orders"}).EventRetryCountKey("0", 1, 2, "abc")
-	b := (cfg.Runtime{ServiceName: "ship"}).EventRetryCountKey("orders", 0, 1, "2:abc")
+	a := (cfg.Runtime{ServiceName: "ship:orders"}).EventRetryCountKey("0", "kafka:1:2", "abc")
+	b := (cfg.Runtime{ServiceName: "ship"}).EventRetryCountKey("orders", "kafka:0:1", "2:abc")
 	for _, key := range []string{a, b} {
 		if n, err := r.incrementInboxRetry(ctx, key); err != nil || n != 0 {
 			t.Fatalf("首次失败应有独立计数: %s %d %v", key, n, err)
@@ -536,7 +536,7 @@ func TestReceiverChildTimeoutHonorsZeroRetryBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := NewReceiver(repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db), tx.NewLocalRunner(db), factory, yomiredis.NewRedisHelper(client), cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 0}, snowflake.MustNewGenerator(2))
-	h := r.WrapHandler(func(ctx context.Context, e Event) error {
+	h := kafkaadapter.Wrap(r, func(ctx context.Context, e Event) error {
 		if e.EventID == "next" {
 			return nil
 		}

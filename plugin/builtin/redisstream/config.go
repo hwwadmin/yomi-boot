@@ -19,20 +19,16 @@ type PublishWorkerBootConfig struct {
 
 // BootConfig 表示 redis_stream 配置段的 YAML 绑定
 type BootConfig struct {
-	Enabled         *bool                   `mapstructure:"enabled"`           // Enabled 是否启用，未配置默认 false
-	KeyPrefix       string                  `mapstructure:"key_prefix"`        // KeyPrefix 拼在逻辑 stream 名之前（直接拼接）；非空时建议以 ':' 结尾，如 "rs:" → "rs:orders"
-	DefaultMaxLen   *int64                  `mapstructure:"default_maxlen"`    // 默认不裁剪。显式正数会淘汰未读及待确认消息。
-	BlockMS         int                     `mapstructure:"block_ms"`          // BlockMS 是 XREADGROUP 阻塞毫秒，0 表示使用默认值
-	Count           int64                   `mapstructure:"count"`             // Count 是单次拉取条数，0 表示使用默认值
-	ClaimMinIdleMS  int                     `mapstructure:"claim_min_idle_ms"` // ClaimMinIdleMS 是 PEL 认领最小空闲毫秒，0 表示使用默认值；过小会加大多实例重复投递概率
-	ClaimIntervalMS int                     `mapstructure:"claim_interval_ms"` // ClaimIntervalMS 是 PEL 回收周期毫秒，0 表示使用默认值
-	StopTimeoutMS   int                     `mapstructure:"stop_timeout_ms"`   // StopTimeoutMS 是 Stop/Close 等待消费协程退出的超时毫秒，0 表示使用默认值
-	PublishWorker   PublishWorkerBootConfig `mapstructure:"publish_worker"`    // PublishWorker 是异步发布工作池配置
-}
-
-// EnabledOrDefault 返回是否启用，未配置默认 false
-func (c BootConfig) EnabledOrDefault() bool {
-	return c.Enabled != nil && *c.Enabled
+	PublisherEnabled bool                    `mapstructure:"publisher_enabled"`
+	ConsumerEnabled  bool                    `mapstructure:"consumer_enabled"`
+	KeyPrefix        string                  `mapstructure:"key_prefix"`        // KeyPrefix 拼在逻辑 stream 名之前（直接拼接）；非空时建议以 ':' 结尾，如 "rs:" → "rs:orders"
+	DefaultMaxLen    *int64                  `mapstructure:"default_maxlen"`    // 默认不裁剪。显式正数会淘汰未读及待确认消息。
+	BlockMS          int                     `mapstructure:"block_ms"`          // BlockMS 是 XREADGROUP 阻塞毫秒，0 表示使用默认值
+	Count            int64                   `mapstructure:"count"`             // Count 是单次拉取条数，0 表示使用默认值
+	ClaimMinIdleMS   int                     `mapstructure:"claim_min_idle_ms"` // ClaimMinIdleMS 是 PEL 认领最小空闲毫秒，0 表示使用默认值；过小会加大多实例重复投递概率
+	ClaimIntervalMS  int                     `mapstructure:"claim_interval_ms"` // ClaimIntervalMS 是 PEL 回收周期毫秒，0 表示使用默认值
+	StopTimeoutMS    int                     `mapstructure:"stop_timeout_ms"`   // StopTimeoutMS 是 Stop/Close 等待消费协程退出的超时毫秒，0 表示使用默认值
+	PublishWorker    PublishWorkerBootConfig `mapstructure:"publish_worker"`    // PublishWorker 是异步发布工作池配置
 }
 
 // ToConfig 转换为运行时配置
@@ -54,13 +50,28 @@ func (c BootConfig) ToConfig() redisstream.Config {
 	}
 }
 
-// Validate 校验 redis_stream 配置段语义（仅 enabled=true 时校验）
+func (c BootConfig) publisherConfig() redisstream.Config {
+	cfg := c.ToConfig()
+	return redisstream.Config{KeyPrefix: cfg.KeyPrefix, DefaultMaxLen: cfg.DefaultMaxLen, PublishWorker: cfg.PublishWorker}
+}
+
+func (c BootConfig) consumerConfig() redisstream.Config {
+	cfg := c.ToConfig()
+	cfg.PublishWorker = redisstream.PublishWorkerConfig{}
+	return cfg
+}
+
+// Validate 只校验当前进程启用角色需要的参数。
 func (c BootConfig) Validate() error {
-	if !c.EnabledOrDefault() {
-		return nil
+	if c.PublisherEnabled {
+		if err := c.publisherConfig().Validate(); err != nil {
+			return errors.Wrap(err, "%s.publisher", SectionKey)
+		}
 	}
-	if err := c.ToConfig().Validate(); err != nil {
-		return errors.Wrap(err, "%s", SectionKey)
+	if c.ConsumerEnabled {
+		if err := c.consumerConfig().Validate(); err != nil {
+			return errors.Wrap(err, "%s.consumer", SectionKey)
+		}
 	}
 	return nil
 }
@@ -69,5 +80,5 @@ func (c BootConfig) Validate() error {
 func ConfigSection() config.Section {
 	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
 		return c.Validate()
-	})
+	}, "publisher_enabled", "consumer_enabled")
 }

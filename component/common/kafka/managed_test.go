@@ -80,3 +80,24 @@ func TestDuplicateSubscriptionRollsBackBeforeReaderOpens(t *testing.T) {
 		}
 	}
 }
+
+func TestPausedRetryStopsWithoutCommit(t *testing.T) {
+	for _, retry := range []ConsumeResult{ConsumeRetry, ConsumeRetryManaged} {
+		intake, cancel := context.WithCancel(t.Context())
+		var paused, committed, released bool
+		c := consumer{
+			reader: &scriptedReader{onCommit: func() { committed = true }},
+			work: &task.Work{
+				Intake: intake, Active: t.Context(),
+				Admit:       func() (func(), bool) { return func() { released = true }, true },
+				AwaitResume: func() error { paused = true; cancel(); return intake.Err() },
+			},
+		}
+		calls := 0
+		err := c.processFetched(intake, func(context.Context, Message) ConsumeResult { calls++; return retry }, kafkago.Message{})
+		cancel()
+		if !errors.Is(err, context.Canceled) || !paused || committed || !released || calls != 1 {
+			t.Fatal(retry, err, paused, committed, released, calls)
+		}
+	}
+}

@@ -13,9 +13,9 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
 
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -28,7 +28,7 @@ func newOutboxTestDB(t *testing.T) (*gorm.DB, *repo.OutboxRepo, *repo.OutboxDlqR
 	return gormDB, repo.NewOutboxRepo(gormDB), repo.NewOutboxDlqRepo(gormDB), cleanup
 }
 
-// stubPublisher 记录 PublishJSON 调用的发布器桩，err 固定作为发布结果返回
+// stubPublisher 记录 Send 调用的发布器桩，err 固定作为发布结果返回
 type stubPublisher struct {
 	mu     sync.Mutex
 	topics []string
@@ -38,36 +38,15 @@ type stubPublisher struct {
 
 func (*stubPublisher) WaitsForAck() bool { return true }
 
-// Publish 空实现
-func (s *stubPublisher) Publish(context.Context, yomikafka.PublishRequest) error { return nil }
-
-// PublishBatch 空实现
-func (s *stubPublisher) PublishBatch(context.Context, []yomikafka.PublishRequest) error { return nil }
-
-// PublishJSON 记录调用并返回预设错误
-func (s *stubPublisher) PublishJSON(_ context.Context, topic, key string, _ any) error {
+func (s *stubPublisher) Send(_ context.Context, evt wire.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.topics = append(s.topics, topic)
-	s.keys = append(s.keys, key)
+	s.topics = append(s.topics, evt.Topic)
+	s.keys = append(s.keys, evt.EventID)
 	return s.err
 }
 
-// PublishAsync 空实现
-func (s *stubPublisher) PublishAsync(context.Context, yomikafka.PublishRequest) error { return nil }
-
-// PublishBatchAsync 空实现
-func (s *stubPublisher) PublishBatchAsync(context.Context, []yomikafka.PublishRequest) error {
-	return nil
-}
-
-// PublishJSONAsync 空实现
-func (s *stubPublisher) PublishJSONAsync(context.Context, string, string, any) error { return nil }
-
-// Close 空实现
-func (s *stubPublisher) Close() error { return nil }
-
-// calls 返回 PublishJSON 的调用次数
+// calls 返回 Send 的调用次数
 func (s *stubPublisher) calls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

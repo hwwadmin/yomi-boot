@@ -42,19 +42,10 @@ func (c Runtime) LockKey(eventID string) string {
 	return "event:receiver:lock:" + c.ServiceName + ":" + eventID
 }
 
-// RetryCountKey 返回旧版按位点记录的计数键。存量键按原 TTL 过期。
-// Deprecated: 请改用 EventRetryCountKey，防止主题重建后不同事件共用计数。
-func (c Runtime) RetryCountKey(topic string, partition int, offset int64) string {
-	return "event:receiver:retry:" + c.ServiceName + ":" + topic + ":" +
-		strconv.Itoa(partition) + ":" + strconv.FormatInt(offset, 10)
-}
-
-// EventRetryCountKey 同时区分事件和位点。主题重建、死信重投都应获得新额度。
-func (c Runtime) EventRetryCountKey(topic string, partition int, offset int64, eventID string) string {
-	// 服务名和主题按字节长度分隔，末段事件 ID 可包含任意冒号。旧计数按 TTL 自然过期。
-	return "event:receiver:retry_v3:" + strconv.Itoa(len(c.ServiceName)) + ":" + c.ServiceName +
-		":" + strconv.Itoa(len(topic)) + ":" + topic + ":" +
-		strconv.Itoa(partition) + ":" + strconv.FormatInt(offset, 10) + ":" + eventID
+// EventRetryCountKey 用长度区分含有冒号的服务名、主题及传输位点。
+func (c Runtime) EventRetryCountKey(topic, position, eventID string) string {
+	part := func(s string) string { return strconv.Itoa(len(s)) + ":" + s + ":" }
+	return "event:receiver:retry:" + part(c.ServiceName) + part(topic) + part(position) + eventID
 }
 
 // RoundRobinName 构造轮询任务名

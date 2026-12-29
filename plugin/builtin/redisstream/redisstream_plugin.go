@@ -15,44 +15,44 @@ const (
 	ConsumerName  = "redisstream-consumer"
 )
 
-func configured(id string, provides plugin.Port, create func(redisstream.Config) plugin.Unit) plugin.Definition {
-	return plugin.Configured(id, SectionKey, func(c *BootConfig) plugin.Spec {
-		if !c.EnabledOrDefault() {
-			return plugin.Disabled(SectionKey + ".enabled=false")
-		}
-		cfg := c.ToConfig()
-		spec := plugin.Spec{
-			Enabled:  true,
-			Requires: []plugin.Port{cache.Client.Port()},
-			Provides: []plugin.Port{provides},
-			New:      func() plugin.Unit { return create(cfg) },
-		}
-		if id == ConsumerName {
-			spec.IntakeBlock = time.Duration(cfg.BlockMS) * time.Millisecond
-		}
-		return spec
-	})
-}
-
 func PublisherDefinition() plugin.Definition {
-	return configured(PublisherName, stream.Publish.Port(), func(cfg redisstream.Config) plugin.Unit {
-		return &publisherUnit{config: cfg}
-	})
+	return plugin.Configured(PublisherName, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.PublisherEnabled {
+			return plugin.Disabled("redis_stream.publisher_enabled=false")
+		}
+		cfg := c.publisherConfig()
+		return plugin.Spec{
+			Enabled: true, Requires: []plugin.Port{cache.Client.Port()}, Provides: []plugin.Port{stream.Publish.Port()},
+			New: func() plugin.Unit { return &publisherUnit{config: cfg} },
+		}
+	}).ActivatedBy(SectionKey + ".publisher_enabled")
 }
 
 func ConsumerDefinition() plugin.Definition {
-	return configured(ConsumerName, stream.Consumers.Port(), func(cfg redisstream.Config) plugin.Unit {
-		r := &plugin.Resource{}
-		r.Open = func(_ context.Context, s plugin.Scope) error {
-			manager, err := redisstream.NewSubscriptions(cfg, plugin.MustGet(s, cache.Client))
-			if err != nil {
-				return err
-			}
-			r.Release = func(context.Context) error { return manager.Close() }
-			return plugin.Provide[redisstream.Subscriptions](s, stream.Consumers, struct{ redisstream.Subscriptions }{manager})
+	return plugin.Configured(ConsumerName, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.ConsumerEnabled {
+			return plugin.Disabled("redis_stream.consumer_enabled=false")
 		}
-		return r
-	})
+		cfg := c.consumerConfig()
+		return plugin.Spec{
+			Enabled: true, Requires: []plugin.Port{cache.Client.Port()}, Provides: []plugin.Port{stream.Consumers.Port()},
+			IntakeBlock: time.Duration(cfg.BlockMS) * time.Millisecond,
+			New:         func() plugin.Unit { return subscriptions(cfg) },
+		}
+	}).ActivatedBy(SectionKey + ".consumer_enabled")
+}
+
+func subscriptions(cfg redisstream.Config) plugin.Unit {
+	r := &plugin.Resource{}
+	r.Open = func(_ context.Context, s plugin.Scope) error {
+		manager, err := redisstream.NewSubscriptions(cfg, plugin.MustGet(s, cache.Client))
+		if err != nil {
+			return err
+		}
+		r.Release = func(context.Context) error { return manager.Close() }
+		return plugin.Provide[redisstream.Subscriptions](s, stream.Consumers, struct{ redisstream.Subscriptions }{manager})
+	}
+	return r
 }
 
 type publisherUnit struct {

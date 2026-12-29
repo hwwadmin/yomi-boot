@@ -15,13 +15,14 @@ func TestMinimalDependencies(t *testing.T) {
 		name               string
 		targets, forbidden []string
 	}{
-		{"events", []string{"../plugin/contract/events"}, append(append(web, "gorm.io/"), minimal...)},
+		{"event-runtime", []string{"../plugin/builtin/event", "../component/common/event"}, append(web, "github.com/segmentio/kafka-go", "github.com/hwwadmin/yomi-boot/component/common/kafka")},
+		{"events", []string{"../plugin/contract/events"}, append(append(web, worker...), minimal...)},
 		{"records", []string{"../plugin/contract/records"}, append(append(web, worker...), minimal...)},
 		{"ratelimit", []string{"../plugin/builtin/redisratelimit", "../plugin/contract/ratelimit"}, append(web, worker...)},
 		{"worker", []string{"./worker"}, append(append(web, worker...), minimal...)},
 		{"minimal-http", []string{"./minimal-http"}, append(append(web, worker...), minimal...)},
 		{"stream-worker", []string{"./stream-worker"}, append(web, worker...)},
-		{"infrastructure", []string{"../plugin/builtin/db", "../plugin/builtin/event", "../plugin/builtin/kafka", "../plugin/builtin/redisstream", "../plugin/builtin/idempotency", "../plugin/builtin/logger"}, web},
+		{"infrastructure", []string{"../plugin/builtin/db", "../plugin/builtin/kafka", "../plugin/builtin/redisstream", "../plugin/builtin/idempotency", "../plugin/builtin/logger"}, web},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"list", "-deps"}, tc.targets...)

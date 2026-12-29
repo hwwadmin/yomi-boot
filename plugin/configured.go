@@ -11,6 +11,6 @@ func Configured[T any](id, section string, selectSpec func(*T) Spec) Definition 
 
 // ActivatedBy 使用完整配置路径指定显式启用键。共享段的派生插件可传空，表示不拥有开关。
 func (d Definition) ActivatedBy(keys ...string) Definition {
-	d.ActivationKeys = keys
+	d.ActivationKeys = append([]string{}, keys...)
 	return d
 }

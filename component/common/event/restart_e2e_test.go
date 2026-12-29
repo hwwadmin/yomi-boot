@@ -11,6 +11,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
+	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
@@ -60,7 +61,7 @@ func TestInboxRestartAfterBusinessCommit(t *testing.T) {
 	var calls atomic.Int32
 	for round, wantOffset := range []int64{-1, 1} {
 		receiver := NewReceiver(repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db), tx.NewLocalRunner(db), locks, redis.NewRedisHelper(client), cfg.Runtime{ServiceName: "orders"}, snowflake.MustNewGenerator(1))
-		receive := receiver.WrapHandler(func(ctx context.Context, evt Event) error {
+		receive := kafkaadapter.Wrap(receiver, func(ctx context.Context, evt Event) error {
 			calls.Add(1)
 			txn, err := tx.Require(ctx, db)
 			if err != nil {

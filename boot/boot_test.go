@@ -95,7 +95,7 @@ func TestStandardRequiresDependenciesBeforeConnecting(t *testing.T) {
 	for _, tc := range []struct{ extra, missing string }{
 		{"token:\n  enabled: true\n  token_ttl_minutes: 10\n  store_prefix: boot\n", "redis.service"},
 		{"http_record:\n  enabled: true\n  provider: memory\n", "record.handler"},
-		{"event:\n  outbox_enabled: true\n", "db.primary"},
+		{"event:\n  publisher_enabled: true\n", "db.primary"},
 	} {
 		b := standard(t, 8080, "snowflake:\n  worker_id: 1\n"+tc.extra)
 		_, err := b.Build(t.Context())

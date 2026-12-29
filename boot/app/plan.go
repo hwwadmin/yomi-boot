@@ -126,12 +126,13 @@ func decide(d plugin.Definition, cfg *config.Config) (plugin.Spec, error) {
 	return spec, nil
 }
 
-func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config, budget Budget) (graph, error) {
+func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error) {
+	budget := b.opts.budget()
 	var g graph
 	var nodes []*entry
 	byID := make(map[string]*entry)
 	providers := make(map[string][]*entry)
-	for _, d := range defs {
+	for _, d := range b.defs {
 		if err := ctx.Err(); err != nil {
 			return graph{}, err
 		}
@@ -176,6 +177,12 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config, 
 			}
 			providers[p.Name()] = append(providers[p.Name()], e)
 		}
+	}
+	if err := b.validateHealth(byID); err != nil {
+		return graph{}, err
+	}
+	if err := protect(func() error { return b.checkActivation(cfg, byID) }); err != nil {
+		return graph{}, err
 	}
 	for _, e := range nodes {
 		if err := e.link(providers, byID); err != nil {

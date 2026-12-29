@@ -52,10 +52,10 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	defer reg.loadMu.Unlock()
 	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys(), supplied: make(map[string]bool, len(rootKeys))}
 	for _, key := range rootKeys {
-		cfg.supplied[key] = true
+		cfg.supplied[key] = false
 	}
 	for _, key := range v.AllKeys() {
-		cfg.supplied[sectionKey(key)] = true
+		cfg.supplied[sectionKey(key)] = v.GetBool(key)
 	}
 	for i, s := range reg.sections {
 		key := sectionKey(s.Key())

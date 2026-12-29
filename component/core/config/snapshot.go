@@ -104,10 +104,10 @@ func (c *Config) CloneSections(names ...string) *Config {
 			out.order = append(out.order, name)
 		}
 	}
-	for key := range c.supplied {
+	for key, enabled := range c.supplied {
 		root, _, _ := strings.Cut(key, ".")
 		if out.Has(root) {
-			out.supplied[key] = true
+			out.supplied[key] = enabled
 		}
 	}
 	return out

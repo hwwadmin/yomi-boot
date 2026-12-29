@@ -7,6 +7,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
@@ -18,14 +19,14 @@ type errIDGen struct {
 // NextID 返回预设错误
 func (g errIDGen) NextID() (int64, error) { return 0, g.err }
 
-// TestNormalReceiverWrapHandler 覆盖普通消费 handler 的各分支
-func TestNormalReceiverWrapHandler(t *testing.T) {
+// TestNormalReceiverKafkaAdapter 覆盖普通消费 handler 的各分支
+func TestNormalReceiverKafkaAdapter(t *testing.T) {
 	ctx := context.Background()
 	valid := `{"eventId":"event-1","topic":"topic","payload":"payload-1"}`
 
 	t.Run("业务 panic 与返回错误一样确认且不阻塞下一条", func(t *testing.T) {
 		calls := 0
-		handle := NewNormalReceiver().WrapHandler(func(context.Context, Event) error {
+		handle := kafkaadapter.Wrap(NewNormalReceiver(), func(context.Context, Event) error {
 			calls++
 			if calls == 1 {
 				panic("failed")
@@ -42,7 +43,7 @@ func TestNormalReceiverWrapHandler(t *testing.T) {
 
 	t.Run("action 未配置", func(t *testing.T) {
 		r := NewNormalReceiver()
-		result := r.WrapHandler(nil)(ctx, yomikafka.Message{Value: []byte(valid)})
+		result := kafkaadapter.Wrap(r, nil)(ctx, yomikafka.Message{Value: []byte(valid)})
 		if result != yomikafka.AckDrop() {
 			t.Fatalf("未配置 action 应 AckDrop，实际 %+v", result)
 		}
@@ -51,7 +52,7 @@ func TestNormalReceiverWrapHandler(t *testing.T) {
 	t.Run("空消息抛弃", func(t *testing.T) {
 		called := false
 		r := NewNormalReceiver()
-		result := r.WrapHandler(func(context.Context, Event) error {
+		result := kafkaadapter.Wrap(r, func(context.Context, Event) error {
 			called = true
 			return nil
 		})(ctx, yomikafka.Message{Value: nil})
@@ -66,7 +67,7 @@ func TestNormalReceiverWrapHandler(t *testing.T) {
 	t.Run("非法消息抛弃", func(t *testing.T) {
 		called := false
 		r := NewNormalReceiver()
-		result := r.WrapHandler(func(context.Context, Event) error {
+		result := kafkaadapter.Wrap(r, func(context.Context, Event) error {
 			called = true
 			return nil
 		})(ctx, yomikafka.Message{Value: []byte("not-json")})
@@ -81,7 +82,7 @@ func TestNormalReceiverWrapHandler(t *testing.T) {
 	t.Run("正常消费", func(t *testing.T) {
 		var got Event
 		r := NewNormalReceiver()
-		result := r.WrapHandler(func(_ context.Context, evt Event) error {
+		result := kafkaadapter.Wrap(r, func(_ context.Context, evt Event) error {
 			got = evt
 			return nil
 		})(ctx, yomikafka.Message{Value: []byte(valid)})
@@ -95,7 +96,7 @@ func TestNormalReceiverWrapHandler(t *testing.T) {
 
 	t.Run("业务异常仍提交偏移量", func(t *testing.T) {
 		r := NewNormalReceiver()
-		result := r.WrapHandler(func(context.Context, Event) error {
+		result := kafkaadapter.Wrap(r, func(context.Context, Event) error {
 			return errTestPublish
 		})(ctx, yomikafka.Message{Value: []byte(valid)})
 		if result != yomikafka.AckOK() {

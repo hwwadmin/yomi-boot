@@ -15,8 +15,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
-
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
 // errTestPublish 是测试用发布失败错误
@@ -59,7 +57,7 @@ func TestInboxDlqStaleFailureCannotRescheduleNewerDelivery(t *testing.T) {
 	}
 }
 
-// stubPublisher 仅记录 PublishJSON 调用的 Kafka 发布者桩
+// stubPublisher 记录已发送的事件
 type stubPublisher struct {
 	err       error
 	calls     int
@@ -70,38 +68,13 @@ type stubPublisher struct {
 
 func (*stubPublisher) WaitsForAck() bool { return true }
 
-// Publish 空实现
-func (s *stubPublisher) Publish(context.Context, yomikafka.PublishRequest) error { return nil }
-
-// PublishBatch 空实现
-func (s *stubPublisher) PublishBatch(context.Context, []yomikafka.PublishRequest) error {
-	return nil
-}
-
-// PublishJSON 记录发布内容并按预设错误返回
-func (s *stubPublisher) PublishJSON(_ context.Context, topic string, key string, value any) error {
+func (s *stubPublisher) Send(_ context.Context, evt wire.Event) error {
 	s.calls++
-	s.topic = topic
-	s.key = key
-	if evt, ok := value.(wire.Event); ok {
-		s.published = evt
-	}
+	s.topic = evt.Topic
+	s.key = evt.EventID
+	s.published = evt
 	return s.err
 }
-
-// PublishAsync 空实现
-func (s *stubPublisher) PublishAsync(context.Context, yomikafka.PublishRequest) error { return nil }
-
-// PublishBatchAsync 空实现
-func (s *stubPublisher) PublishBatchAsync(context.Context, []yomikafka.PublishRequest) error {
-	return nil
-}
-
-// PublishJSONAsync 空实现
-func (s *stubPublisher) PublishJSONAsync(context.Context, string, string, any) error { return nil }
-
-// Close 空实现
-func (s *stubPublisher) Close() error { return nil }
 
 // TestInboxDlqHandlerReplaySuccess 验证死信重新投递成功后删除记录
 func TestInboxDlqHandlerReplaySuccess(t *testing.T) {
