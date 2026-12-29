@@ -76,7 +76,7 @@ func (c Config) ProviderOrDefault() string {
 	return defaultHttpRecordProvider
 }
 
-// Validate 校验 HTTP 访问记录配置语义
+// Validate 校验采集参数。队列与订阅选项由选中的后端校验。
 func (c Config) Validate() error {
 	for _, skipPath := range c.SkipPaths {
 		if skipPath != strings.TrimSpace(skipPath) {
@@ -89,26 +89,15 @@ func (c Config) Validate() error {
 	if c.MaxResponseBodySize != nil && *c.MaxResponseBodySize <= 0 {
 		return errors.New("max_response_body_size 必须大于 0")
 	}
-	switch c.ProviderOrDefault() {
-	case ProviderKafka, ProviderMemory, ProviderRedisStream:
-	default:
-		return errors.Newf("provider 不支持: %s", c.Provider)
-	}
-	if c.ProviderOrDefault() == ProviderMemory && c.Consumer.Enabled != nil && !*c.Consumer.Enabled {
-		return errors.New("provider=memory 时必须消费，consumer.enabled 不能为 false")
-	}
-	if c.Consumer.MaxRetry != nil && *c.Consumer.MaxRetry < 0 {
-		return errors.New("consumer.max_retry 不能小于 0")
-	}
-	if c.ProviderOrDefault() == ProviderRedisStream {
-		if _, err := StreamStart(c.Consumer.StreamStart); err != nil {
-			return err
-		}
-	}
-	if c.Memory.QueueSize < 0 {
+	return nil
+}
+
+// Validate 校验进程内队列，仅在启用内存服务时调用。
+func (c MemoryConfig) Validate() error {
+	if c.QueueSize < 0 {
 		return errors.New("memory.queue_size 不能小于 0")
 	}
-	if c.Memory.Workers < 0 {
+	if c.Workers < 0 {
 		return errors.New("memory.workers 不能小于 0")
 	}
 	return nil

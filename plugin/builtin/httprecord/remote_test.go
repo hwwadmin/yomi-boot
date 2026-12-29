@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/boot/app"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
@@ -72,6 +73,71 @@ func TestRecordRoles(t *testing.T) {
 	}
 }
 
+// 发布者的刷盘任务即使声明为业务入口，也没有订阅远端记录。
+func TestPublisherWorkerCannotReplaceSubscription(t *testing.T) {
+	b := recordBuilder(t, "provider: kafka, enabled: true, consumer: {enabled: true}", kafkarecord.Backend())
+	if err := b.Remove(httprecordplugin.ConsumerName); err != nil {
+		t.Fatal(err)
+	}
+	spec := plugin.Spec{Enabled: true, Entry: plugin.Worker, Provides: []plugin.Port{records.Service.Port()}, New: func() plugin.Unit { panic("plan only") }}
+	publisher := plugin.Fixed(httprecordplugin.Name, spec).ActivatedBy("http_record.enabled")
+	if err := b.Replace(httprecordplugin.Name, publisher); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Build(t.Context()); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "consumer.enabled") {
+		t.Fatalf("missing subscription accepted: %v", err)
+	}
+}
+
+func TestCustomBackend(t *testing.T) {
+	var publisher, consumer int
+	custom := httprecordplugin.Backend{
+		Provider: " Custom ",
+		Publisher: func(httprecord.Config) (plugin.Spec, error) {
+			publisher++
+			return plugin.Value(records.Service, nil, func(context.Context, plugin.Scope) (accesslog.Service, error) {
+				return nil, errors.New("Build must not open resources")
+			}, nil), nil
+		},
+		Consumer: func(httprecord.Config) (plugin.Spec, error) {
+			consumer++
+			return plugin.Spec{}, errors.New("custom subscription needs a group")
+		},
+	}
+	if _, err := recordBuilder(t, "provider: CUSTOM, enabled: true", custom).Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordBuilder(t, "provider: custom, consumer: {enabled: true}", custom).Build(t.Context()); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "custom subscription") {
+		t.Fatal(err)
+	}
+	if publisher != 1 || consumer != 1 {
+		t.Fatalf("factory calls: publisher=%d consumer=%d", publisher, consumer)
+	}
+}
+
+func TestBackendSelection(t *testing.T) {
+	for _, tc := range []struct {
+		body, want string
+		kind       error
+	}{
+		{"provider: unknown, enabled: true", "unknown", app.ErrConfig},
+		{"provider: kafka, enabled: true, memory: {workers: -1}, consumer: {max_retry: -1}", "kafka.publish", app.ErrMissing},
+		{"provider: kafka, consumer: {enabled: true, max_retry: -1}", "max_retry", app.ErrConfig},
+		{"provider: redis_stream, enabled: true, consumer: {enabled: false, stream_start: invalid}", "stream.publish", app.ErrMissing},
+		{"provider: redis_stream, consumer: {enabled: true, stream_start: invalid}", "stream_start", app.ErrConfig},
+		{"provider: redis_stream, consumer: {enabled: true, max_retry: -1}, max_request_body_size: -1", "stream.subscriptions", app.ErrMissing},
+		{"enabled: true, memory: {workers: -1}", "workers", app.ErrConfig},
+		{"enabled: true, consumer: {enabled: true, max_retry: -1}", "record.handler", app.ErrMissing},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			_, err := recordBuilder(t, tc.body, kafkarecord.Backend(), streamrecord.Backend()).Build(t.Context())
+			if !errors.Is(err, tc.kind) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("wanted %s (%v), got %v", tc.want, tc.kind, err)
+			}
+		})
+	}
+}
+
 func TestRemovedRecordConsumer(t *testing.T) {
 	for _, remove := range []bool{false, true} {
 		b := recordBuilder(t, "provider: kafka, enabled: true, consumer: {enabled: true}", kafkarecord.Backend())
@@ -80,8 +146,11 @@ func TestRemovedRecordConsumer(t *testing.T) {
 			if err := b.Remove(id); err != nil {
 				t.Fatal(err)
 			}
-		} else if err := b.Replace(id, plugin.Fixed(id, plugin.Spec{Enabled: true, New: func() plugin.Unit { return &plugin.Resource{} }})); err != nil {
-			t.Fatal(err)
+		} else {
+			blank := plugin.Fixed(id, plugin.Spec{Enabled: true, New: func() plugin.Unit { return &plugin.Resource{} }})
+			if err := b.Replace(id, blank.ActivatedBy("http_record.consumer.enabled")); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := b.Build(t.Context()); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "consumer.enabled") {
 			t.Fatal(err)

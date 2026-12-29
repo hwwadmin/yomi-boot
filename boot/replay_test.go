@@ -176,7 +176,8 @@ func TestSchedulerRoleSurvivesPruning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := standard(t, 8082, "snowflake: {worker_id: 1}\nevent: {"+tc.flags+"}\n")
 			spec := plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: tc.guard, New: func() plugin.Unit { panic("dry run") }}
-			if err := b.Replace("event-scheduler", plugin.Fixed("event-scheduler", spec)); err != nil {
+			replacement := plugin.Fixed("event-scheduler", spec).ActivatedBy("event.outbox_dispatch_enabled", "event.inbox_scheduler_enabled")
+			if err := b.Replace("event-scheduler", replacement); err != nil {
 				t.Fatal(err)
 			}
 			if err := b.Use(server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) { return server.Routing{}, nil })); err != nil {

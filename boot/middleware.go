@@ -32,15 +32,7 @@ func standardMiddleware() []plugin.Definition {
 			return server.Middleware(100, nil, func(plugin.Scope) gin.HandlerFunc { return cors.Middleware(c.ToConfig()) })
 		}).ActivatedBy(corsplugin.SectionKey + ".enabled"),
 		plugin.Fixed("http.trace", server.Middleware(200, nil, func(plugin.Scope) gin.HandlerFunc { return gintrace.Middleware() })),
-		sectionMiddleware("http.record", httprecordplugin.SectionKey, func(c *httprecordplugin.BootConfig) plugin.Spec {
-			if !c.CollectHTTP() {
-				return plugin.Disabled("http_record.middleware_enabled=false")
-			}
-			needs := []plugin.Port{records.Service.Port(), base.App.Port(), base.Masking.Port()}
-			return server.Middleware(300, needs, func(s plugin.Scope) gin.HandlerFunc {
-				return ginrecord.Middleware(plugin.MustGet(s, records.Service), c.ToConfig(), plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking), token.SessionIdentity)
-			})
-		}).ActivatedBy(httprecordplugin.SectionKey + ".middleware_enabled"),
+		recordMiddleware(),
 		sectionMiddleware("http.access", loggerplugin.SectionKey, func(c *loggerplugin.BootConfig) plugin.Spec {
 			if !c.ToConfig().Access.EnabledOrDefault() {
 				return plugin.Disabled("log.access.enabled=false")
@@ -73,4 +65,25 @@ func sectionMiddleware[T any](id, key string, selectSpec func(*T) plugin.Spec) p
 		}
 		return selectSpec(config.MustSection[T](c, key)), nil
 	}}
+}
+
+func recordMiddleware() plugin.Definition {
+	const key = httprecordplugin.SectionKey
+	d := plugin.Definition{ID: "http.record", Sections: []string{key}, Decide: func(c *config.Config) (plugin.Spec, error) {
+		if !c.Has(key) {
+			return plugin.Disabled("http_record section removed"), nil
+		}
+		cfg := config.MustSection[httprecordplugin.BootConfig](c, key).ToConfig()
+		if !cfg.MiddlewareEnabled {
+			return plugin.Disabled("http_record.middleware_enabled=false"), nil
+		}
+		if err := cfg.Validate(); err != nil {
+			return plugin.Spec{}, err
+		}
+		needs := []plugin.Port{records.Service.Port(), base.App.Port(), base.Masking.Port()}
+		return server.Middleware(300, needs, func(s plugin.Scope) gin.HandlerFunc {
+			return ginrecord.Middleware(plugin.MustGet(s, records.Service), cfg, plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking), token.SessionIdentity)
+		}), nil
+	}}
+	return d.ActivatedBy(key + ".middleware_enabled")
 }

@@ -170,5 +170,10 @@ func (c BootConfig) ToConfig() oss.Config {
 
 // ConfigSection 返回 oss 配置段
 func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Provides: []plugin.Port{storage.Primary.Port()}})
+	return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
+		if !c.EnabledOrDefault() {
+			return nil
+		}
+		return []plugin.Role{{Switch: "enabled", Provides: []plugin.Port{storage.Primary.Port()}}}
+	})
 }

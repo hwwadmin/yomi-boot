@@ -62,6 +62,10 @@ func unit(id string, u plugin.Unit, after ...string) plugin.Definition {
 	return plugin.Fixed(id, plugin.Spec{Enabled: true, After: after, New: func() plugin.Unit { return u }})
 }
 
+func workerUnit(id string, u plugin.Unit, after ...string) plugin.Definition {
+	return plugin.Fixed(id, plugin.Spec{Enabled: true, Entry: plugin.Worker, After: after, New: func() plugin.Unit { return u }})
+}
+
 func closeBefore(d plugin.Definition, id string) plugin.Definition {
 	spec, _ := d.Select(nil)
 	spec.CloseBefore = []string{id}
@@ -90,6 +94,40 @@ func wait(t *testing.T, ch <-chan struct{}) {
 	}
 }
 
+func TestMaintenanceTaskIsNotAnEntry(t *testing.T) {
+	var constructed bool
+	maintenance := plugin.Fixed("writer", plugin.Spec{Enabled: true, New: func() plugin.Unit {
+		constructed = true
+		return &testUnit{start: func(g plugin.Tasks) error {
+			return g.Serve("flush", func(w plugin.Work) error { <-w.Intake.Done(); return nil })
+		}}
+	}})
+	r := build(t, Options{}, maintenance)
+	if err := r.Run(t.Context()); !errors.Is(err, ErrConfig) || !errors.Is(r.Wait(t.Context()), ErrConfig) {
+		t.Fatalf("missing entry not rejected: %v", err)
+	}
+	s := r.Snapshot()
+	if constructed || s.State != Failed || s.Ready || s.Admitting || len(s.History) != 0 || s.Resources["writer"] != NotAcquired {
+		t.Fatalf("invalid plan executed: constructed=%v snapshot=%+v", constructed, s)
+	}
+}
+
+func TestOptInResourceRuntime(t *testing.T) {
+	var r *Runtime
+	ready := false
+	maintenance := unit("maintenance", &testUnit{start: func(g plugin.Tasks) error {
+		return g.Loop("flush", func(plugin.Work) error {
+			ready = r.Snapshot().Ready
+			r.RequestStop(nil)
+			return nil
+		})
+	}})
+	r = build(t, Options{AllowNoEntry: true}, maintenance)
+	if err := r.Run(t.Context()); err != nil || !ready || r.Snapshot().Resources["maintenance"] != Released {
+		t.Fatal(ready, err, r.Snapshot())
+	}
+}
+
 func TestPartialInitRollback(t *testing.T) {
 	var closed []string
 	cause := errors.New("init failed")
@@ -103,7 +141,7 @@ func TestPartialInitRollback(t *testing.T) {
 			}
 			return cause
 		}, close: func() error { closed = append(closed, "b"); return cleanup }}, "a")
-		r := build(t, Options{}, a, closeBefore(b, "a"))
+		r := build(t, Options{AllowNoEntry: true}, a, closeBefore(b, "a"))
 		err := r.Run(t.Context())
 		if !errors.Is(err, cause) || !errors.Is(err, cleanup) || !slices.Equal(closed, []string{"b", "a"}) {
 			t.Fatalf("%v %v", err, closed)
@@ -134,7 +172,7 @@ func TestHTTPAndWorkerGate(t *testing.T) {
 					w.WriteHeader(204)
 				}), nil
 			}, nil))
-			server := plugin.Fixed("http", plugin.Spec{Enabled: true, Requires: []plugin.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return listener }})
+			server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []plugin.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return listener }})
 			other := unit("worker", &testUnit{
 				start: func(g plugin.Tasks) error {
 					return g.Loop("consumer", func(w plugin.Work) error { close(ran); <-w.Intake.Done(); return nil })
@@ -243,7 +281,7 @@ func TestBlockedTaskProtectsDependencies(t *testing.T) {
 			return nil
 		})
 	}}
-	stuck := plugin.Fixed("writer", plugin.Spec{Enabled: true, Requires: []plugin.Port{key.Port()}, After: []string{"other"}, New: func() plugin.Unit { return worker }})
+	stuck := plugin.Fixed("writer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, After: []string{"other"}, New: func() plugin.Unit { return worker }})
 	r := build(t, Options{ShutdownTimeout: 200 * time.Millisecond}, db, resource("other"), stuck)
 	go func() { _ = r.Run(t.Context()) }()
 	wait(t, active)
@@ -262,7 +300,7 @@ func TestUnexpectedTaskExit(t *testing.T) {
 		"panic":  func(plugin.Work) error { panic("crash") },
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := build(t, Options{}, unit("worker", &testUnit{start: func(g plugin.Tasks) error { return g.Loop("job", job) }}))
+			r := build(t, Options{}, workerUnit("worker", &testUnit{start: func(g plugin.Tasks) error { return g.Loop("job", job) }}))
 			if err := r.Run(t.Context()); !errors.Is(err, ErrTaskExited) || (name == "error" && !errors.Is(err, failure)) || r.Snapshot().Ready {
 				t.Fatal(err, r.Snapshot())
 			}
@@ -280,7 +318,7 @@ func TestStopDuringCheckDoesNotOpen(t *testing.T) {
 		check: func(ctx context.Context) error { close(checking); <-ctx.Done(); <-release; return nil },
 		close: func() error { close(closed); return nil },
 	}
-	r := build(t, Options{}, unit("writer", u))
+	r := build(t, Options{}, workerUnit("writer", u))
 	go func() { _ = r.Run(t.Context()) }()
 	wait(t, checking)
 	r.RequestStop(nil)
@@ -319,7 +357,7 @@ func TestLateInitCannotPublish(t *testing.T) {
 			return nil
 		}, Release: func(context.Context) error { close(closed); return nil }}
 	}}
-	r := build(t, Options{StartupTimeout: 100 * time.Millisecond, ShutdownTimeout: 200 * time.Millisecond}, plugin.Fixed("late", spec))
+	r := build(t, Options{AllowNoEntry: true, StartupTimeout: 100 * time.Millisecond, ShutdownTimeout: 200 * time.Millisecond}, plugin.Fixed("late", spec))
 	err := r.Run(t.Context())
 	close(unblock)
 	if !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
@@ -345,7 +383,7 @@ func TestStartPanicAndJoinedFailure(t *testing.T) {
 	cleanup := errors.New("failed close")
 	var order []string
 	r := build(t, Options{}, unit("base", &testUnit{close: func() error { order = append(order, "base"); return nil }}),
-		closeBefore(unit("consumer", &testUnit{start: func(g plugin.Tasks) error {
+		closeBefore(workerUnit("consumer", &testUnit{start: func(g plugin.Tasks) error {
 			if err := g.Serve("serve", func(w plugin.Work) error { <-w.Active.Done(); return nil }); err != nil {
 				return err
 			}
@@ -385,7 +423,7 @@ func TestInflightHTTPFinishesBeforeDatabaseClose(t *testing.T) {
 		}
 		return l, err
 	}}
-	server := plugin.Fixed("http", plugin.Spec{Enabled: true, Requires: []plugin.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return ln }})
+	server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []plugin.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return ln }})
 	ready := make(chan struct{})
 	observer := unit("watcher", &testUnit{start: func(g plugin.Tasks) error {
 		return g.Loop("wait", func(w plugin.Work) error { close(ready); <-w.Intake.Done(); return nil })
@@ -435,8 +473,10 @@ func TestObserverBackpressureDoesNotBlockShutdown(t *testing.T) {
 	for i := range 24 {
 		defs = append(defs, unit(fmt.Sprintf("resource-%d", i), &testUnit{}))
 	}
-	r := build(t, Options{Observer: func(Event) { <-release }}, defs...)
-	if err := r.Run(t.Context()); !errors.Is(err, ErrConfig) {
+	cause := errors.New("startup check failed")
+	defs = append(defs, unit("last", &testUnit{check: func(context.Context) error { return cause }}))
+	r := build(t, Options{AllowNoEntry: true, Observer: func(Event) { <-release }}, defs...)
+	if err := r.Run(t.Context()); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
 	s := r.Snapshot()

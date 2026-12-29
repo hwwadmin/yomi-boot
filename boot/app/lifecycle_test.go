@@ -59,7 +59,7 @@ func TestLifecycleStopper(t *testing.T) {
 		if starter {
 			obj = &addedStart{u}
 		}
-		r = build(t, Options{}, unit("pool", obj), unit("worker", &testUnit{start: func(g plugin.Tasks) error {
+		r = build(t, Options{}, unit("pool", obj), workerUnit("worker", &testUnit{start: func(g plugin.Tasks) error {
 			return g.Loop("job", func(w plugin.Work) error { r.RequestStop(nil); return nil })
 		}}))
 		err := r.Run(t.Context())
@@ -85,11 +85,14 @@ func TestLifecycleStartupBusy(t *testing.T) {
 		case "start":
 			u.start = func(plugin.Tasks) error { return ErrBusy }
 		case "check":
+			u.start = func(g plugin.Tasks) error {
+				return g.Loop("wait", func(w plugin.Work) error { <-w.Intake.Done(); return nil })
+			}
 			u.check = func(context.Context) error { return ErrBusy }
 		case "task":
 			u.start = func(g plugin.Tasks) error { return g.Loop("read", func(plugin.Work) error { return ErrBusy }) }
 		}
-		r := build(t, Options{}, pool, plugin.Fixed("consumer", plugin.Spec{Enabled: true, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit { return u }}))
+		r := build(t, Options{}, pool, plugin.Fixed("consumer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit { return u }}))
 		err := r.Run(t.Context())
 		s := r.Snapshot()
 		if !errors.Is(err, ErrBusy) || closed.Load() || len(s.Busy) != 2 || s.Resources["pool"] != Protected || s.Resources["consumer"] != Protected || s.Blockers[0].Phase != phase {
@@ -99,7 +102,7 @@ func TestLifecycleStartupBusy(t *testing.T) {
 }
 
 func TestLifecyclePendingStartupBusy(t *testing.T) {
-	r := build(t, Options{StartupTimeout: 20 * time.Millisecond}, unit("source", &testUnit{check: func(ctx context.Context) error {
+	r := build(t, Options{AllowNoEntry: true, StartupTimeout: 20 * time.Millisecond}, unit("source", &testUnit{check: func(ctx context.Context) error {
 		<-ctx.Done()
 		time.Sleep(time.Millisecond)
 		return ErrBusy
@@ -137,7 +140,7 @@ func TestProtectedNodeJoinsTasks(t *testing.T) {
 		if atStop {
 			instance = &busyOnStop{u}
 		}
-		r := build(t, Options{ShutdownTimeout: time.Second}, unit("job", instance))
+		r := build(t, Options{ShutdownTimeout: time.Second}, workerUnit("job", instance))
 		err := r.Run(t.Context())
 		s := r.Snapshot()
 		if !errors.Is(err, ErrBusy) || !errors.Is(err, flush) || !errors.Is(r.Wait(t.Context()), flush) || s.Tasks["job"] != 0 || s.Resources["job"] != Protected {
@@ -165,7 +168,7 @@ func TestTaskBusyProtectsBeforeDrain(t *testing.T) {
 	}
 	r := build(t, Options{},
 		plugin.Fixed("pool", plugin.Spec{Enabled: true, Provides: []plugin.Port{key.Port()}, New: func() plugin.Unit { return pool }}),
-		plugin.Fixed("worker", plugin.Spec{Enabled: true, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit { return &busyWorker{job} }}))
+		plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit { return &busyWorker{job} }}))
 	err := r.Run(t.Context())
 	s := r.Snapshot()
 	if !errors.Is(err, ErrBusy) || !errors.Is(err, ErrTaskExited) || len(s.Blockers) != 2 || s.Tasks["worker"] != 0 {

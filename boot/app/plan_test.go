@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -128,17 +129,22 @@ func TestScopeRejectsIncompletePublish(t *testing.T) {
 					return plugin.Provide(s, key, "value")
 				}}
 			}
-			if err := b.Use(plugin.Definition{ID: "x", Decide: func(*config.Config) (plugin.Spec, error) { return spec, nil }}); err != nil {
+			var r *Runtime
+			job := workerUnit("probe", &testUnit{start: func(g plugin.Tasks) error {
+				return g.Loop("once", func(plugin.Work) error { r.RequestStop(nil); return nil })
+			}})
+			if err := b.Use(plugin.Fixed("x", spec), job); err != nil {
 				t.Fatal(err)
 			}
-			r, err := b.Build(t.Context())
+			var err error
+			r, err = b.Build(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			want := ErrContract
 			if mode == "optional" {
-				want = ErrConfig
-			} // 初始化成功，但没有入口。
+				want = nil
+			}
 			if err = r.Run(t.Context()); !errors.Is(err, want) {
 				t.Fatalf("got %v", err)
 			}
@@ -157,6 +163,12 @@ func TestBuilderEditsAndBudgets(t *testing.T) {
 	if err := b.Replace("db", def("other", nil, nil)); !errors.Is(err, ErrDefinition) {
 		t.Fatal(err)
 	}
+	if err := b.ReplaceImplementation("absent", func() plugin.Unit { return &testUnit{} }); !errors.Is(err, ErrDefinition) {
+		t.Fatal(err)
+	}
+	if err := b.ReplaceImplementation("db", nil); !errors.Is(err, ErrDefinition) {
+		t.Fatal(err)
+	}
 	if err := b.Remove("db"); err != nil {
 		t.Fatal(err)
 	}
@@ -164,6 +176,9 @@ func TestBuilderEditsAndBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := b.Build(t.Context()); !errors.Is(err, ErrState) {
+		t.Fatal(err)
+	}
+	if err := b.ReplaceImplementation("writer", func() plugin.Unit { return &testUnit{} }); !errors.Is(err, ErrState) {
 		t.Fatal(err)
 	}
 	if _, err := New(Options{ShutdownTimeout: 100, StopReserve: 50, CloseReserve: 50}).Build(t.Context()); !errors.Is(err, ErrConfig) {
@@ -194,22 +209,33 @@ type switchSettings struct {
 
 func (switchSettings) Validate() error { return nil }
 
+func switchSection() config.Section {
+	return plugin.Settings[switchSettings]("demo")
+}
+
 func TestRemovedPluginExplicitConfig(t *testing.T) {
+	t.Setenv("YOMI_SWITCH", "tRuE")
 	for _, tc := range []struct {
 		body     string
 		conflict bool
-	}{{"demo: {enabled: true}", true}, {"demo: {enabled: false}", false}, {"{}", false}} {
+	}{
+		{"demo: {enabled: true}", true},
+		{"demo: {enabled: 'TrUe'}", true},
+		{"demo: {enabled: '${YOMI_SWITCH:false}'}", true},
+		{"demo: {enabled: false}", false},
+		{"{}", false},
+	} {
 		t.Run(tc.body, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yml")
 			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			b := New(Options{ConfigPath: path})
-			if err := b.Section(func() config.Section { return plugin.Settings[switchSettings]("demo", plugin.Role{Switch: "enabled"}) }); err != nil {
+			if err := b.Section(switchSection); err != nil {
 				t.Fatal(err)
 			}
 			d := plugin.Configured("sample", "demo", func(s *switchSettings) plugin.Spec { return plugin.Spec{Enabled: true, Fallback: !s.Enabled} })
-			if err := b.Use(d); err != nil {
+			if err := b.Use(d, workerUnit("unrelated", &testUnit{})); err != nil {
 				t.Fatal(err)
 			}
 			if err := b.Remove("sample"); err != nil {
@@ -230,7 +256,7 @@ func TestRemovedPluginExplicitConfig(t *testing.T) {
 func TestOptionalProviderFailureAbortsInit(t *testing.T) {
 	cause := errors.New("log unavailable")
 	logger := plugin.Fixed("logger", plugin.Value(plugin.Define[string]("log"), nil, func(context.Context, plugin.Scope) (string, error) { return "", cause }, nil))
-	consumer := plugin.Fixed("job", plugin.Spec{Enabled: true, Optional: ports("log"), New: func() plugin.Unit { t.Error("consumer started"); return &testUnit{} }})
+	consumer := plugin.Fixed("job", plugin.Spec{Enabled: true, Entry: plugin.Worker, Optional: ports("log"), New: func() plugin.Unit { t.Error("consumer started"); return &testUnit{} }})
 	if err := build(t, Options{}, consumer, logger).Run(t.Context()); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
@@ -283,7 +309,7 @@ func TestScopedConfigAndReplacementContext(t *testing.T) {
 	if err := b.Use(scoped, second, original); err != nil {
 		t.Fatal(err)
 	}
-	for _, keys := range [][]plugin.Key[plugin.ContextBinder]{{key}, {key}, {}, nil} {
+	for _, keys := range [][]plugin.Key[plugin.ContextBinder]{nil, {key}, {}, nil} {
 		d := def("target", nil, nil)
 		d.Context = keys
 		if err := b.Replace("target", d); err != nil {
@@ -313,14 +339,15 @@ func TestSharedActivationRequiresEffectiveOwner(t *testing.T) {
 		replacement plugin.Definition
 		want        error
 	}{
-		{"inherit", def("other", nil, nil), nil},
-		{"opt out", def("other", nil, nil).ActivatedBy(), ErrConfig},
+		{"explicit", def("other", nil, nil).ActivatedBy("demo.enabled"), nil},
+		{"no implicit ownership", def("other", nil, nil), ErrConfig},
+		{"opt out", def("other", nil, nil).ActivatedBy("demo.enabled").ActivatedBy(), ErrConfig},
 		{"disabled", plugin.Fixed("other", plugin.Disabled("off")), ErrConfig},
-		{"fallback", fallback, ErrConfig},
+		{"fallback", fallback.ActivatedBy("demo.enabled"), ErrConfig},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := New(Options{ConfigPath: path})
-			if err := b.Section(func() config.Section { return plugin.Settings[switchSettings]("demo", plugin.Role{Switch: "enabled"}) }); err != nil {
+			if err := b.Section(switchSection); err != nil {
 				t.Fatal(err)
 			}
 			if err := b.Use(def("first", nil, nil).ActivatedBy("demo.enabled"), def("other", nil, nil).ActivatedBy("demo.enabled")); err != nil {
@@ -334,6 +361,65 @@ func TestSharedActivationRequiresEffectiveOwner(t *testing.T) {
 			}
 			if _, err := b.Build(t.Context()); !errors.Is(err, tc.want) {
 				t.Fatalf("Build = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReplaceImplementationKeepsFallbackAndContracts(t *testing.T) {
+	for _, mode := range []string{"active", "fallback", "full replacement", "remove and readd"} {
+		t.Run(mode, func(t *testing.T) {
+			b := New(Options{AllowNoEntry: true})
+			var created string
+			factory := func(name string) func() plugin.Unit {
+				return func() plugin.Unit { created = name; return &testUnit{} }
+			}
+			original := plugin.Fixed("service", plugin.Spec{Enabled: true, Fallback: mode == "fallback", New: factory("original")})
+			original.Context = []plugin.Key[plugin.ContextBinder]{plugin.Define[plugin.ContextBinder]("logger")}
+			if err := b.Use(original); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"first", "second"} {
+				if err := b.ReplaceImplementation("service", factory(name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fresh := plugin.Fixed("service", plugin.Spec{Enabled: true, New: factory("fresh")})
+			want, binding := "second", true
+			switch mode {
+			case "fallback":
+				want = "original"
+			case "full replacement":
+				if err := b.Replace("service", fresh); err != nil {
+					t.Fatal(err)
+				}
+				want, binding = "fresh", false
+			case "remove and readd":
+				if err := b.Remove("service"); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Use(fresh); err != nil {
+					t.Fatal(err)
+				}
+				want, binding = "fresh", false
+			}
+			r, err := b.Build(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			step := r.Plan().Steps[0]
+			if created != "" || slices.Contains(step.Optional, "logger") != binding || step.Fallback != (mode == "fallback") {
+				t.Fatal(created, step)
+			}
+			go func() {
+				select {
+				case <-r.open:
+					r.RequestStop(nil)
+				case <-r.done:
+				}
+			}()
+			if err := r.Run(t.Context()); err != nil || created != want {
+				t.Fatalf("created=%s, want=%s err=%v", created, want, err)
 			}
 		})
 	}
@@ -389,8 +475,46 @@ func TestAdapterSelectionFollowsLiveConsumers(t *testing.T) {
 			if p.Providers["out"] != "outer" || p.Providers["mid"] != "inner" || len(p.Skipped) != 0 {
 				t.Fatal(p)
 			}
+			for _, step := range p.Steps {
+				if want := map[string]string{"outer": "worker", "inner": "outer"}[step.ID]; want != "" && (!step.OnDemand || !slices.Equal(step.RequestedBy, []string{want})) {
+					t.Fatal(step)
+				}
+			}
 		} else if len(p.Steps) != 0 || len(p.Skipped) != 3 {
 			t.Fatal(p)
+		}
+	}
+}
+
+func TestPlanExplainsActiveSelections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte("demo: {enabled: 'tRuE'}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := New(Options{ConfigPath: path})
+	if err := b.Section(switchSection); err != nil {
+		t.Fatal(err)
+	}
+	dryRun := func() plugin.Unit { panic("plan only") }
+	source := plugin.Fixed("adapter", plugin.Spec{Enabled: true, OnDemand: true, Provides: ports("data", "meta"), New: dryRun})
+	job := plugin.Fixed("job", plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: ports("data", "absent", "meta"), New: dryRun}).ActivatedBy(" DEMO.Enabled ", "demo.other", "demo.enabled")
+	if err := b.Use(job, source, def("reader", nil, ports("data"))); err != nil {
+		t.Fatal(err)
+	}
+	r, err := b.Build(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		p := r.Plan()
+		j, a := p.Steps[0], p.Steps[1]
+		if j.ID != "job" || len(j.Edges) != 0 || !slices.Equal(j.ActivationKeys, []string{"demo.enabled", "demo.other"}) ||
+			!slices.Equal(j.ActivatedBy, []string{"demo.enabled"}) || !slices.Equal(j.RunIfAvailable, []string{"data", "absent", "meta"}) ||
+			!slices.Equal(j.MatchedBy, []string{"data", "meta"}) || !a.OnDemand || !slices.Equal(a.RequestedBy, []string{"job", "reader"}) {
+			t.Fatal(p)
+		}
+		for _, values := range [][]string{j.ActivationKeys, j.ActivatedBy, j.RunIfAvailable, j.MatchedBy, a.RequestedBy} {
+			values[0] = "mutated"
 		}
 	}
 }
@@ -444,6 +568,44 @@ func TestConditionalEntryChecksEveryCandidate(t *testing.T) {
 				}
 			} else if len(p.Steps) != 0 || len(p.Skipped) != 2 {
 				t.Fatal(p)
+			}
+		})
+	}
+}
+
+func TestEnabledRoleCannotBeSilentlyDropped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte("demo: {enabled: true}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		section func() config.Section
+	}{
+		{"standard", func() config.Section { return plugin.Settings[switchSettings]("demo") }},
+		{"worker", func() config.Section {
+			return plugin.SettingsFor("demo", func(c switchSettings) []plugin.Role {
+				if !c.Enabled {
+					return nil
+				}
+				return []plugin.Role{{Switch: "enabled", Entry: plugin.Worker}}
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := New(Options{ConfigPath: path})
+			if err := b.Section(tc.section); err != nil {
+				t.Fatal(err)
+			}
+			definition := plugin.Configured("sync", "demo", func(*switchSettings) plugin.Spec { panic("replaced") })
+			if err := b.Use(definition, workerUnit("other", &testUnit{})); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Replace("sync", plugin.Fixed("sync", plugin.Disabled("not available"))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Build(t.Context()); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "demo.enabled") {
+				t.Fatalf("missing role: %v", err)
 			}
 		})
 	}

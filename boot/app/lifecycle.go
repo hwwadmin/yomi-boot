@@ -20,7 +20,7 @@ const (
 
 type pendingHook struct {
 	phase  string
-	result <-chan error
+	result chan error
 }
 
 type lifecycle struct {
@@ -95,7 +95,7 @@ func (r *Runtime) markRecovered(n *node, phase string) {
 	defer r.mu.Unlock()
 	for i := range r.history {
 		h := &r.history[i]
-		if h.PluginID == n.id && h.Phase == phase && h.ErrorCode == ErrBusy.Error() {
+		if h.PluginID == n.id && (h.Phase == phase || h.Phase == phase+".late") && h.ErrorCode == ErrBusy.Error() {
 			h.Recovered = true
 		}
 	}

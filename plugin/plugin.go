@@ -77,8 +77,8 @@ func Collect[T any](s Scope, g Group[T]) ([]T, error) {
 type Definition struct {
 	fixed          bool
 	Sections       []string             // 非 nil 时只注入声明的配置段。
-	ActivationKeys []string             // 显式布尔开关，Replace 默认继承，ActivatedBy() 清空。
-	Context        []Key[ContextBinder] // Replace 默认继承，显式空切片清除。
+	ActivationKeys []string             // 声明可承接的配置角色。是否启用由 Decide 决定。
+	Context        []Key[ContextBinder] // 可选的上下文绑定。
 	ID             string
 	Decide         func(*config.Config) (Spec, error)
 }

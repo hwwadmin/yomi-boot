@@ -66,7 +66,7 @@ func TestContendedLockDoesNotHoldAdmission(t *testing.T) {
 	miss := make(chan struct{})
 	u := &probeSchedule{Resource: &plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}, locks: observedFactory{factory, miss}, name: name}
 	b := app.New(app.Options{ShutdownTimeout: 2 * time.Second})
-	if err = b.Use(plugin.Fixed("sweeper", plugin.Spec{Enabled: true, New: func() plugin.Unit { return u }})); err != nil {
+	if err = b.Use(plugin.Fixed("sweeper", plugin.Spec{Enabled: true, Entry: plugin.Worker, New: func() plugin.Unit { return u }})); err != nil {
 		t.Fatal(err)
 	}
 	r, err := b.Build(t.Context())

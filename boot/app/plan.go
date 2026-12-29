@@ -48,27 +48,44 @@ type Edge struct {
 }
 
 type Step struct {
-	Constraints []plugin.Constraint
-	Fallback    bool
-	Entry       plugin.EntryKind
-	Edges       []Edge
-	ID          string
-	DependsOn   []string
-	CloseBefore []string
-	Provides    []string
-	Requires    []string
-	Optional    []string
+	ActivationKeys []string // 声明可承接的配置角色
+	ActivatedBy    []string // 本次实际满足的配置角色
+	RunIfAvailable []string // 条件入口的候选能力
+	MatchedBy      []string // 实际可用的候选能力
+	OnDemand       bool
+	RequestedBy    []string // 引入按需适配器的直接消费者 ID
+	Constraints    []plugin.Constraint
+	Fallback       bool
+	Entry          plugin.EntryKind
+	Edges          []Edge
+	ID             string
+	DependsOn      []string
+	CloseBefore    []string
+	Provides       []string
+	Requires       []string
+	Optional       []string
 }
 type Skip struct{ ID, Reason string }
 
 type entry struct {
-	id          string
-	spec        plugin.Spec
-	deps        []*entry
-	edges       []Edge
-	resources   []*entry
-	releaseDeps []*entry
-	bindings    []plugin.Port
+	id             string
+	spec           plugin.Spec
+	activationKeys []string
+	activatedBy    []string
+	matchedBy      []string
+	requestedBy    []string
+	deps           []*entry
+	edges          []Edge
+	resources      []*entry
+	releaseDeps    []*entry
+	bindings       []plugin.Port
+}
+
+func appendUnique(values []string, value string) []string {
+	if slices.Contains(values, value) {
+		return values
+	}
+	return append(values, value)
 }
 
 type graph struct {
@@ -101,7 +118,21 @@ func (g graph) plan(opts Options) Plan {
 		p.CloseOrder = append(p.CloseOrder, e.id)
 	}
 	for _, e := range g.order {
-		s := Step{ID: e.id, Constraints: slices.Clone(e.spec.Constraints), Fallback: e.spec.Fallback, Entry: e.spec.Entry, Edges: slices.Clone(e.edges)}
+		s := Step{
+			ID:             e.id,
+			Entry:          e.spec.Entry,
+			Fallback:       e.spec.Fallback,
+			OnDemand:       e.spec.OnDemand,
+			ActivationKeys: slices.Clone(e.activationKeys),
+			ActivatedBy:    slices.Clone(e.activatedBy),
+			MatchedBy:      slices.Clone(e.matchedBy),
+			RequestedBy:    slices.Clone(e.requestedBy),
+			Constraints:    slices.Clone(e.spec.Constraints),
+			Edges:          slices.Clone(e.edges),
+		}
+		for _, k := range e.spec.RunIfAvailable {
+			s.RunIfAvailable = append(s.RunIfAvailable, k.Name())
+		}
 		for _, d := range e.deps {
 			s.DependsOn = append(s.DependsOn, d.id)
 		}
@@ -195,7 +226,7 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 		if err := ctx.Err(); err != nil {
 			return graph{}, err
 		}
-		spec, err := decide(d, cfg)
+		spec, err := decide(d.Definition, cfg)
 		if err != nil {
 			return graph{}, err
 		}
@@ -204,7 +235,10 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 			g.skipped = append(g.skipped, Skip{d.ID, spec.Reason})
 			continue
 		}
-		spec, err = normalizeSpec(d, spec, budget)
+		if d.implementation != nil && !spec.Fallback {
+			spec.New = d.implementation
+		}
+		spec, err = normalizeSpec(d.Definition, spec, budget)
 		if err != nil {
 			return graph{}, err
 		}
@@ -403,15 +437,16 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) ([]*entry, e
 			continue
 		}
 		guard := e.spec.RunIfAvailable
-		active := len(guard) == 0
 		for _, p := range guard {
 			sources, err := available.resolve(e.id, p)
 			if err != nil {
 				return nil, err
 			}
-			active = active || len(sources) > 0
+			if len(sources) > 0 {
+				e.matchedBy = appendUnique(e.matchedBy, p.Name())
+			}
 		}
-		if !active {
+		if len(guard) > 0 && len(e.matchedBy) == 0 {
 			reason := e.spec.Reason
 			if reason == "" {
 				reason = fmt.Sprintf("no provider for %v", guard)
@@ -422,24 +457,27 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) ([]*entry, e
 		}
 		queue = append(queue, e)
 	}
-	needed := make(map[*entry]bool)
 	for i := 0; i < len(queue); i++ {
-		spec := queue[i].spec
+		consumer := queue[i]
+		spec := consumer.spec
 		inputs := slices.Concat(spec.Requires, spec.Optional, spec.RunIfAvailable)
 		for _, rule := range spec.Constraints {
 			inputs = append(inputs, rule.IfPresent)
 		}
 		for _, p := range inputs {
 			for _, d := range available[p.Name()] {
-				if d.spec.OnDemand && !needed[d] {
-					needed[d] = true
+				if !d.spec.OnDemand {
+					continue
+				}
+				if len(d.requestedBy) == 0 {
 					queue = append(queue, d)
 				}
+				d.requestedBy = appendUnique(d.requestedBy, consumer.id)
 			}
 		}
 	}
 	return slices.DeleteFunc(nodes, func(e *entry) bool {
-		if e.spec.OnDemand && !needed[e] {
+		if e.spec.OnDemand && len(e.requestedBy) == 0 {
 			byID[e.id] = nil
 			g.skipped = append(g.skipped, Skip{e.id, "no consumer requests this adapter"})
 		}

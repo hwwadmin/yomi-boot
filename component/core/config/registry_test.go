@@ -322,3 +322,71 @@ func TestExplicitSwitchesSurviveScopedCopies(t *testing.T) {
 		t.Fatal("unexpected switch outside scope")
 	}
 }
+
+func TestStrictBoolSettings(t *testing.T) {
+	type options struct {
+		Enabled bool  `mapstructure:"enabled"`
+		Capture *bool `mapstructure:"capture"`
+	}
+	type section struct {
+		Flags options `mapstructure:"flags"`
+	}
+	load := func(t *testing.T, body string) (options, error) {
+		t.Helper()
+		var target section
+		path := writeTempYAML(t, "demo: {flags: {"+body+"}}\n")
+		_, err := config.LoadConfig(path, config.NewRegistry().Register(config.NewSection("demo", &target, nil)))
+		return target.Flags, err
+	}
+	for _, input := range []string{"''", "' '", "0", "1", "-1", "2", "0.5", "'1'", "'t'", "yes", "[]", "{}", "'invalid'"} {
+		for _, key := range []string{"enabled", "capture"} {
+			t.Run(key+"/"+input, func(t *testing.T) {
+				_, err := load(t, key+": "+input)
+				if err == nil || !strings.Contains(err.Error(), "demo.flags."+key) {
+					t.Fatalf("expected path in error, got %v", err)
+				}
+			})
+		}
+	}
+	t.Setenv("YOMI_FLAG", "")
+	if _, err := load(t, "capture: '${YOMI_FLAG:true}'"); err == nil || !strings.Contains(err.Error(), "demo.flags.capture") {
+		t.Fatalf("empty env: %v", err)
+	}
+	t.Setenv("YOMI_FLAG", "TRUE")
+	for _, input := range []string{"true", "'true'", "'${YOMI_FLAG:false}'"} {
+		flags, err := load(t, "enabled: "+input+", capture: 'false'")
+		if err != nil || !flags.Enabled || flags.Capture == nil || *flags.Capture {
+			t.Fatalf("%s %+v %v", input, flags, err)
+		}
+	}
+	flags, err := load(t, "enabled: false, capture: null")
+	if err != nil || flags.Enabled || flags.Capture != nil {
+		t.Fatal(flags, err)
+	}
+}
+
+func TestExplicitSwitchMatchesBoundBool(t *testing.T) {
+	type flags struct {
+		Enabled *bool `mapstructure:"enabled"`
+		Count   int   `mapstructure:"count"`
+	}
+	type section struct {
+		Flags flags `mapstructure:"flags"`
+	}
+	t.Setenv("YOMI_FLAG", "tRuE")
+	for _, value := range []string{"true", "'TrUe'", "'${YOMI_FLAG:false}'", "'fAlSe'", "false", "null"} {
+		t.Run(value, func(t *testing.T) {
+			path := writeTempYAML(t, "demo: {flags: {enabled: "+value+", count: 1}}")
+			cfg, err := config.LoadConfig(path, config.NewRegistry().Register(config.NewSection("demo", &section{}, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range []*config.Config{cfg, cfg.Clone(), cfg.CloneSections("demo")} {
+				flag := config.MustSection[section](c, "demo").Flags.Enabled
+				if !c.Supplied("demo.flags.enabled") || c.ExplicitlyEnabled("demo.flags.enabled") != (flag != nil && *flag) || c.ExplicitlyEnabled("demo.flags.count") {
+					t.Fatalf("explicit switch differs from binding for %s", value)
+				}
+			}
+		})
+	}
+}

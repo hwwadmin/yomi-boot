@@ -3,7 +3,7 @@ package httprecordplugin
 import (
 	"context"
 	"fmt"
-	"slices"
+	"strings"
 
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
@@ -18,77 +18,86 @@ const (
 	ConsumerName = "httprecord-consumer"
 )
 
-// Backend 声明一个远端适配器。发布与订阅独立装配，连接由对应的消息插件管理。
+// Backend 分别在 Build 阶段校验并生成发布和订阅计划。未选中的角色不会调用工厂。
 type Backend struct {
 	Provider  string
-	Publisher func(httprecord.Config) plugin.Spec
-	Consumer  func(httprecord.Config) plugin.Spec
+	Publisher func(httprecord.Config) (plugin.Spec, error)
+	Consumer  func(httprecord.Config) (plugin.Spec, error)
 }
 
-// Definitions 总是支持进程内队列。精简清单只需传入使用的远端适配器。
+// Definitions 按规范化的名称注册后端。内存队列自带本地消费者，只有远端订阅拥有消费开关。
 func Definitions(backends ...Backend) []plugin.Definition {
-	backends = slices.Clone(backends)
+	registry, err := register(backends)
 	return []plugin.Definition{
-		definition(Name, backends).ActivatedBy(SectionKey+".enabled", SectionKey+".consumer.enabled"),
-		definition(ConsumerName, backends).ActivatedBy(SectionKey + ".consumer.enabled"),
+		definition(Name, "enabled", func(c BootConfig) (plugin.Spec, error) {
+			if !c.Enabled {
+				return plugin.Disabled("http_record.enabled=false"), nil
+			}
+			if err != nil {
+				return plugin.Spec{}, err
+			}
+			cfg := c.ToConfig()
+			provider := cfg.ProviderOrDefault()
+			build := registry[provider].Publisher
+			if build == nil {
+				return plugin.Spec{}, fmt.Errorf("http_record: missing publisher backend %q", provider)
+			}
+			return build(cfg)
+		}),
+		definition(ConsumerName, "consumer.enabled", func(c BootConfig) (plugin.Spec, error) {
+			if !c.subscribe() {
+				return plugin.Disabled("no remote record subscription"), nil
+			}
+			if err != nil {
+				return plugin.Spec{}, err
+			}
+			cfg := c.ToConfig()
+			provider := cfg.ProviderOrDefault()
+			build := registry[provider].Consumer
+			if build == nil {
+				return plugin.Spec{}, fmt.Errorf("http_record: missing consumer backend %q", provider)
+			}
+			return build(cfg)
+		}),
 	}
 }
 
-func definition(id string, backends []Backend) plugin.Definition {
-	return plugin.Definition{ID: id, Sections: []string{SectionKey}, Decide: func(c *config.Config) (plugin.Spec, error) {
+func register(backends []Backend) (map[string]Backend, error) {
+	registry := map[string]Backend{httprecord.ProviderMemory: {Publisher: memorySpec}}
+	for _, b := range backends {
+		key := strings.ToLower(strings.TrimSpace(b.Provider))
+		if key == "" {
+			return nil, fmt.Errorf("http_record: empty backend name")
+		}
+		if _, found := registry[key]; found {
+			return nil, fmt.Errorf("http_record: duplicate backend %q", key)
+		}
+		registry[key] = b
+	}
+	return registry, nil
+}
+
+func definition(id, key string, selectSpec func(BootConfig) (plugin.Spec, error)) plugin.Definition {
+	d := plugin.Definition{ID: id, Sections: []string{SectionKey}, Decide: func(c *config.Config) (plugin.Spec, error) {
 		if !c.Has(SectionKey) {
 			return plugin.Disabled("http_record section removed"), nil
 		}
-		settings := config.MustSection[BootConfig](c, SectionKey)
-		cfg := settings.ToConfig()
-		provider := cfg.ProviderOrDefault()
-		if id == ConsumerName {
-			if !cfg.Consumer.EnabledOrDefault() || provider == httprecord.ProviderMemory {
-				return plugin.Disabled("no remote record subscription"), nil
-			}
-		} else {
-			if !settings.Enabled {
-				return plugin.Disabled("http_record.enabled=false"), nil
-			}
-			if provider == httprecord.ProviderMemory {
-				return memorySpec(cfg.Memory), nil
-			}
-		}
-		return remote(id, provider, cfg, backends)
+		return selectSpec(*config.MustSection[BootConfig](c, SectionKey))
 	}}
-}
-
-func remote(id, provider string, cfg httprecord.Config, backends []Backend) (plugin.Spec, error) {
-	var build func(httprecord.Config) plugin.Spec
-	for _, b := range backends {
-		if b.Provider != provider {
-			continue
-		}
-		if build != nil {
-			return plugin.Spec{}, fmt.Errorf("http_record: duplicate backend %q", provider)
-		}
-		build = b.Publisher
-		if id == ConsumerName {
-			build = b.Consumer
-		}
-		if build == nil {
-			return plugin.Spec{}, fmt.Errorf("http_record: backend %q does not implement %s", provider, id)
-		}
-	}
-	if build == nil {
-		return plugin.Spec{}, fmt.Errorf("http_record: missing backend for %q", provider)
-	}
-	return build(cfg), nil
+	return d.ActivatedBy(SectionKey + "." + key)
 }
 
 // 内存队列与消费协程由同一实例持有，不单独充当应用入口。
-func memorySpec(cfg httprecord.MemoryConfig) plugin.Spec {
+func memorySpec(cfg httprecord.Config) (plugin.Spec, error) {
+	if err := cfg.Memory.Validate(); err != nil {
+		return plugin.Spec{}, err
+	}
 	return plugin.Spec{
 		Enabled:  true,
 		Provides: []plugin.Port{records.Service.Port()},
 		Requires: []plugin.Port{records.Handler.Port()},
-		New:      func() plugin.Unit { return &memoryUnit{cfg: cfg} },
-	}
+		New:      func() plugin.Unit { return &memoryUnit{cfg: cfg.Memory} },
+	}, nil
 }
 
 type memoryUnit struct {

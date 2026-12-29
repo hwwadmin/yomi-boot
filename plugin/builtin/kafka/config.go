@@ -122,8 +122,14 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 kafka 配置段
 func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey,
-		plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{broker.Publish.Port()}},
-		plugin.Role{Switch: "consumer_enabled", Provides: []plugin.Port{broker.Consumers.Port()}},
-	)
+	return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
+		var roles []plugin.Role
+		if c.PublisherEnabledOrDefault() {
+			roles = append(roles, plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{broker.Publish.Port()}})
+		}
+		if c.ConsumerEnabledOrDefault() {
+			roles = append(roles, plugin.Role{Switch: "consumer_enabled", Provides: []plugin.Port{broker.Consumers.Port()}})
+		}
+		return roles
+	})
 }

@@ -55,12 +55,17 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 		cfg.supplied[key] = false
 	}
 	for _, key := range v.AllKeys() {
-		cfg.supplied[sectionKey(key)] = v.GetBool(key)
+		// 保留路径的存在性。非开关字段同样可被 Supplied 查询，不能用弱类型转换推断启用状态。
+		enabled, _ := switchValue(v.Get(key))
+		cfg.supplied[sectionKey(key)] = enabled
 	}
 	for i, s := range reg.sections {
 		key := sectionKey(s.Key())
 		target := cloneSetting(reg.defaults[i]).Interface()
-		if err := v.UnmarshalKey(key, target, func(dc *mapstructure.DecoderConfig) { dc.ErrorUnused = true }); err != nil {
+		if err := v.UnmarshalKey(key, target, sectionDecoder); err != nil {
+			if field, ok := errors.AsType[*mapstructure.DecodeError](err); ok && field.Name() != "" {
+				return nil, errors.Wrap(err, "解析配置字段失败: %s.%s", key, field.Name())
+			}
 			return nil, errors.Wrap(err, "解析配置段失败: %s", s.Key())
 		}
 		cfg.sections[key] = target
@@ -77,6 +82,38 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 		dst.Set(cloneSetting(reflect.ValueOf(cfg.sections[sectionKey(s.Key())])).Elem())
 	}
 	return cfg, nil
+}
+
+// 保留 Viper 的时长、切片等默认解码规则，在弱类型转换之前检查开关。
+func sectionDecoder(dc *mapstructure.DecoderConfig) {
+	dc.ErrorUnused = true
+	dc.DecodeHook = mapstructure.ComposeDecodeHookFunc(decodeBool, dc.DecodeHook)
+}
+
+func decodeBool(_, to reflect.Kind, value any) (any, error) {
+	if to != reflect.Bool {
+		return value, nil
+	}
+	if enabled, ok := switchValue(value); ok {
+		return enabled, nil
+	}
+	return nil, errors.New("布尔配置只能为 true 或 false")
+}
+
+// switchValue 是显式开关检查和类型化配置绑定共用的布尔语法。
+func switchValue(value any) (bool, bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		switch strings.ToLower(v) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 // validateSection 优先在本次加载的副本上校验。手工实现的 Section 可能直接读取

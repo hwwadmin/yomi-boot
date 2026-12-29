@@ -64,7 +64,7 @@ func TestDuplicateSubscriptionRollsBackBeforeReaderOpens(t *testing.T) {
 	for range 2 {
 		b := app.New(app.Options{})
 		for _, id := range []string{"alpha", "beta"} {
-			if err := b.Use(plugin.Fixed(id, plugin.Spec{Enabled: true, New: func() plugin.Unit {
+			if err := b.Use(plugin.Fixed(id, plugin.Spec{Enabled: true, Entry: plugin.Worker, New: func() plugin.Unit {
 				return &subscriptionWorker{Resource: &plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}, manager: m}
 			}})); err != nil {
 				t.Fatal(err)

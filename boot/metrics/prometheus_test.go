@@ -13,7 +13,7 @@ import (
 )
 
 func TestBusyHealthIsVisibleAtShutdown(t *testing.T) {
-	for _, mode := range []string{"initial", "periodic", "late"} {
+	for _, mode := range []string{"initial", "periodic", "late", "joined", "late-joined"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var calls int
@@ -22,9 +22,12 @@ func TestBusyHealthIsVisibleAtShutdown(t *testing.T) {
 					if mode == "periodic" && calls == 1 {
 						return nil
 					}
-					if mode == "late" {
+					if strings.HasPrefix(mode, "late") {
 						<-ctx.Done()
 						time.Sleep(time.Millisecond)
+					}
+					if strings.HasSuffix(mode, "joined") {
+						return errors.Join(plugin.ErrBusy, context.DeadlineExceeded)
 					}
 					return plugin.ErrBusy
 				}}
@@ -49,6 +52,16 @@ func TestBusyHealthIsVisibleAtShutdown(t *testing.T) {
 				if s.Ready || s.Resources["storage"] != app.Protected || h.Healthy || !errors.Is(h.Err, plugin.ErrBusy) || h.ErrorCode != plugin.ErrBusy.Error() || h.CheckedAt.IsZero() || h.ChangedAt.IsZero() {
 					t.Fatalf("state=%s resource=%s health=%+v", s.State, s.Resources["storage"], h)
 				}
+				var wantTimeouts uint64
+				if strings.HasPrefix(mode, "late") || strings.HasSuffix(mode, "joined") {
+					wantTimeouts = 1
+				}
+				if h.ProbeTimeouts != wantTimeouts || h.ProbeRunning || h.ProbeUnfinished || len(s.Blockers) != 1 || s.Blockers[0].Reason != plugin.ErrBusy.Error() {
+					t.Fatalf("health=%+v blockers=%+v", h, s.Blockers)
+				}
+				if strings.HasSuffix(mode, "joined") && !errors.Is(h.Err, context.DeadlineExceeded) {
+					t.Fatal(h.Err)
+				}
 				if mode == "periodic" && (h.LastHealthyAt.IsZero() || !h.ChangedAt.After(h.LastHealthyAt)) {
 					t.Fatal(h)
 				}
@@ -62,6 +75,76 @@ func TestBusyHealthIsVisibleAtShutdown(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestUnfinishedHealthAtShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		var calls int
+		u := &plugin.MonitoredResource{
+			Resource: plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }},
+			Probe: func(context.Context) error {
+				calls++
+				if calls == 1 {
+					return nil
+				}
+				close(started)
+				<-release
+				return nil
+			},
+		}
+		b := app.New(app.Options{
+			HealthInterval: time.Second, HealthTimeout: time.Second, ShutdownTimeout: 4 * time.Second,
+			HealthPolicies: map[string]app.HealthPolicy{"storage": app.Critical},
+		})
+		var r *app.Runtime
+		job := plugin.Job("worker", nil, func(plugin.Scope) plugin.StartFunc {
+			return func(_ context.Context, g plugin.Tasks) error {
+				return g.Loop("wait", func(w plugin.Work) error {
+					select {
+					case <-started:
+						r.RequestStop(nil)
+					case <-w.Intake.Done():
+					}
+					return nil
+				})
+			}
+		})
+		if err := b.Use(plugin.Fixed("storage", plugin.Spec{Enabled: true, New: func() plugin.Unit { return u }}), job); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		r, err = b.Build(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.Run(t.Context())
+		s := r.Snapshot()
+		close(release)
+		synctest.Wait()
+		h := s.Health["storage"]
+		if !errors.Is(err, app.ErrBusy) || s.Resources["storage"] != app.Protected || h.Healthy || h.LastHealthyAt.IsZero() ||
+			!h.ProbeRunning || !h.ProbeUnfinished || h.ProbeTimeouts != 1 || h.ErrorCode != "TIMEOUT" {
+			t.Fatalf("err=%v resource=%s health=%+v", err, s.Resources["storage"], h)
+		}
+		if after := r.Snapshot().Health["storage"]; after.ProbeRunning || !after.ProbeUnfinished || after.Healthy || after.ProbeTimeouts != 1 {
+			t.Fatalf("late completion changed diagnosis: %+v", after)
+		}
+		var buf strings.Builder
+		if err := WritePrometheus(&buf, s); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			`plugin_healthy{plugin="storage"} 0`,
+			`plugin_probe_running{plugin="storage"} 1`,
+			`plugin_probe_unfinished{plugin="storage"} 1`,
+			`plugin_probe_timeouts_total{plugin="storage"} 1`,
+		} {
+			if !strings.Contains(buf.String(), want) {
+				t.Fatalf("missing %s\n%s", want, buf.String())
+			}
+		}
+	})
 }
 
 func TestStartContractFailureIsRecordedOnce(t *testing.T) {
@@ -114,6 +197,19 @@ func TestStartContractFailureIsRecordedOnce(t *testing.T) {
 	const counter = `plugin_phase_failures_total{plugin="empty",phase="start"}`
 	if strings.Count(out.String(), counter) != 1 || !strings.Contains(out.String(), counter+" 1\n") {
 		t.Errorf("missing or repeated start failure in %s", out.String())
+	}
+}
+
+func TestPendingFirstProbeHasNoHealthVerdict(t *testing.T) {
+	var out strings.Builder
+	if err := WritePrometheus(&out, app.Snapshot{
+		Health:   map[string]app.HealthStatus{"storage": {ProbeRunning: true}},
+		Inflight: map[string]int{"storage": 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), `plugin_healthy{plugin="storage"}`) || !strings.Contains(out.String(), `plugin_probe_running{plugin="storage"} 1`) {
+		t.Fatal(out.String())
 	}
 }
 

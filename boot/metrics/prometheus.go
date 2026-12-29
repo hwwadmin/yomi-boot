@@ -48,8 +48,26 @@ func WritePrometheus(out io.Writer, s app.Snapshot) error {
 	}
 	line("# TYPE plugin_healthy gauge")
 	for _, id := range ids {
-		if h, ok := s.Health[id]; ok {
+		if h, ok := s.Health[id]; ok && (!h.ProbeRunning || !h.CheckedAt.IsZero()) {
 			line("plugin_healthy{plugin=%q} %d", id, flag(h.Healthy))
+		}
+	}
+	line("# TYPE plugin_probe_running gauge")
+	for _, id := range ids {
+		if h, ok := s.Health[id]; ok {
+			line("plugin_probe_running{plugin=%q} %d", id, flag(h.ProbeRunning))
+		}
+	}
+	line("# TYPE plugin_probe_unfinished gauge")
+	for _, id := range ids {
+		if h, ok := s.Health[id]; ok {
+			line("plugin_probe_unfinished{plugin=%q} %d", id, flag(h.ProbeUnfinished))
+		}
+	}
+	line("# TYPE plugin_probe_timeouts_total counter")
+	for _, id := range ids {
+		if h, ok := s.Health[id]; ok {
+			line("plugin_probe_timeouts_total{plugin=%q} %d", id, h.ProbeTimeouts)
 		}
 	}
 	line("# TYPE plugin_health_changed_timestamp_seconds gauge")

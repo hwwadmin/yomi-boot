@@ -121,10 +121,21 @@ func waitFor(ctx context.Context, ch <-chan struct{}) error {
 	}
 }
 
-func (r *Runtime) stop(ctx context.Context, n *node) error {
+func (r *Runtime) stopHealth(ctx context.Context, n *node) error {
 	if err := r.await(ctx, n, "stop.health", n.monitorDone); err != nil {
-		return r.block(n, "stop.health", err)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		n.health.ProbeUnfinished = true
+		if !errors.Is(n.health.Err, ErrBusy) {
+			n.health.record(err)
+		}
+		return r.blockLocked(n, "stop.health", err)
 	}
+	return nil
+}
+
+func (r *Runtime) stop(ctx context.Context, n *node) error {
+	healthErr := r.stopHealth(ctx, n)
 	pendingErr := r.settlePending(ctx, n)
 	// 资源保护禁止调用实例钩子，已登记任务仍须在同一截止点前退出并汇报错误。
 	var stopErr error
@@ -138,13 +149,15 @@ func (r *Runtime) stop(ctx context.Context, n *node) error {
 			confirmed = stopErr == nil
 		}
 	}
-	return errors.Join(pendingErr, stopErr, r.joinWork(ctx, n, confirmed))
+	return errors.Join(healthErr, pendingErr, stopErr, r.joinWork(ctx, n, confirmed))
 }
 
 func (r *Runtime) joinWork(ctx context.Context, n *node, confirmed bool) error {
 	r.mu.Lock()
 	joined, idle := n.joined, n.idle
 	r.mu.Unlock()
+	// 所有等待共用 stop 截止点。超时后仍检查其他通道，记录每个未完成的条件。
+	var blocked error
 	for _, wait := range []struct {
 		phase string
 		done  <-chan struct{}
@@ -152,8 +165,11 @@ func (r *Runtime) joinWork(ctx context.Context, n *node, confirmed bool) error {
 		{"stop.tasks", joined}, {"stop.idle", idle},
 	} {
 		if err := r.await(ctx, n, wait.phase, wait.done); err != nil {
-			return errors.Join(n.lifecycle.drainBusy, r.block(n, wait.phase, err))
+			blocked = errors.Join(blocked, r.block(n, wait.phase, err))
 		}
+	}
+	if blocked != nil {
+		return errors.Join(n.lifecycle.drainBusy, blocked)
 	}
 	if err := n.lifecycle.drainBusy; err != nil {
 		if r.resource(n) == Protected {

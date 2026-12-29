@@ -36,15 +36,14 @@ type tasks struct {
 	names map[string]bool
 }
 
-// 入口校验属于 Start 阶段。只有钩子成功返回后，调用方才读取登记数。
-func (r *Runtime) startTasks(ctx context.Context, n *node, starter plugin.Starter) (int, error) {
+// 每个业务入口必须在自己的 Start 中成功登记任务。非入口任务只参与托管和回收。
+func (r *Runtime) startTasks(ctx context.Context, n *node, starter plugin.Starter) error {
 	group := &tasks{r: r, n: n, names: make(map[string]bool)}
-	var registered int
 	err := r.startHook(ctx, n, "start", func() error {
 		if err := starter.Start(n.bind(ctx), group); err != nil {
 			return err
 		}
-		registered = group.seal()
+		registered := group.seal()
 		if n.spec.Entry != "" && registered == 0 && ctx.Err() == nil {
 			return fmt.Errorf("%w: %s entry registered no tasks", ErrContract, n.spec.Entry)
 		}
@@ -53,9 +52,8 @@ func (r *Runtime) startTasks(ctx context.Context, n *node, starter plugin.Starte
 	if err != nil {
 		// 中断或 panic 时也要在回滚前禁止迟到的登记。
 		group.seal()
-		return 0, err
 	}
-	return registered, nil
+	return err
 }
 
 func (g *tasks) seal() int {

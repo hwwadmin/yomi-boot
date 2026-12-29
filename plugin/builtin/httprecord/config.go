@@ -29,7 +29,7 @@ type MemoryBootConfig struct {
 type BootConfig struct {
 	Enabled             bool               `mapstructure:"enabled"`                // 当前进程提供记录服务
 	MiddlewareEnabled   *bool              `mapstructure:"middleware_enabled"`     // 标准 HTTP 预设默认跟随 enabled
-	Provider            string             `mapstructure:"provider"`               // Provider 是实现提供商：kafka、memory 或 redis_stream
+	Provider            string             `mapstructure:"provider"`               // Provider 是已注册的后端名称，默认为 memory
 	KafkaTopic          string             `mapstructure:"kafka_topic"`            // KafkaTopic 是 Kafka 发布/订阅主题
 	Stream              string             `mapstructure:"stream"`                 // Stream 是 Redis Stream 逻辑名（provider=redis_stream）
 	SkipPaths           []string           `mapstructure:"skip_paths"`             // SkipPaths 是不进行记录采集的接口路径列表
@@ -45,6 +45,11 @@ type BootConfig struct {
 // CollectHTTP 只在 HTTP 预设中使用，纯发布和消费进程不注册采集层。
 func (c BootConfig) CollectHTTP() bool {
 	return config.BoolOr(c.MiddlewareEnabled, c.Enabled)
+}
+
+func (c BootConfig) subscribe() bool {
+	cfg := c.ToConfig()
+	return cfg.ProviderOrDefault() != httprecord.ProviderMemory && cfg.Consumer.EnabledOrDefault()
 }
 
 // MaskSensitiveOrDefault 返回记录内容是否脱敏，未配置默认 true
@@ -87,14 +92,8 @@ func (c BootConfig) Validate() error {
 		return errors.New("http_record.middleware_enabled 需要 enabled=true")
 	}
 	cfg := c.ToConfig()
-	if !c.Enabled && !cfg.Consumer.EnabledOrDefault() {
-		return nil
-	}
-	if !c.Enabled && cfg.ProviderOrDefault() == httprecord.ProviderMemory {
-		return errors.New("http_record.consumer.enabled 使用 memory 时需要 enabled=true")
-	}
-	if err := cfg.Validate(); err != nil {
-		return errors.Wrap(err, "%s", SectionKey)
+	if cfg.ProviderOrDefault() == httprecord.ProviderMemory && c.Consumer.Enabled != nil && *c.Consumer.Enabled != c.Enabled {
+		return errors.New("http_record.consumer.enabled 使用 memory 时必须与 enabled 一致")
 	}
 	return nil
 }
@@ -111,16 +110,20 @@ func HTTPConfigSection[T any](layers plugin.Group[T]) func() config.Section {
 
 func section(layer plugin.Port) config.Section {
 	return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
-		service := []plugin.Port{records.Service.Port()}
-		consumer := plugin.Role{Switch: "consumer.enabled", Entry: plugin.Worker}
-		if c.ToConfig().ProviderOrDefault() == httprecord.ProviderMemory {
-			consumer = plugin.Role{Switch: "consumer.enabled", Provides: service}
+		var roles []plugin.Role
+		if c.Enabled {
+			roles = append(roles, plugin.Role{Switch: "enabled", Provides: []plugin.Port{records.Service.Port()}})
 		}
-		middleware := plugin.Role{Switch: "middleware_enabled"}
+		if c.subscribe() {
+			roles = append(roles, plugin.Role{Switch: "consumer.enabled", Entry: plugin.Worker})
+		}
 		if layer.Valid() {
-			middleware.DefaultOn = c.Enabled
-			middleware.Provides = []plugin.Port{layer}
+			if c.CollectHTTP() {
+				roles = append(roles, plugin.Role{Switch: "middleware_enabled", Provides: []plugin.Port{layer}})
+			}
+		} else if config.BoolOr(c.MiddlewareEnabled, false) {
+			roles = append(roles, plugin.Role{Switch: "middleware_enabled"})
 		}
-		return []plugin.Role{{Switch: "enabled", Provides: service}, middleware, consumer}
+		return roles
 	})
 }

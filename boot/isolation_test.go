@@ -75,11 +75,9 @@ masking:
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	spec := httpserver.Spec(func() *http.Server { return &http.Server{} })
-	spec.New = func() plugin.Unit {
+	if err = b.ReplaceImplementation("http.listen", func() plugin.Unit {
 		return &httpserver.Listener{Server: &http.Server{}, Listen: func(context.Context, string, string) (net.Listener, error) { return ln, nil }}
-	}
-	if err = b.Replace("http.listen", plugin.Fixed("http.listen", spec)); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	api := instanceAPI{name: name}

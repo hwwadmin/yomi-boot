@@ -342,7 +342,7 @@ func TestManagedConsumerRestart(t *testing.T) {
 			}
 			return outcome
 		}}
-		if err := b.Use(plugin.Fixed("kafka", plugin.Spec{Enabled: true, New: func() plugin.Unit { return consumer }})); err != nil {
+		if err := b.Use(plugin.Fixed("kafka", plugin.Spec{Enabled: true, Entry: plugin.Worker, New: func() plugin.Unit { return consumer }})); err != nil {
 			t.Fatal(err)
 		}
 		runtime, err := b.Build(t.Context())

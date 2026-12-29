@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -47,7 +48,7 @@ func TestHealthDegradesAndRecovers(t *testing.T) {
 		}
 		return cause
 	})
-	r := build(t, Options{HealthInterval: 5 * time.Millisecond}, unit("storage", u))
+	r := build(t, Options{HealthInterval: 5 * time.Millisecond}, workerUnit("storage", u))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	go func() { _ = r.Run(ctx) }()
@@ -73,7 +74,7 @@ func TestStuckHealthCheckProtectsResource(t *testing.T) {
 	var closed atomic.Bool
 	u := newHealthUnit(func(context.Context) error { calls.Add(1); <-release; return nil })
 	u.close = func() error { closed.Store(true); return nil }
-	r := build(t, Options{HealthInterval: time.Millisecond, HealthTimeout: 10 * time.Millisecond, ShutdownTimeout: 240 * time.Millisecond}, unit("storage", u))
+	r := build(t, Options{HealthInterval: time.Millisecond, HealthTimeout: 10 * time.Millisecond, ShutdownTimeout: 240 * time.Millisecond}, workerUnit("storage", u))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	go func() { _ = r.Run(ctx) }()
@@ -107,7 +108,7 @@ func TestFirstProbeBeforeAdmission(t *testing.T) {
 			u.start = func(g plugin.Tasks) error {
 				return g.Loop("job", func(w plugin.Work) error { calls.Add(1); <-w.Intake.Done(); return nil })
 			}
-			r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": policy}}, unit("storage", u))
+			r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": policy}}, workerUnit("storage", u))
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			go func() { _ = r.Run(ctx) }()
@@ -146,7 +147,7 @@ func TestCriticalPauseAndResume(t *testing.T) {
 	u.start = func(g plugin.Tasks) error {
 		return g.Loop("reader", func(w plugin.Work) error { ch <- w; <-w.Intake.Done(); return w.Intake.Err() })
 	}
-	r := build(t, Options{HealthInterval: 5 * time.Millisecond, PauseOnCriticalFailure: true, HealthPolicies: map[string]HealthPolicy{"storage": Critical}}, unit("storage", u))
+	r := build(t, Options{HealthInterval: 5 * time.Millisecond, PauseOnCriticalFailure: true, HealthPolicies: map[string]HealthPolicy{"storage": Critical}}, workerUnit("storage", u))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	go func() { _ = r.Run(ctx) }()
@@ -203,7 +204,7 @@ func TestLateHealthBusyPreventsRelease(t *testing.T) {
 		return ErrBusy
 	})
 	u.close = func() error { closed.Store(true); return nil }
-	r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": Informational}, HealthTimeout: 10 * time.Millisecond}, unit("storage", u))
+	r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": Informational}, HealthTimeout: 10 * time.Millisecond}, workerUnit("storage", u))
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	if err := r.Run(ctx); !errors.Is(err, ErrBusy) || closed.Load() || r.Snapshot().Resources["storage"] != Protected {
@@ -221,7 +222,7 @@ func TestAdmissionNeedsAllCriticalProbes(t *testing.T) {
 			return nil
 		})
 	}
-	r := build(t, Options{HealthInterval: 5 * time.Millisecond, PauseOnCriticalFailure: true, HealthPolicies: map[string]HealthPolicy{"storage": Critical, "cache": Critical}}, unit("storage", probe(&a)), unit("cache", probe(&b)))
+	r := build(t, Options{HealthInterval: 5 * time.Millisecond, PauseOnCriticalFailure: true, HealthPolicies: map[string]HealthPolicy{"storage": Critical, "cache": Critical}}, workerUnit("storage", probe(&a)), workerUnit("cache", probe(&b)))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	go func() { _ = r.Run(ctx) }()
@@ -262,7 +263,7 @@ func TestHealthContractBeforeInit(t *testing.T) {
 		start: func(plugin.Tasks) error { t.Error("unexpected Start"); return nil },
 		close: func() error { t.Error("unexpected Close"); return nil },
 	}
-	r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": Critical}}, unit("storage", u))
+	r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": Critical}}, workerUnit("storage", u))
 	if err := r.Run(t.Context()); !errors.Is(err, ErrContract) || r.Snapshot().Resources["storage"] != NotAcquired {
 		t.Fatal(err, r.Snapshot())
 	}
@@ -277,7 +278,7 @@ func TestStartupDegradationRetriesUntilRecovery(t *testing.T) {
 			}
 			return nil
 		})
-		r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": Degradable}}, unit("storage", u))
+		r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": Degradable}}, workerUnit("storage", u))
 		go func() { _ = r.Run(t.Context()) }()
 		synctest.Wait()
 		if s := r.Snapshot(); s.Ready || !s.Admitting || !s.Degraded || calls.Load() != 1 {
@@ -291,6 +292,55 @@ func TestStartupDegradationRetriesUntilRecovery(t *testing.T) {
 		r.RequestStop(nil)
 		if err := r.Wait(t.Context()); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestConcurrentShutdownBlockers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		var r *Runtime
+		calls := 0
+		u := newHealthUnit(func(context.Context) error {
+			calls++
+			if calls > 1 {
+				close(started)
+				<-release
+			}
+			return nil
+		})
+		u.start = func(g plugin.Tasks) error {
+			return g.Loop("slow", func(w plugin.Work) error {
+				done, ok := w.Admit()
+				if !ok {
+					return errors.New("not admitted")
+				}
+				defer done()
+				<-started
+				r.RequestStop(nil)
+				<-release
+				return nil
+			})
+		}
+		r = build(t, Options{HealthInterval: time.Second, HealthTimeout: time.Second, ShutdownTimeout: 4 * time.Second}, workerUnit("storage", u))
+		err := r.Run(t.Context())
+		s := r.Snapshot()
+		close(release)
+		synctest.Wait()
+		if !errors.Is(err, ErrBusy) || s.Tasks["storage"] != 1 || s.Inflight["storage"] != 1 || !s.Health["storage"].ProbeUnfinished || s.Resources["storage"] != Protected || s.Shutdown.Elapsed > 4*time.Second {
+			t.Fatalf("err=%v snapshot=%+v", err, s)
+		}
+		var phases []string
+		for _, b := range s.Blockers {
+			phases = append(phases, b.Phase)
+		}
+		if !slices.Equal(phases, []string{"stop.health", "stop.tasks", "stop.idle"}) {
+			t.Fatalf("blockers: %v", phases)
+		}
+		for _, phase := range phases {
+			if !slices.ContainsFunc(s.History, func(h PhaseResult) bool { return h.Phase == phase && h.Outcome == WaitTimeout }) {
+				t.Fatalf("missing %s history", phase)
+			}
 		}
 	})
 }

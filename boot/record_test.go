@@ -3,7 +3,6 @@ package boot
 import (
 	"context"
 	"errors"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -12,9 +11,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/server"
-	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-	"github.com/hwwadmin/yomi-boot/component/core/router"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/records"
 )
@@ -26,6 +23,12 @@ func TestRecordCollectionRole(t *testing.T) {
 		wantRecords         int32
 	}{
 		{"default", "", "", false, 1},
+		{"null", ", middleware_enabled: null", "", false, 1},
+		{"empty string", ", middleware_enabled: ''", "", true, 0},
+		{"empty env", ", middleware_enabled: '${YOMI_TEST_COLLECT:true}'", "", true, 0},
+		{"numeric", ", middleware_enabled: 2", "", true, 0},
+		{"null removed", ", middleware_enabled: null", "remove", true, 0},
+		{"null empty", ", middleware_enabled: null", "empty", true, 0},
 		{"enabled", ", middleware_enabled: true", "", false, 1},
 		{"disabled", ", middleware_enabled: false", "", false, 0},
 		{"removed", "", "remove", true, 0},
@@ -34,6 +37,7 @@ func TestRecordCollectionRole(t *testing.T) {
 		{"service only", ", middleware_enabled: false", "remove", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("YOMI_TEST_COLLECT", "")
 			b := standard(t, 8082, "snowflake: {worker_id: 1}\nhttp_record: {enabled: true, provider: memory"+tc.flags+"}\n")
 			if err := b.Remove("http.listen"); err != nil {
 				t.Fatal(err)
@@ -52,7 +56,7 @@ func TestRecordCollectionRole(t *testing.T) {
 					}
 				}
 			case "empty":
-				if err := b.Replace("http.record", blank); err != nil {
+				if err := b.Replace("http.record", blank.ActivatedBy("http_record.middleware_enabled")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -65,31 +69,13 @@ func TestRecordCollectionRole(t *testing.T) {
 					return accesslog.HandleOK()
 				}, nil
 			}, nil))
-			api := instanceAPI{name: "probe"}
-			var r *app.Runtime
-			var status int
-			j := plugin.Job("request", []plugin.Port{httpserver.Handler.Port()}, func(s plugin.Scope) plugin.StartFunc {
-				handler := plugin.MustGet(s, httpserver.Handler)
-				return func(_ context.Context, g plugin.Tasks) error {
-					return g.Loop("send", func(w plugin.Work) error {
-						defer r.RequestStop(nil)
-						resp := httptest.NewRecorder()
-						handler.ServeHTTP(resp, httptest.NewRequestWithContext(w.Active, "GET", "/probe", nil))
-						status = resp.Code
-						return nil
-					})
-				}
-			})
-			if err := b.Use(j, h, server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) {
-				return server.Routing{Encoder: api, Registrars: []router.Registrar{api}}, nil
-			})); err != nil {
+			if err := b.Use(h); err != nil {
 				t.Fatal(err)
 			}
-			var err error
-			r, err = b.Build(t.Context())
+			r, response, err := buildHTTPProbe(t, b)
 			if tc.wantError {
 				if !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "http_record.middleware_enabled") {
-					t.Fatalf("wanted missing collection role, got %v", err)
+					t.Fatalf("wanted invalid collection configuration, got %v", err)
 				}
 				return
 			}
@@ -105,9 +91,22 @@ func TestRecordCollectionRole(t *testing.T) {
 			if err = r.Run(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if status != 200 || received.Load() != tc.wantRecords {
-				t.Fatalf("HTTP=%d handled=%d", status, received.Load())
+			if response.Code != 200 || received.Load() != tc.wantRecords {
+				t.Fatalf("HTTP=%d handled=%d", response.Code, received.Load())
 			}
 		})
+	}
+}
+
+func TestCaptureLimitsOnlyApplyWhileCollecting(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		flags := "false"
+		if enabled {
+			flags = "true"
+		}
+		_, err := extensionPlan(t, "http_record: {enabled: true, middleware_enabled: "+flags+", max_request_body_size: -1}\n")
+		if enabled && (!errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "max_request_body_size")) || !enabled && !errors.Is(err, app.ErrMissing) {
+			t.Fatalf("enabled=%t err=%v", enabled, err)
+		}
 	}
 }

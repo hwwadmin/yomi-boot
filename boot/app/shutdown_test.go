@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
@@ -77,7 +78,7 @@ func TestJoinedCancellation(t *testing.T) {
 	for _, join := range []bool{true, false} {
 		cause := errors.New("final commit failed")
 		var rt *Runtime
-		rt = build(t, Options{}, unit("consumer", &testUnit{start: func(g plugin.Tasks) error {
+		rt = build(t, Options{}, workerUnit("consumer", &testUnit{start: func(g plugin.Tasks) error {
 			return g.Loop("read", func(w plugin.Work) error {
 				rt.RequestStop(nil)
 				if join {
@@ -122,7 +123,7 @@ func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
 		if mode == "stop-error" {
 			u.fail = errors.New("flush failed after all tasks joined")
 		}
-		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Enabled: true, Requires: []plugin.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
+		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
 		err := rt.Run(t.Context())
 		snap := rt.Snapshot()
 		if mode == "stop-error" {
@@ -178,7 +179,7 @@ func TestAfterDoesNotBindContext(t *testing.T) {
 	var rt *Runtime
 	key := plugin.Define[plugin.ContextBinder]("binder")
 	provider := plugin.Fixed("provider", plugin.Value(key, nil, func(context.Context, plugin.Scope) (plugin.ContextBinder, error) { return &contextSource{}, nil }, nil))
-	owner := unit("owner", &testUnit{start: func(g plugin.Tasks) error {
+	owner := workerUnit("owner", &testUnit{start: func(g plugin.Tasks) error {
 		return g.Loop("loop", func(w plugin.Work) error {
 			if w.Active.Value(boundKey{}) != nil {
 				return errors.New("After inherited context")
@@ -197,7 +198,7 @@ func TestCancellationWhileStartingRetainsFailure(t *testing.T) {
 	cause := errors.New("checkpoint failed")
 	for _, panicDuringCheck := range []bool{false, true} {
 		var r *Runtime
-		r = build(t, Options{}, unit("job", &testUnit{check: func(ctx context.Context) error {
+		r = build(t, Options{AllowNoEntry: true}, unit("job", &testUnit{check: func(ctx context.Context) error {
 			r.RequestStop(nil)
 			<-ctx.Done()
 			if panicDuringCheck {
@@ -241,7 +242,7 @@ func TestBusySignalsAcrossStages(t *testing.T) {
 			u := &testUnit{start: func(g plugin.Tasks) error {
 				return g.Loop("reader", func(plugin.Work) error { rt.RequestStop(nil); return tc.task })
 			}, drain: func() error { return tc.drain }, close: func() error { return tc.close }}
-			worker := plugin.Fixed("worker", plugin.Spec{Enabled: true, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit {
+			worker := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit {
 				if tc.hasStop {
 					return &failingStop{testUnit: u, fail: tc.stop}
 				}
@@ -285,4 +286,94 @@ func TestDistinguishInterruptedAndSkippedHooks(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || len(h) != 2 || h[0].Outcome != HookInterrupted || h[1].Outcome != HookNotStarted {
 		t.Fatal(h)
 	}
+}
+
+func TestLateDrainHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		result    error
+		code      string
+		recovered bool
+		resource  ResourceState
+	}{
+		{"success", nil, "", false, Released},
+		{"confirmed busy", ErrBusy, "RESOURCE_BUSY", true, Released},
+		{"flush failed", errors.New("flush"), "PHASE_FAILED", false, Released},
+		{"mixed", errors.Join(ErrBusy, errors.New("flush")), "RESOURCE_BUSY", false, Protected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var r *Runtime
+				u := &testUnit{
+					start: func(g plugin.Tasks) error {
+						return g.Loop("job", func(plugin.Work) error { r.RequestStop(nil); return nil })
+					},
+					drain: func() error { time.Sleep(2100 * time.Millisecond); return tc.result },
+				}
+				var events []Event
+				r = build(t, Options{ShutdownTimeout: 4 * time.Second, Observer: func(e Event) {
+					if strings.HasPrefix(e.Phase, "drain") {
+						events = append(events, e)
+					}
+				}}, workerUnit("worker", &failingStop{testUnit: u}))
+				err := r.Run(t.Context())
+				synctest.Wait()
+				if len(events) != 2 || events[0].Outcome != HookInterrupted || events[1].Outcome != HookReturnedLate || !errors.Is(events[1].Err, tc.result) {
+					t.Fatalf("drain events: %+v", events)
+				}
+				s := r.Snapshot()
+				if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrBusy) != (tc.resource == Protected) {
+					t.Fatalf("unexpected shutdown: %v", err)
+				}
+				var phases []PhaseResult
+				for _, h := range s.History {
+					if strings.HasPrefix(h.Phase, "drain") {
+						phases = append(phases, h)
+					}
+				}
+				if len(phases) != 2 || phases[0].Outcome != HookInterrupted || phases[0].ErrorCode != "TIMEOUT" || phases[0].Recovered ||
+					phases[1].Phase != "drain.late" || phases[1].Outcome != HookReturnedLate || phases[1].ErrorCode != tc.code || phases[1].Recovered != tc.recovered ||
+					phases[1].Duration != 2100*time.Millisecond || phases[1].Failed != (tc.result != nil) {
+					t.Fatalf("drain history: %+v", phases)
+				}
+				if s.Resources["worker"] != tc.resource {
+					t.Fatal(s.Resources)
+				}
+			})
+		})
+	}
+}
+
+func TestPendingHookAndTaskShareStopDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var r *Runtime
+		u := &testUnit{
+			start: func(g plugin.Tasks) error {
+				return g.Loop("slow", func(plugin.Work) error {
+					r.RequestStop(nil)
+					<-release
+					return nil
+				})
+			},
+			drain: func() error { <-release; return nil },
+			close: func() error { t.Error("closed a protected unit"); return nil },
+		}
+		r = build(t, Options{ShutdownTimeout: 4 * time.Second, Observer: func(Event) {}}, workerUnit("worker", u))
+		err := r.Run(t.Context())
+		s := r.Snapshot()
+		close(release)
+		synctest.Wait()
+		after := r.Snapshot()
+		if after.Resources["worker"] != Protected || after.Phases["worker"] != s.Phases["worker"] || len(after.History) != len(s.History)+1 ||
+			after.History[len(s.History)].Outcome != HookReturnedLate || !errors.Is(after.Err, ErrBusy) {
+			t.Fatalf("late completion changed final state or was lost: %+v", after)
+		}
+		if !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) || s.Resources["worker"] != Protected || s.Shutdown.Elapsed != 3*time.Second {
+			t.Fatalf("err=%v resource=%v elapsed=%v", err, s.Resources, s.Shutdown.Elapsed)
+		}
+		if len(s.Blockers) != 2 || s.Blockers[0].Phase != "stop.pending" || s.Blockers[1].Phase != "stop.tasks" {
+			t.Fatalf("blockers: %+v", s.Blockers)
+		}
+	})
 }

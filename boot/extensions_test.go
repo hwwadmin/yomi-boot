@@ -87,7 +87,7 @@ func extensionPlan(t *testing.T, yaml string, remove ...string) (app.Plan, error
 func TestSharedSectionsAndIndependentProviders(t *testing.T) {
 	const redis = "redis: {enabled: true, addr: 'localhost:6379'}\n"
 	const streams = redis + "redis_stream: {consumer_enabled: true}\n"
-	p, err := extensionPlan(t, streams, "http.access", "http.guard", "http.listen", "redis-lock", "redisstream-publisher")
+	p, err := extensionPlan(t, streams, "http.guard", "http.listen", "redis-lock", "redisstream-publisher")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestSharedSectionsAndIndependentProviders(t *testing.T) {
 			t.Fatal(k, p.Providers)
 		}
 	}
-	for _, id := range []string{"http.access", "http.guard", "http.listen"} {
+	for _, id := range []string{"http.guard", "http.listen"} {
 		if slices.Contains(p.CloseOrder, id) {
 			t.Fatal(p.CloseOrder)
 		}
@@ -214,6 +214,14 @@ func TestStreamRoleSelection(t *testing.T) {
 		}
 		if _, err := extensionPlan(t, cfg, tc.enabled); !errors.Is(err, app.ErrConfig) {
 			t.Fatal(tc, err)
+		}
+	}
+}
+
+func TestHTTPDefaultRoles(t *testing.T) {
+	for _, tc := range []struct{ id, key string }{{"http.access", "log.access.enabled"}, {"http.cors", "cors.enabled"}} {
+		if _, err := extensionPlan(t, "", tc.id); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), tc.key) {
+			t.Fatalf("removing default %s: %v", tc.id, err)
 		}
 	}
 }

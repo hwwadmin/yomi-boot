@@ -23,7 +23,7 @@ func TestLocalTxUsesBorrowedSource(t *testing.T) {
 
 	for _, dialect := range []enums.DbType{enums.MySQL, enums.Postgres} {
 		t.Run(string(dialect), func(t *testing.T) {
-			b := app.New(app.Options{})
+			b := app.New(app.Options{AllowNoEntry: true})
 			if err := b.Use(Definition(), TxDefinition()); err != nil {
 				t.Fatal(err)
 			}

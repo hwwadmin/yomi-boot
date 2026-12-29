@@ -68,7 +68,7 @@ func TestKafkaAdapterDemandAndAcknowledgement(t *testing.T) {
 				}
 				return sender, nil
 			}, nil)
-			if err := b.Replace(kafkaplugin.PublisherName, plugin.Fixed(kafkaplugin.PublisherName, publisher)); err != nil {
+			if err := b.ReplaceImplementation(kafkaplugin.PublisherName, publisher.New); err != nil {
 				t.Fatal(err)
 			}
 			var r *app.Runtime

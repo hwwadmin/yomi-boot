@@ -80,8 +80,14 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 redis_stream 配置段
 func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey,
-		plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{stream.Publish.Port()}},
-		plugin.Role{Switch: "consumer_enabled", Provides: []plugin.Port{stream.Consumers.Port()}},
-	)
+	return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
+		var roles []plugin.Role
+		if c.PublisherEnabled {
+			roles = append(roles, plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{stream.Publish.Port()}})
+		}
+		if c.ConsumerEnabled {
+			roles = append(roles, plugin.Role{Switch: "consumer_enabled", Provides: []plugin.Port{stream.Consumers.Port()}})
+		}
+		return roles
+	})
 }

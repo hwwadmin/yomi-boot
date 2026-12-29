@@ -82,13 +82,16 @@ func errorCode(err error) string {
 	if _, ok := errors.AsType[*PanicError](err); ok {
 		return "PANIC"
 	}
+	if errors.Is(err, ErrBusy) {
+		return ErrBusy.Error()
+	}
 	if onlyCanceled(err) {
 		return "CANCELED"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "TIMEOUT"
 	}
-	for _, code := range []error{ErrBusy, ErrContract, ErrTaskExited, ErrConfig, ErrPhase} {
+	for _, code := range []error{ErrContract, ErrTaskExited, ErrConfig, ErrPhase} {
 		if errors.Is(err, code) {
 			return code.Error()
 		}

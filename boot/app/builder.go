@@ -15,6 +15,7 @@ import (
 )
 
 type Options struct {
+	AllowNoEntry           bool // 显式允许纯资源进程。辅助任务不算业务入口。
 	ConfigPath             string
 	HealthPolicies         map[string]HealthPolicy // 按插件 ID 配置，未指定的周期检查允许降级。
 	PauseOnCriticalFailure bool
@@ -56,9 +57,14 @@ func (o *Options) defaults() error {
 // Builder 由应用组合根串行使用。Build 后清单冻结。
 type Builder struct {
 	opts     Options
-	defs     []plugin.Definition
+	defs     []registration
 	sections []config.Section
 	frozen   bool
+}
+
+type registration struct {
+	plugin.Definition
+	implementation func() plugin.Unit
 }
 
 func New(opts Options) *Builder { return &Builder{opts: opts} }
@@ -101,7 +107,7 @@ func (b *Builder) RemoveSection(key string) error {
 var validName = regexp.MustCompile(`^[a-z][a-z0-9._-]*$`)
 
 func (b *Builder) index(id string) int {
-	return slices.IndexFunc(b.defs, func(d plugin.Definition) bool { return d.ID == id })
+	return slices.IndexFunc(b.defs, func(d registration) bool { return d.ID == id })
 }
 
 func (b *Builder) Use(defs ...plugin.Definition) error {
@@ -114,11 +120,12 @@ func (b *Builder) Use(defs ...plugin.Definition) error {
 			b.defs = b.defs[:start]
 			return fmt.Errorf("%w: invalid or duplicate plugin %q", ErrDefinition, d.ID)
 		}
-		b.defs = append(b.defs, d)
+		b.defs = append(b.defs, registration{Definition: d})
 	}
 	return nil
 }
 
+// Replace 在原位置整体替换定义。新定义独立声明配置角色、上下文和选择逻辑。
 func (b *Builder) Replace(id string, d plugin.Definition) error {
 	if b.frozen {
 		return ErrState
@@ -127,13 +134,20 @@ func (b *Builder) Replace(id string, d plugin.Definition) error {
 	if i < 0 || id != d.ID || d.Decide == nil {
 		return fmt.Errorf("%w: cannot replace %q with %q", ErrDefinition, id, d.ID)
 	}
-	if d.Context == nil {
-		d.Context = slices.Clone(b.defs[i].Context)
+	b.defs[i] = registration{Definition: d}
+	return nil
+}
+
+// ReplaceImplementation 只替换正常启用分支的实例工厂。原定义负责选择、降级和全部装配契约。
+func (b *Builder) ReplaceImplementation(id string, factory func() plugin.Unit) error {
+	if b.frozen {
+		return ErrState
 	}
-	if d.ActivationKeys == nil {
-		d.ActivationKeys = slices.Clone(b.defs[i].ActivationKeys)
+	i := b.index(id)
+	if i < 0 || factory == nil {
+		return fmt.Errorf("%w: cannot replace implementation of %q", ErrDefinition, id)
 	}
-	b.defs[i] = d
+	b.defs[i].implementation = factory
 	return nil
 }
 
@@ -190,38 +204,40 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 
 // 以裁剪后的清单为准，保留候选节点仅用于判断配置明确允许的条件跳过。
 func (b *Builder) checkActivation(cfg *config.Config, candidates, selected map[string]*entry) error {
-	var roles []plugin.Role
 	owners := make(map[string][]*entry)
-	for _, section := range b.sections {
-		if schema, ok := section.(interface{ Roles() []plugin.Role }); ok {
-			for _, role := range schema.Roles() {
-				role.Switch = strings.TrimSpace(section.Key()) + "." + strings.TrimSpace(role.Switch)
-				roles = append(roles, role)
-				owners[strings.ToLower(role.Switch)] = nil
-			}
-		}
-	}
 	for _, d := range b.defs {
-		for _, key := range d.ActivationKeys {
-			key = strings.ToLower(strings.TrimSpace(key))
-			if _, seen := owners[key]; !seen {
-				roles = append(roles, plugin.Role{Switch: key})
-				owners[key] = nil
+		if e := candidates[d.ID]; e != nil {
+			for _, key := range d.ActivationKeys {
+				key = strings.ToLower(strings.TrimSpace(key))
+				e.activationKeys = appendUnique(e.activationKeys, key)
 			}
-			if e := candidates[d.ID]; e != nil {
+			for _, key := range e.activationKeys {
 				owners[key] = append(owners[key], e)
 			}
 		}
 	}
-	for _, role := range roles {
-		key := strings.ToLower(role.Switch)
-		if !cfg.ExplicitlyEnabled(key) && (!role.DefaultOn || cfg.Supplied(key)) {
+	for _, section := range b.sections {
+		schema, ok := section.(interface {
+			Roles(*config.Config) []plugin.Role
+		})
+		if !ok {
 			continue
 		}
-		if !slices.ContainsFunc(owners[key], func(e *entry) bool {
-			return role.SatisfiedBy(e.spec, selected[e.id] != nil)
-		}) {
-			return fmt.Errorf("%w: %s enabled without an active plugin (outputs=%v entry=%q)", ErrConfig, key, role.Provides, role.Entry)
+		for _, role := range schema.Roles(cfg) {
+			key := strings.ToLower(strings.TrimSpace(section.Key()) + "." + strings.TrimSpace(role.Switch))
+			satisfied := false
+			for _, e := range owners[key] {
+				active := selected[e.id] != nil
+				if role.SatisfiedBy(e.spec, active) {
+					satisfied = true
+					if active {
+						e.activatedBy = appendUnique(e.activatedBy, key)
+					}
+				}
+			}
+			if !satisfied {
+				return fmt.Errorf("%w: %s enabled without an active plugin (outputs=%v entry=%q)", ErrConfig, key, role.Provides, role.Entry)
+			}
 		}
 	}
 	return nil

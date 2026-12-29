@@ -22,7 +22,10 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 - 精简应用从 [app.New](boot/app/builder.go) 开始。用 `Section` 登记配置段工厂，`Use` 添加定义，`Replace` 按相同 ID 替换，`Remove` 移除。不要引入不需要的插件包。
 - [boot.New](boot/boot.go) 预装 [基础设施定义](plugin/builtin/plugins.go)、配置段、[独立的中间件定义](boot/middleware.go)、Gin 引擎和 HTTP 监听。业务用 `server.Wire` 声明依赖，返回路由、中间件和匿名路径，再调用 `boot.Serve(b)`。无需定制清单时可用 `boot.Run(defs...)`。
 - `app.Options.ConfigPath` 指定配置文件。注册了配置段且未指定路径时读取 `config/<YOMI_CONFIG>.yml`，环境名默认 `dev`。精简应用没有配置段和路径时不读文件。未知根段和结构体内的未知字段均报错。环境变量按标量展开，字符串列表可以用 YAML 数组，或使用逗号分隔的环境变量值。
-- `Remove` 只移除定义。配置段没有使用者后可调用 `RemoveSection` 并删除对应 YAML。`plugin.Configured` 默认以 `<段名>.enabled` 为启用键，用 `ActivatedBy("kafka.publisher_enabled")` 指定其他键，用 `ActivatedBy()` 表示只读取配置。`Replace` 默认继承原启用键，显式调用 `ActivatedBy()` 可清空。带角色的配置段用 `plugin.Settings[T]` 注册，`T` 实现 `Validate() error`。普通业务配置可用 `config.NewSection("orders", &Settings{}, validate)`。
+- 布尔字段只接受 `true`、`false` 和内容为这两个词的字符串，忽略字母大小写。可选布尔字段可以用 `null` 表示省略。空字符串、数字以及 `yes` 等写法会报错，错误中包含字段路径。`${COLLECT:true}` 仅在变量不存在时使用默认值，变量已设置为空时会报错。
+- `Remove` 只移除定义。配置段没有使用者后可调用 `RemoveSection` 并删除对应 YAML。
+- `plugin.Configured` 默认声明可以承接 `<段名>.enabled`。用 `ActivatedBy("kafka.publisher_enabled")` 改为其他角色，或用 `ActivatedBy()` 清空声明。插件的启用条件由 `Decide` 决定。角色声明用于校验配置要求，不自动开关实例。
+- `plugin.Settings[T](key)` 要求显式打开的 `<段名>.enabled` 有活动插件承接。校验和布尔字段绑定遵循相同的规则，环境变量中的 `tRuE` 也表示开启。有默认开启、嵌套开关或能力要求时，用 `plugin.SettingsFor(key, roles)` 声明完整角色规则。两者都要求 `T` 实现 `Validate() error`。普通业务配置可用 `config.NewSection("orders", &Settings{}, validate)`。
 - `Build(ctx)` 冻结清单，按配置决定启用项，检查缺失、冲突、类型和循环依赖，生成稳定顺序。此时不创建实例、不连接外部服务。`r.Plan()` 返回独立快照，列出单提供者、分组贡献者、条件约束、依赖类型、入口类型、跳过原因、降级实现和各阶段预算。`CloseOrder` 给出满足依赖关系的一种关闭顺序。修改配置后构建新的 Builder。
 - `plugin.Fixed` 不复制配置。`plugin.Configured` 只接收单段副本。跨段选择可设置 `Definition.Sections`，例如 `[]string{"app", "http"}`。空切片不注入配置，`nil` 允许读取整份独立副本。`Config.Supplied` 检查根段或叶子是否出现，`Config.ExplicitlyEnabled` 只在对应布尔开关由用户显式打开时返回真。验证器与决策函数发生 panic 时返回 `app.ErrConfig`。
 
@@ -32,9 +35,25 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 
 从[三个可运行的插件模板](examples/plugins_test.go)开始。资源插件用 `plugin.Value` 创建计数器并在关闭时保存最终值，中间件用 `server.Middleware` 在请求结束后计数，Worker 用 `plugin.Job` 等待就绪和准入后发起一次本地请求。执行 `go test -count=1 -run TestPluginTemplates ./examples` 可验证关闭时计数为 1。按配置决定是否启动的 Worker 可以在 `plugin.Configured` 中返回 `plugin.JobSpec`。
 
-以 [Stream 配置](plugin/builtin/redisstream/config.go) 为例，`plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{stream.Publish.Port()}}` 要求启用发布开关时，至少一个承接该键的插件提供 `stream.Publish`。同一角色的所有输出必须由同一个启用且未降级的插件提供。端口名、类型和分组属性必须匹配，即使当前没有消费者也会在 `Build` 时检查。替换、移除后重新添加和精简清单使用相同规则。
+以 [Stream 配置](plugin/builtin/redisstream/config.go) 的发布端为例，角色函数只返回当前需要的角色。启用发布开关后，至少一个承接该键的插件必须提供 `stream.Publish`。
+
+```go
+plugin.SettingsFor("redis_stream", func(c BootConfig) []plugin.Role {
+    if !c.PublisherEnabled {
+        return nil
+    }
+    return []plugin.Role{{
+        Switch:   "publisher_enabled",
+        Provides: []plugin.Port{stream.Publish.Port()},
+    }}
+})
+```
+
+同一角色的所有输出必须由同一个启用且未降级的插件提供。端口名、类型和分组属性必须匹配，即使当前没有消费者也会在 `Build` 时检查。替换、移除后重新添加和精简清单使用相同规则。
 
 只借用依赖的 Worker 可使用 [plugin.Job](plugin/job.go)。绑定函数在 `Init` 中从 `Scope` 取出依赖，返回的启动函数在 `Start` 中登记任务。写法见[普通轮询](examples/worker/main.go)和[订阅任务](examples/stream-worker/main.go)。需要自行释放资源的插件应实现 `plugin.Unit`。标记 `Entry: plugin.Worker` 或 `Entry: plugin.Listener` 的实例必须实现 `Starter`，并在自己的 `Start` 内至少登记一个常驻任务。
+
+`Build` 可单独用于检查装配计划。默认情况下，`Run` 在调用任何工厂和 `Init` 前先检查裁剪后的计划。没有业务 Worker 或 Listener 时直接返回 `app.ErrConfig`，资源状态保持 `NotAcquired`。通过预检后，每个入口还必须在 `Start` 中登记自己的任务。`pprof` 诊断监听、队列刷新、客户端维护等辅助任务由运行时管理，不能单独满足入口要求。纯资源宿主可显式使用 `app.Options{AllowNoEntry: true}`。这不会放宽已声明入口的任务登记要求。
 
 `OnDemand` 用于无入口、无启用键的派生适配器。装配器从已选节点的输入、条件约束和入口条件出发，递归保留需要的适配器。无输出的入口可用 `RunIfAvailable` 声明运行条件。装配器先按名称查找已启用的提供者，逐项校验 Go 类型和分组属性，再决定是否跳过。
 
@@ -44,7 +63,7 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 | 至少一项匹配，其余匹配或缺席 | 保留入口。读取能力仍须声明 `Requires` 或 `Optional` |
 | 任一同名提供者的类型或分组不符 | 返回 `app.ErrConflict`，即使另一项已匹配也会报告冲突 |
 
-`Build` 以裁剪后的清单校验角色。配置决定角色时使用 [plugin.SettingsFor](plugin/configured.go)。`DefaultOn` 在用户省略开关时生效，显式关闭优先。启用的角色默认必须有实际提供者，只有 `SkipIfMissing` 明确列出的候选能力全部缺席、且被裁剪入口的 `RunIfAvailable` 覆盖这些能力时才可跳过。被移除的插件、降级实现和无关的运行条件均不能满足角色。
+`Build` 以裁剪后的清单校验角色。[plugin.SettingsFor](plugin/configured.go) 将绑定后的配置传给角色函数。`Switch` 对应插件声明的启用键。每个返回的角色都必须满足，关闭的角色不要加入返回列表。角色条件应与插件装配共用同一有效值。可选布尔字段用同一个默认值函数处理省略与 `null`，显式 `false` 优先。启用的角色默认必须有实际提供者，只有 `SkipIfMissing` 明确列出的候选能力全部缺席、且被裁剪入口的 `RunIfAvailable` 覆盖这些能力时才可跳过。被移除的插件、降级实现和无关的运行条件均不能满足角色。
 
 例如，仅启用自动 Inbox 重投时没有传输可用，可以跳过调度器。Outbox 投递、Inbox 清理或强制重投要求最终清单保留调度入口，另一个可运行的 Worker 无法代替。见[调度器回归测试](boot/replay_test.go)。
 
@@ -123,7 +142,24 @@ if err := b.Use(plugin.Fixed("orders.header", layer)); err != nil {
 }
 ```
 
-显式打开 `cors.enabled` 或 `log.access.enabled` 时，承接相应开关的插件必须声明 `server.Layers.Port()`，并在 `Init` 贡献中间件。其他插件的贡献无法代替该角色。使用 `server.Middleware` 可同时完成声明和发布。`Replace` 默认继承原开关，移除后重新登记时用 `ActivatedBy` 明确指定开关。
+### 替换中间件
+
+HTTP 预设的 `cors.enabled` 和 `log.access.enabled` 默认开启。移除对应中间件时需要显式关闭开关或移除相应配置段。开关生效时，承接该角色的插件必须声明 `server.Layers.Port()` 并在 `Init` 贡献中间件。其他插件的贡献无法代替该角色。
+
+只改实现时使用 `ReplaceImplementation`。下面的实现仅在原 CORS 插件启用时创建，关闭 `cors.enabled` 或移除配置段后都会跳过。
+
+```go
+layer := server.Middleware(100, nil, func(plugin.Scope) gin.HandlerFunc {
+    return customCORS
+})
+if err := b.ReplaceImplementation("http.cors", layer.New); err != nil {
+    return err
+}
+```
+
+`ReplaceImplementation` 只使用传入的实例工厂，原定义继续决定配置、依赖、上下文、输出和入口类型。降级分支保留原工厂。新实例需要履行原契约。重复替换以最后一次为准。
+
+需要更改依赖或启用条件时用 `Replace(id, definition)`，它在原位置整体替换同 ID 定义，清除之前的工厂替换。新定义自行声明配置角色和上下文。例如 `plugin.Fixed("http.cors", layer).ActivatedBy("cors.enabled")` 会在开关关闭时仍然安装该层。需要自定义选择逻辑时使用 `plugin.Configured` 或 `Definition.Decide`。
 
 `boot.New` 已注册这些契约。手动装配时可用 `b.Section(builtin.DefaultConfigs(server.Layers)...)` 注册全部预设配置段，或用 `b.Section(corsplugin.ConfigSection(server.Layers), loggerplugin.HTTPConfigSection(server.Layers))` 只注册这两段。纯日志服务可使用 `loggerplugin.ConfigSection`，此时显式开启访问日志会得到配置错误。
 
@@ -141,7 +177,9 @@ if err := b.Use(plugin.Fixed("orders.header", layer)); err != nil {
 | 独立 Kafka 消费进程 | `{provider: kafka, consumer: {enabled: true, group_id: audit}}` | `broker.Consumers`、`base.App`、`records.Handler` |
 | 独立 Stream 消费进程 | `{provider: redis_stream, consumer: {enabled: true, group_id: audit}}` | `stream.Consumers`、`base.App`、`records.Handler` |
 
-发布和订阅可同时开启。标准预设还需启用对应消息插件的 `publisher_enabled` 或 `consumer_enabled`。分进程时两端使用同一 `kafka_topic` 或 `stream`。首次创建 Stream 消费组默认读取已有记录，可设置 `consumer.stream_start: "$"` 只读新记录。
+发布和订阅可同时开启。`httprecord` 负责 `enabled`，`httprecord-consumer` 独立负责远端 `consumer.enabled`。替换发布者时，即使新实现也登记了 Worker，仍然需要相应的订阅实现。标准预设还需启用对应消息插件的 `publisher_enabled` 或 `consumer_enabled`。分进程时两端使用同一 `kafka_topic` 或 `stream`。首次创建 Stream 消费组默认读取已有记录，可设置 `consumer.stream_start: "$"` 只读新记录。
+
+自定义后端通过 `httprecordplugin.Definitions(backend)` 注册，名称去除首尾空格并转为小写，`memory` 为内置名称。按需实现 `Backend.Publisher` 和 `Backend.Consumer`，签名均为 `func(httprecord.Config) (plugin.Spec, error)`。工厂在 `Build` 时校验当前启用的角色并返回计划，在 `Init` 时才连接外部资源。举例来说，仅发布时不会校验 Kafka 消费重试或 Stream 建组起点。禁用采集时忽略采集大小限制，配置文件仍检查未知字段与字段类型。见[自定义后端测试](plugin/builtin/httprecord/remote_test.go)。
 
 精简进程通过 `b.Section(httprecordplugin.ConfigSection)` 登记配置，再用 `b.Use(httprecordplugin.Definitions(kafkarecord.Backend())...)` 选择 Kafka，使用 Stream 时改传 `streamrecord.Backend()`。只用内存队列时调用 `Definitions()` 即可。纯消费进程无需发布器、Gin 或另一种消息客户端，见[独立进程测试](plugin/builtin/httprecord/remote_test.go)。自建 HTTP 清单通过 `httprecordplugin.HTTPConfigSection(server.Layers)` 绑定采集角色。[Gin 采集层](component/common/httprecord/ginrecord/middleware.go) 通过回调读取身份信息，标准预设传入 `token.SessionIdentity`，匿名应用可传 `nil`。
 
@@ -150,7 +188,7 @@ if err := b.Use(plugin.Fixed("orders.header", layer)); err != nil {
 标准预设为每个应用创建独立的日志、时区、脱敏服务和响应编码器。并存的应用应使用不同的监听地址和日志目录。应用时区通过 `base.Location` 获取，框架不修改 `time.Local`。
 
 - 在 `server.Wire` 返回值中设置 `server.Routing.Encoder`。独立 Gin 引擎可使用 `response.Middleware(enc)`。响应和访问记录均通过 `response.For(c)` 取得请求的编码器，默认使用 `response.DefaultEncoder{}`。
-- 用 `logger.Info(ctx, ...)` 等带上下文的方法写日志。绑定器通过 `plugin.Key[plugin.ContextBinder]` 发布。`Definition.Context` 声明可选绑定。`Replace` 时 `nil` 继承原绑定，非空列表覆盖，显式空切片清除直接绑定。运行时沿资源依赖传递绑定，同一能力只绑定一次。标准 HTTP 请求和声明日志依赖的任务继承实例上下文。自定义任务需要实例日志时声明 `base.Log.Port()`。`WithoutCtx` 系列使用独立组件的进程默认日志。
+- 用 `logger.Info(ctx, ...)` 等带上下文的方法写日志。绑定器通过 `plugin.Key[plugin.ContextBinder]` 发布。`Definition.Context` 声明可选绑定。`ReplaceImplementation` 保留原绑定，整体 `Replace` 使用新定义的绑定。运行时沿资源依赖传递绑定，同一能力只绑定一次。标准 HTTP 请求和声明日志依赖的任务继承实例上下文。自定义任务需要实例日志时声明 `base.Log.Port()`。`WithoutCtx` 系列使用独立组件的进程默认日志。
 - Gin 适配在 [ginlog](component/core/logger/ginlog) 和 [gintrace](component/core/traceid/gintrace) 中。Worker 可直接使用 `logger`、`traceid` 和按需选择的基础设施插件。
 
 自定义日志输出端实现 [logger.Sink](component/core/logger/sink.go)。以下写法将同一实例的业务日志和访问日志交给 `sink`，保留脱敏和链路标识。输出端需要并发安全，若由插件持有，须在释放回调里冲刷并关闭。
@@ -186,7 +224,19 @@ Outbox 采用至少一次投递。发送确认后若回写重试依然失败，�
 
 ## 诊断与指标
 
-`app.Options.Observer` 可接收阶段、状态、耗时和错误。`r.Snapshot()` 提供就绪状态、阶段历史、在途数、任务数、未退出的依赖链、观察事件丢弃数和组件统计。`TaskDetails` 记录每个任务的名称、状态、起止时间和失败原因。`History` 记录钩子的开始时间、耗时及错误分类。`Outcome` 区分已返回、尚未开始、执行中被中断和等待超时。`Recovered` 标出已由 `Stop` 和任务退出证实解除的 `Drain` 占用，保留最初的失败记录。`Resources` 区分已释放、释放失败、仍受保护等状态。`Blockers` 记录阻塞源、阶段、原因和资源路径。`Shutdown` 记录总耗时、剩余预算和各阶段起止时间、截止点与剩余预算。通过 `errors.AsType[*app.PanicError](err)` 可读取 panic 栈。观察者不应永久阻塞。
+通过 `r.Plan().Steps` 可以追溯插件的选择过程。计划只含标识和能力名等装配信息，不包含配置值或工厂。
+
+| 字段 | 解释 |
+|---|---|
+| `ActivationKeys`、`ActivatedBy` | 声明可承接的配置角色、本次实际满足的角色。插件可独立启用，后者允许为空 |
+| `RunIfAvailable`、`MatchedBy` | 条件入口的候选能力、本次实际可用的所有候选能力。用 `Providers` 或 `Contributors` 查询提供者。条件本身不增加资源依赖 |
+| `OnDemand`、`RequestedBy` | 是否为按需适配器、直接请求该适配器的插件 ID。对多层适配器可逐层追溯 |
+
+`app.Options.Observer` 可接收阶段、状态、耗时和错误。观察者不应永久阻塞。`r.Snapshot()` 提供就绪状态、阶段历史、在途数、任务数、观察事件丢弃数和组件统计。`TaskDetails` 记录每个任务的名称、状态、起止时间和失败原因。通过 `errors.AsType[*app.PanicError](err)` 可读取 panic 栈。
+
+`History` 记录钩子的开始时间、耗时、结果和错误分类。钩子执行中被中断时保留原阶段的 `interrupted` 记录。钩子随后返回时追加 `<阶段>.late`，结果为 `returned_late`，耗时从原钩子开始计算。例如 `drain.late` 只返回占用，且后续 `Stop` 成功、任务和在途业务均已退出时，`Recovered` 标记在这条占用记录上，原始超时仍然保留。应用结束后才返回的结果只补充快照历史，不再发送观察事件，也不会改变退出结果或解除资源保护。
+
+`Resources` 区分已释放、释放失败、仍受保护等状态。`Blockers` 记录阻塞源、阶段、原因和资源路径。停机时，探针、未返回的钩子、任务和在途业务共用停止截止点。某项超时后，运行时继续检查其余项，分别记录未完成的条件。`Busy` 按受保护的插件计数。`Shutdown` 记录总耗时、剩余预算和各阶段起止时间、截止点与剩余预算。
 
 ### 健康检查和业务准入
 
@@ -212,7 +262,7 @@ opts := app.Options{
 
 `Snapshot.Ready` 表示就绪，`Admitting` 表示当前接受新业务。暂停期间 HTTP 返回 503，托管消费者和轮询任务等待恢复，已开始的工作继续执行。`Snapshot.Health` 记录检查时间、最近状态变化和上次成功时间。每个节点最多运行一个探针，超时后等待其实际退出再开始下一次探测。停机截止时仍未退出的探针会保护资源。任何策略下的 `plugin.ErrBusy` 都触发保护和停机。
 
-探针返回 `plugin.ErrBusy` 时，同步记录不健康状态和资源保护原因。即使探针超时后才报告占用，快照也会保留 `RESOURCE_BUSY` 和最近一次成功时间，`plugin_healthy` 为 0。
+探针返回 `plugin.ErrBusy` 时，同步记录不健康状态和资源保护原因。即使超时后才返回占用，或同时返回 `context.DeadlineExceeded`，资源保护原因和健康码仍为 `RESOURCE_BUSY`。可对 `HealthStatus.Err` 使用 `errors.Is` 检查组合错误。探针未在停机的 `stop.health` 截止前退出时，快照保留上次成功时间，`plugin_healthy` 降为 0。迟到的成功结果只能结束运行标记，不能解除资源保护。
 
 ### Prometheus 指标
 
@@ -221,6 +271,8 @@ opts := app.Options{
 | 指标 | 统计口径 |
 | --- | --- |
 | `app_ready`、`app_degraded`、`app_admitting`、`plugin_healthy` | 应用是否就绪、降级、接收业务和各节点最近探测结果 |
+| `plugin_probe_running`、`plugin_probe_unfinished` | 当前是否有未返回的探针、是否曾超过停机等待时限。后者在本次运行中保持 |
+| `plugin_probe_timeouts_total` | 按探测轮次累计超时。同一轮等待超时、停机超时和迟到的超时错误只计一次 |
 | `plugin_health_changed_timestamp_seconds`、`plugin_last_healthy_timestamp_seconds` | 最近健康状态变化与上次成功时间，尚无记录时省略 |
 | `plugin_resource_state` | 各节点当前资源状态 |
 | `shutdown_duration_seconds`、`shutdown_remaining_seconds` | 停机总耗时和剩余预算 |

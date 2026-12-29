@@ -14,8 +14,8 @@ func Definition() plugin.Definition {
 		if !c.EnabledOrDefault() {
 			return plugin.Disabled(SectionKey + ".enabled=false")
 		}
+		// 诊断监听由宿主管理，不能替代业务入口。
 		return plugin.Spec{
-			Entry:   plugin.Listener,
 			Enabled: true,
 			New:     func() plugin.Unit { return &unit{cfg: c.ToConfig()} },
 		}

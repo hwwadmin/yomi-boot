@@ -69,10 +69,10 @@ func TestRoleSwitchesIgnoreRegistrationHistory(t *testing.T) {
 							spec.Provides = []plugin.Port{plugin.Define[int](tc.outputs[0].Name()).Port()}
 						}
 					}
-					d := plugin.Fixed(id, spec)
+					d := plugin.Fixed(id, spec).ActivatedBy(tc.key)
 					if mode == "blank-readded" {
 						must(b.Remove(id))
-						must(b.Use(d.ActivatedBy(tc.key)))
+						must(b.Use(d))
 					} else {
 						must(b.Replace(id, d))
 					}
@@ -126,12 +126,12 @@ log:
 				if err != nil {
 					t.Fatal(err)
 				}
-				impl := plugin.Fixed(role.id, plugin.Spec{Enabled: true, Provides: tc.outputs, New: func() plugin.Unit { panic("dry run") }})
+				impl := plugin.Fixed(role.id, plugin.Spec{Enabled: true, Provides: tc.outputs, New: func() plugin.Unit { panic("dry run") }}).ActivatedBy(role.key)
 				if tc.readd {
 					if err := b.Remove(role.id); err != nil {
 						t.Fatal(err)
 					}
-					err = b.Use(impl.ActivatedBy(role.key))
+					err = b.Use(impl)
 				} else {
 					err = b.Replace(role.id, impl)
 				}

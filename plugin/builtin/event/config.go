@@ -128,11 +128,19 @@ func (c BootConfig) replayGuard() []plugin.Port {
 // ConfigSection 返回 event 配置段
 func ConfigSection() config.Section {
 	return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
-		return []plugin.Role{
-			{Switch: "publisher_enabled", Provides: []plugin.Port{events.Publisher.Port()}},
-			{Switch: "receiver_enabled", Provides: []plugin.Port{events.Receiver.Port()}},
-			{Switch: "outbox_dispatch_enabled", Entry: plugin.Worker},
-			{Switch: "inbox_scheduler_enabled", Entry: plugin.Worker, SkipIfMissing: c.replayGuard()},
+		var roles []plugin.Role
+		if c.PublisherEnabled {
+			roles = append(roles, plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{events.Publisher.Port()}})
 		}
+		if c.ReceiverEnabled {
+			roles = append(roles, plugin.Role{Switch: "receiver_enabled", Provides: []plugin.Port{events.Receiver.Port()}})
+		}
+		if c.OutboxDispatchEnabled {
+			roles = append(roles, plugin.Role{Switch: "outbox_dispatch_enabled", Entry: plugin.Worker})
+		}
+		if c.InboxSchedulerEnabled {
+			roles = append(roles, plugin.Role{Switch: "inbox_scheduler_enabled", Entry: plugin.Worker, SkipIfMissing: c.replayGuard()})
+		}
+		return roles
 	})
 }

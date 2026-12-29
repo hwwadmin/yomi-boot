@@ -43,5 +43,10 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 ratelimit 配置段
 func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Provides: []plugin.Port{ratelimit.Limit.Port(), ratelimit.Enforced.Port()}})
+	return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
+		if !c.EnabledOrDefault() {
+			return nil
+		}
+		return []plugin.Role{{Switch: "enabled", Provides: []plugin.Port{ratelimit.Limit.Port(), ratelimit.Enforced.Port()}}}
+	})
 }

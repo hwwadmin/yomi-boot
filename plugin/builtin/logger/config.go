@@ -93,17 +93,22 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 只注册日志配置。HTTP 应用使用 HTTPConfigSection 绑定访问日志层。
 func ConfigSection() config.Section {
-	return config.NewSection(SectionKey, new(BootConfig), func(c *BootConfig, cfg *config.Config) error {
-		if cfg.ExplicitlyEnabled(SectionKey + ".access.enabled") {
+	return config.NewSection(SectionKey, new(BootConfig), func(c *BootConfig, _ *config.Config) error {
+		if config.BoolOr(c.Access.Enabled, false) {
 			return errors.New("log.access.enabled 需要通过 HTTPConfigSection 注册访问日志中间件契约")
 		}
 		return c.Validate()
 	})
 }
 
-// HTTPConfigSection 要求显式开启访问日志的插件向指定集合贡献中间件。
+// HTTPConfigSection 要求开启访问日志的插件向指定集合贡献中间件。
 func HTTPConfigSection[T any](layers plugin.Group[T]) func() config.Section {
 	return func() config.Section {
-		return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "access.enabled", Provides: []plugin.Port{layers.Port()}})
+		return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
+			if !c.ToConfig().Access.EnabledOrDefault() {
+				return nil
+			}
+			return []plugin.Role{{Switch: "access.enabled", Provides: []plugin.Port{layers.Port()}}}
+		})
 	}
 }

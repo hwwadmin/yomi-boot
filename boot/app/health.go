@@ -23,6 +23,30 @@ type HealthStatus struct {
 	Healthy                             bool
 	ErrorCode                           string
 	Err                                 error
+	ProbeRunning                        bool // 当前探针尚未返回
+	ProbeUnfinished                     bool // 曾未能在 stop.health 截止前退出，迟到的结果不能解除保护
+	ProbeTimeouts                       uint64
+}
+
+type healthState struct {
+	HealthStatus
+	countedTimeout bool // 同一轮的等待超时、停机超时和迟到结果只计一次
+}
+
+func (h *healthState) record(err error) {
+	now := time.Now()
+	if h.CheckedAt.IsZero() || h.Healthy != (err == nil) {
+		h.ChangedAt = now
+	}
+	h.Healthy, h.CheckedAt = err == nil, now
+	h.Err, h.ErrorCode = err, errorCode(err)
+	if h.Healthy {
+		h.LastHealthyAt = now
+	}
+	if !h.countedTimeout && errors.Is(err, context.DeadlineExceeded) {
+		h.ProbeTimeouts++
+		h.countedTimeout = true
+	}
 }
 
 func (b *Builder) validateHealth(selected map[string]*entry) error {
@@ -72,12 +96,22 @@ func (r *Runtime) startMonitors(ctx context.Context) error {
 // 每个节点最多有一个未退出探针。超时可以先报告，清理与下次探测必须等实际返回。
 func (r *Runtime) monitor(n *node, probe plugin.HealthChecker, policy HealthPolicy, first chan<- error) {
 	defer close(n.monitorDone)
-	for n.intake.Err() == nil {
+	for {
+		r.mu.Lock()
+		if n.intake.Err() != nil {
+			r.mu.Unlock()
+			return
+		}
+		n.health.Policy = policy
+		n.health.ProbeRunning = true
+		n.health.countedTimeout = false
+		r.mu.Unlock()
+
 		ctx, cancel := context.WithTimeout(n.intake, r.opts.HealthTimeout)
 		result := make(chan error, 1)
 		go func() { result <- protect(func() error { return probe.Health(ctx) }) }()
 		var err error
-		var timedOut bool
+		var pending bool
 		select {
 		case err = <-result:
 			if ctx.Err() != nil && !errors.Is(err, ErrBusy) {
@@ -85,10 +119,10 @@ func (r *Runtime) monitor(n *node, probe plugin.HealthChecker, policy HealthPoli
 			}
 		case <-ctx.Done():
 			err = ctx.Err()
-			timedOut = true
+			pending = true
 		}
 		cancel()
-		r.reportHealth(n, policy, err)
+		r.reportHealth(n, err, pending)
 		if first != nil {
 			var failure error
 			if err != nil && policy == Critical {
@@ -97,12 +131,16 @@ func (r *Runtime) monitor(n *node, probe plugin.HealthChecker, policy HealthPoli
 			first <- failure
 			first = nil
 		}
-		if timedOut {
+		if pending {
 			// 探针可能在超时或停机之后才报告仍占用依赖，不能将其降为普通超时。
-			if late := <-result; errors.Is(late, ErrBusy) {
-				r.reportHealth(n, policy, late)
+			late := <-result
+			if errors.Is(late, ErrBusy) {
+				r.reportHealth(n, late, false)
 				return
 			}
+			r.mu.Lock()
+			n.health.ProbeRunning = false
+			r.mu.Unlock()
 		}
 		interval := r.opts.HealthInterval
 		if interval == 0 {
@@ -125,35 +163,26 @@ func (r *Runtime) monitor(n *node, probe plugin.HealthChecker, policy HealthPoli
 	}
 }
 
-func (r *Runtime) reportHealth(n *node, policy HealthPolicy, err error) {
+func (r *Runtime) reportHealth(n *node, err error, pending bool) {
 	busy := errors.Is(err, ErrBusy)
-	now := time.Now()
-	h := HealthStatus{Policy: policy, CheckedAt: now, Healthy: err == nil, ErrorCode: errorCode(err), Err: err}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	n.health.ProbeRunning = pending
 	// 停机时忽略普通取消，但仍保留超时后才返回的资源占用。
 	if !busy && r.state != Checking && r.state != Running {
 		return
 	}
-	h.ChangedAt = n.health.ChangedAt
-	h.LastHealthyAt = n.health.LastHealthyAt
-	if h.ChangedAt.IsZero() || h.Healthy != n.health.Healthy {
-		h.ChangedAt = now
-	}
-	if h.Healthy {
-		h.LastHealthyAt = now
-	}
-	n.health = h
+	n.health.record(err)
 	if busy {
 		r.requestStop(r.blockLocked(n, "health", err))
 		return
 	}
-	if policy != Critical || !r.opts.PauseOnCriticalFailure {
+	if n.health.Policy != Critical || !r.opts.PauseOnCriticalFailure {
 		return
 	}
 	blocked := false
 	for _, other := range r.nodes {
-		if other.health.Policy == Critical && !other.health.Healthy {
+		if other.health.Policy == Critical && !other.health.CheckedAt.IsZero() && !other.health.Healthy {
 			blocked = true
 			break
 		}

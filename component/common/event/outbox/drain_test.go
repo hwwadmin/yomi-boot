@@ -40,7 +40,7 @@ func TestOutboxDrainUsesApplicationDeadline(t *testing.T) {
 		p := &Processor{worker: w}
 		u := &drainUnit{Resource: &plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}, processor: p}
 		b := app.New(app.Options{ShutdownTimeout: 30 * time.Second})
-		if err = b.Use(plugin.Fixed("outbox", plugin.Spec{Enabled: true, New: func() plugin.Unit { return u }})); err != nil {
+		if err = b.Use(plugin.Fixed("outbox", plugin.Spec{Enabled: true, Entry: plugin.Worker, New: func() plugin.Unit { return u }})); err != nil {
 			t.Fatal(err)
 		}
 		r, err := b.Build(t.Context())

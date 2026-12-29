@@ -98,11 +98,6 @@ func TestConfigValidateBranches(t *testing.T) {
 		{name: "请求体上限为 0", cfg: Config{MaxRequestBodySize: intPtr(0)}},
 		{name: "响应体上限为负", cfg: Config{MaxResponseBodySize: intPtr(-1)}},
 		{name: "响应体上限为 0", cfg: Config{MaxResponseBodySize: intPtr(0)}},
-		{name: "provider 不支持", cfg: Config{Provider: "nsq"}},
-		{name: "memory 关闭消费", cfg: Config{Provider: ProviderMemory, Consumer: ConsumerConfig{Enabled: boolPtr(false)}}},
-		{name: "max_retry 为负", cfg: Config{Consumer: ConsumerConfig{MaxRetry: intPtr(-1)}}},
-		{name: "queue_size 为负", cfg: Config{Memory: MemoryConfig{QueueSize: -1}}},
-		{name: "workers 为负", cfg: Config{Memory: MemoryConfig{Workers: -1}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,5 +105,13 @@ func TestConfigValidateBranches(t *testing.T) {
 				t.Fatalf("%s 应返回错误", tc.name)
 			}
 		})
+	}
+}
+
+func TestMemoryConfigValidate(t *testing.T) {
+	for _, cfg := range []MemoryConfig{{QueueSize: -1}, {Workers: -1}} {
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("invalid memory config: %+v", cfg)
+		}
 	}
 }

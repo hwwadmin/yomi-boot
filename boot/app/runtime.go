@@ -60,10 +60,11 @@ type Blocker struct {
 type PhaseOutcome string
 
 const (
-	HookReturned    PhaseOutcome = "returned"
-	HookInterrupted PhaseOutcome = "interrupted"
-	HookNotStarted  PhaseOutcome = "not_started"
-	WaitTimeout     PhaseOutcome = "wait_timeout"
+	HookReturned     PhaseOutcome = "returned"
+	HookReturnedLate PhaseOutcome = "returned_late"
+	HookInterrupted  PhaseOutcome = "interrupted"
+	HookNotStarted   PhaseOutcome = "not_started"
+	WaitTimeout      PhaseOutcome = "wait_timeout"
 )
 
 type Snapshot struct {
@@ -126,7 +127,7 @@ type node struct {
 	tasks       int
 	joined      chan struct{}
 	taskDetails []*TaskStatus
-	health      HealthStatus
+	health      healthState
 }
 
 func newRuntime(o Options, g graph) *Runtime {
@@ -173,9 +174,9 @@ func (r *Runtime) Snapshot() Snapshot {
 		Err:           r.result,
 	}
 	for _, n := range r.nodes {
-		if !n.health.CheckedAt.IsZero() {
-			s.Health[n.id] = n.health
-			if !n.health.Healthy && n.health.Policy != Informational {
+		if n.health.ProbeRunning || !n.health.CheckedAt.IsZero() {
+			s.Health[n.id] = n.health.HealthStatus
+			if !n.health.CheckedAt.IsZero() && !n.health.Healthy && n.health.Policy != Informational {
 				s.Degraded = true
 				s.Ready = false
 			}
@@ -239,6 +240,10 @@ func (r *Runtime) finish() {
 	if r.result != nil {
 		r.state = Failed
 	}
+	if r.events != nil {
+		close(r.events)
+		r.events = nil
+	}
 	close(r.done)
 }
 
@@ -253,18 +258,23 @@ func (r *Runtime) Run(ctx context.Context) error {
 		r.mu.Unlock()
 		return nil
 	}
+	// Build 允许检查纯资源计划，执行前先拒绝缺少业务入口的应用。
+	if !r.opts.AllowNoEntry && !slices.ContainsFunc(r.nodes, func(n *node) bool { return n.spec.Entry != "" }) {
+		r.requestStop(fmt.Errorf("%w: no listener or worker registered", ErrConfig))
+		r.mu.Unlock()
+		return r.result
+	}
 	start, cancel := context.WithTimeout(r.meter.Bind(ctx), r.opts.StartupTimeout)
 	r.cancelStart = cancel
 	r.state = Initializing
+	if r.opts.Observer != nil {
+		r.events = make(chan Event, 64)
+		go r.observe(r.events)
+	}
 	r.mu.Unlock()
 	defer cancel()
 	stopSignal := context.AfterFunc(ctx, func() { r.RequestStop(nil) })
 	defer stopSignal()
-	if r.opts.Observer != nil {
-		r.events = make(chan Event, 64)
-		go r.observe()
-		defer close(r.events)
-	}
 
 	err := r.start(start)
 	cancel()
@@ -282,8 +292,8 @@ func (r *Runtime) Run(ctx context.Context) error {
 	return r.result
 }
 
-func (r *Runtime) observe() {
-	for event := range r.events {
+func (r *Runtime) observe(events <-chan Event) {
+	for event := range events {
 		_ = protect(func() error { r.opts.Observer(event); return nil })
 	}
 }
@@ -332,14 +342,11 @@ func (r *Runtime) start(ctx context.Context) error {
 	if err := r.advance(ctx, Starting); err != nil {
 		return err
 	}
-	count := 0
 	for _, n := range r.nodes {
 		if starter, ok := n.unit.(plugin.Starter); ok {
-			registered, err := r.startTasks(ctx, n, starter)
-			if err != nil {
+			if err := r.startTasks(ctx, n, starter); err != nil {
 				return err
 			}
-			count += registered
 		}
 	}
 	if err := r.advance(ctx, Checking); err != nil {
@@ -351,9 +358,6 @@ func (r *Runtime) start(ctx context.Context) error {
 				return err
 			}
 		}
-	}
-	if count == 0 {
-		return fmt.Errorf("%w: no listener or worker registered", ErrConfig)
 	}
 	if err := r.startMonitors(ctx); err != nil {
 		return err
@@ -378,13 +382,12 @@ func (r *Runtime) advance(ctx context.Context, state State) error {
 }
 
 // call 不在超时时并发调用同一实例的下一个钩子。pending 由关闭路径继续观察。
-func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() error) (err error) {
+func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() error) error {
 	t := time.Now()
-	outcome := HookReturned
 	r.mu.Lock()
 	n.phase = phase
 	r.mu.Unlock()
-	defer func() {
+	finish := func(outcome PhaseOutcome, err error) error {
 		if err != nil {
 			code := ErrPhase
 			if errors.Is(err, ErrContract) {
@@ -393,20 +396,32 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 			err = &LifecycleError{code, phase, n.id, err}
 		}
 		r.record(n, phase, t, outcome, err)
-	}()
-	if err = ctx.Err(); err != nil {
-		outcome = HookNotStarted
 		return err
 	}
-	done := make(chan error, 1)
-	go func() { done <- protect(fn) }()
+	if err := ctx.Err(); err != nil {
+		return finish(HookNotStarted, err)
+	}
+	// 正常返回用无缓冲通道交接。中断时先写入原始事件，再让钩子自行补记结果。
+	// 迟到的结果无需额外的等待协程，即使 Run 已结束也能完成记录。
+	done := make(chan error)
+	interrupted := make(chan *pendingHook, 1)
+	go func() {
+		err := protect(fn)
+		select {
+		case done <- err:
+		case p := <-interrupted:
+			r.record(n, phase+".late", t, HookReturnedLate, err)
+			p.result <- err
+		}
+	}()
 	select {
-	case err = <-done:
-		return err
+	case err := <-done:
+		return finish(HookReturned, err)
 	case <-ctx.Done():
-		outcome = HookInterrupted
-		n.lifecycle.pending = &pendingHook{phase: phase, result: done}
-		return ctx.Err()
+		err := finish(HookInterrupted, ctx.Err())
+		n.lifecycle.pending = &pendingHook{phase: phase, result: make(chan error, 1)}
+		interrupted <- n.lifecycle.pending
+		return err
 	}
 }
 
@@ -415,9 +430,11 @@ func (r *Runtime) record(n *node, phase string, started time.Time, outcome Phase
 	code := errorCode(err)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	n.phase = phase + ".done"
-	if err != nil {
-		n.phase = phase + ".failed"
+	if outcome != HookReturnedLate {
+		n.phase = phase + ".done"
+		if err != nil {
+			n.phase = phase + ".failed"
+		}
 	}
 	r.history = append(r.history, PhaseResult{Outcome: outcome, StartedAt: started, ErrorCode: code, PluginID: n.id, Phase: phase, Duration: duration, Failed: err != nil})
 	if r.events != nil {

@@ -69,7 +69,7 @@ func TestMemoryConsumerRoundTripAndDrain(t *testing.T) {
 			return accesslog.HandleOK()
 		}, nil
 	}, nil))
-	if err := b.Use(handler, plugin.Fixed("producer", plugin.Spec{Enabled: true, Requires: []plugin.Port{records.Service.Port()}, New: func() plugin.Unit { return p }})); err != nil {
+	if err := b.Use(handler, plugin.Fixed("producer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{records.Service.Port()}, New: func() plugin.Unit { return p }})); err != nil {
 		t.Fatal(err)
 	}
 	r, err := b.Build(t.Context())
@@ -137,15 +137,19 @@ func TestMemoryConsumerWaitsForReadiness(t *testing.T) {
 			return nil
 		}}
 	}})
-	if err := b.Use(send, sink); err != nil {
+	cause := errors.New("listener start failed")
+	listener := plugin.Job("entry", nil, func(plugin.Scope) plugin.StartFunc {
+		return func(context.Context, plugin.Tasks) error { return cause }
+	})
+	if err := b.Use(send, sink, listener); err != nil {
 		t.Fatal(err)
 	}
 	r, err := b.Build(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 没有入口，启动检查之后必须回滚。已入队记录全部记作丢弃。
-	if err = r.Run(t.Context()); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "discarded 1") || len(called) != 0 || r.Snapshot().Components.RecordDiscarded != 1 {
+	// 队列已启动，但业务入口启动失败。放行前的记录必须计作丢弃。
+	if err = r.Run(t.Context()); !errors.Is(err, cause) || !strings.Contains(err.Error(), "discarded 1") || len(called) != 0 || r.Snapshot().Components.RecordDiscarded != 1 {
 		t.Fatalf("calls=%d err=%v", len(called), err)
 	}
 }

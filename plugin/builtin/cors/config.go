@@ -47,6 +47,11 @@ func (c BootConfig) Validate() error {
 // ConfigSection 将 CORS 开关绑定到 HTTP 预设的中间件集合。
 func ConfigSection[T any](layers plugin.Group[T]) func() config.Section {
 	return func() config.Section {
-		return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Provides: []plugin.Port{layers.Port()}})
+		return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
+			if !c.EnabledOrDefault() {
+				return nil
+			}
+			return []plugin.Role{{Switch: "enabled", Provides: []plugin.Port{layers.Port()}}}
+		})
 	}
 }

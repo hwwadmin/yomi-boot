@@ -102,7 +102,7 @@ func TestRecordConsumerStartsAtOldestUnlessExplicitlyLatest(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	if err := (httprecord.Config{Provider: httprecord.ProviderRedisStream, Consumer: httprecord.ConsumerConfig{StreamStart: "invalid"}}).Validate(); err == nil {
+	if _, err := httprecord.StreamStart("invalid"); err == nil {
 		t.Fatal("非法起点应在启动前拒绝")
 	}
 }

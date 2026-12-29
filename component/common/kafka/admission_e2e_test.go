@@ -55,7 +55,7 @@ func TestManagedKafkaPauseBeforeRetry(t *testing.T) {
 		return kafka.ConsumeOK
 	}}
 	b := app.New(app.Options{HealthPolicies: map[string]app.HealthPolicy{"dep": app.Critical}, HealthInterval: 10 * time.Millisecond, PauseOnCriticalFailure: true})
-	if err := b.Use(plugin.Fixed("dep", plugin.Spec{Enabled: true, New: func() plugin.Unit { return dep }}), plugin.Fixed("consumer", plugin.Spec{Enabled: true, New: func() plugin.Unit { return consumer }})); err != nil {
+	if err := b.Use(plugin.Fixed("dep", plugin.Spec{Enabled: true, New: func() plugin.Unit { return dep }}), plugin.Fixed("consumer", plugin.Spec{Enabled: true, Entry: plugin.Worker, New: func() plugin.Unit { return consumer }})); err != nil {
 		t.Fatal(err)
 	}
 	var err error

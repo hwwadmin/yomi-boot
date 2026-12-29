@@ -6,12 +6,11 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 )
 
-// Role 描述开启开关后，承接该角色的同一个插件需要提供的能力和入口。
+// Role 是当前配置要求的角色，承接它的同一个插件必须满足所有输出和入口约束。
 type Role struct {
 	Switch        string // 相对于配置段的布尔路径
 	Provides      []Port
 	Entry         EntryKind
-	DefaultOn     bool   // 未配置开关时是否要求该角色。
 	SkipIfMissing []Port // 仅允许已声明入口在这些候选能力全部缺席时被裁剪。
 }
 
@@ -42,31 +41,28 @@ func (r Role) SatisfiedBy(spec Spec, selected bool) bool {
 
 type settings[T any] struct {
 	*config.TypedSection[T]
-	roles func() []Role
+	roles func(T) []Role
 }
 
-// Settings 注册配置值、校验器和角色。即使清单裁剪了插件，仍能按配置检查角色。
-func Settings[T interface{ Validate() error }](key string, roles ...Role) config.Section {
-	fixed := cloneRoles(roles)
-	return SettingsFor(key, func(T) []Role { return fixed })
+// Settings 使用默认的 enabled 开关。显式开启时必须有对应的活动插件。
+func Settings[T interface{ Validate() error }](key string) config.Section {
+	return SettingsFor[T](key, nil)
 }
 
-// SettingsFor 根据本次已校验的配置确定角色。回调只读配置，不访问运行期资源。
+// SettingsFor 使用类型化配置决定需要哪些角色。回调只返回当前生效的角色。
 func SettingsFor[T interface{ Validate() error }](key string, roles func(T) []Role) config.Section {
-	target := new(T)
-	section := config.NewSection(key, target, func(c *T, _ *config.Config) error { return (*c).Validate() })
-	return &settings[T]{section, func() []Role { return roles(*target) }}
+	section := config.NewSection(key, new(T), func(c *T, _ *config.Config) error { return (*c).Validate() })
+	return &settings[T]{TypedSection: section, roles: roles}
 }
 
-func (s *settings[T]) Roles() []Role { return cloneRoles(s.roles()) }
-
-func cloneRoles(roles []Role) []Role {
-	out := slices.Clone(roles)
-	for i := range out {
-		out[i].Provides = slices.Clone(out[i].Provides)
-		out[i].SkipIfMissing = slices.Clone(out[i].SkipIfMissing)
+func (s *settings[T]) Roles(cfg *config.Config) []Role {
+	if s.roles != nil {
+		return s.roles(*config.MustSection[T](cfg, s.Key()))
 	}
-	return out
+	if cfg.ExplicitlyEnabled(s.Key() + ".enabled") {
+		return []Role{{Switch: "enabled"}}
+	}
+	return nil
 }
 
 // Configured 将单段配置映射为一次装配决定，后续阶段只捕获本次不可变配置。
@@ -76,7 +72,7 @@ func Configured[T any](id, section string, selectSpec func(*T) Spec) Definition 
 	}}
 }
 
-// ActivatedBy 使用完整配置路径指定显式启用键。共享段的派生插件可传空，表示不拥有开关。
+// ActivatedBy 声明本定义可承接的配置角色，不改变 Decide 的启用条件。传空清除声明。
 func (d Definition) ActivatedBy(keys ...string) Definition {
 	d.ActivationKeys = append([]string{}, keys...)
 	return d

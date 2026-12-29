@@ -39,5 +39,5 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 pprof 配置段
 func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Entry: plugin.Listener})
+	return plugin.Settings[BootConfig](SectionKey)
 }

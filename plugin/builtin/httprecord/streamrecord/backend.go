@@ -21,25 +21,25 @@ func Backend() httprecordplugin.Backend {
 	return httprecordplugin.Backend{Provider: httprecord.ProviderRedisStream, Publisher: publisher, Consumer: consumer}
 }
 
-func publisher(cfg httprecord.Config) plugin.Spec {
+func publisher(cfg httprecord.Config) (plugin.Spec, error) {
 	return plugin.Value(records.Service, []plugin.Port{stream.Publish.Port()}, func(_ context.Context, s plugin.Scope) (accesslog.Service, error) {
 		return streamadapter.NewRedisStreamHttpRecordService(plugin.MustGet(s, stream.Publish), cfg.StreamOrDefault()), nil
-	}, nil)
+	}, nil), nil
 }
 
-func consumer(cfg httprecord.Config) plugin.Spec {
+func consumer(cfg httprecord.Config) (plugin.Spec, error) {
+	start, err := httprecord.StreamStart(cfg.Consumer.StreamStart)
+	if err != nil {
+		return plugin.Spec{}, err
+	}
 	return httprecordplugin.Subscriber(stream.Consumers, cfg.Consumer, func(sub redisstream.Subscriptions, s httprecordplugin.Subscription) plugin.StartFunc {
 		name := redisConsumerName(s.AppName)
 		return func(ctx context.Context, g plugin.Tasks) error {
-			start, err := httprecord.StreamStart(cfg.Consumer.StreamStart)
-			if err != nil {
-				return err
-			}
 			return sub.Subscribe(ctx, g, streamadapter.RedisStreamConsumerID, redisstream.GroupConfig{
 				Stream: cfg.StreamOrDefault(), Group: s.Group, Consumer: name, Start: start,
 			}, streamadapter.RedisStreamHandler(s.Handler))
 		}
-	})
+	}), nil
 }
 
 // redisConsumerName 生成同组内唯一的消费者名：应用名-主机名-进程号
