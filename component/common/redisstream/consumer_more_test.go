@@ -5,6 +5,7 @@ package redisstream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -218,6 +219,7 @@ func TestClaimPending_ContinuesAfterEmptyPage(t *testing.T) {
 	c, _, cleanup := newTestConsumer(t)
 	defer cleanup()
 
+	seedPendingMessage(t, c, "200-1", "late")
 	script := &scriptedAutoClaim{
 		pages: []autoClaimPage{
 			{next: "200-0"},
@@ -290,26 +292,29 @@ func TestFinalizeHandleResult(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 	entry := Entry{Stream: "s", ID: "1-1", Values: map[string]string{PayloadField: "v"}}
-	_ = client
+	seedPendingMessage(t, c, entry.ID, "v")
 
-	shouldAck, err := c.finalizeHandleResult(ctx, entry, HandleAck)
+	shouldAck, err := c.finalizeHandleResult(ctx, entry, HandleAck, 1)
 	if err != nil || !shouldAck {
 		t.Fatalf("HandleAck 应纳入确认: %v %v", shouldAck, err)
 	}
 
-	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleRetry)
+	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleRetry, 1)
 	if err != nil || shouldAck {
 		t.Fatalf("HandleRetry 应保留 PEL: %v %v", shouldAck, err)
 	}
 
-	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleResult(99))
+	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleResult(99), 1)
 	if err != nil || shouldAck {
 		t.Fatalf("未知结果应按 Retry 保留 PEL: %v %v", shouldAck, err)
 	}
 
-	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleDead)
-	if err != nil || !shouldAck {
-		t.Fatalf("HandleDead 应写入死信并确认: %v %v", shouldAck, err)
+	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleDead, 1)
+	if err != nil || shouldAck {
+		t.Fatalf("HandleDead 不应再次批量确认: %v %v", shouldAck, err)
+	}
+	if pending, err := client.XPending(ctx, "s", "g").Result(); err != nil || pending.Count != 0 {
+		t.Fatalf("死信转存后应立即确认: %+v %v", pending, err)
 	}
 	if n := streamLen(t, client, "s_dead"); n != 1 {
 		t.Fatalf("死信 stream 应有 1 条消息，实际 %d", n)
@@ -317,7 +322,7 @@ func TestFinalizeHandleResult(t *testing.T) {
 
 	// 服务不可用时 HandleDead 写入失败：保留 PEL 且不报错
 	_ = client.Close()
-	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleDead)
+	shouldAck, err = c.finalizeHandleResult(ctx, entry, HandleDead, 1)
 	if err != nil || shouldAck {
 		t.Fatalf("死信写入失败应保留 PEL: %v %v", shouldAck, err)
 	}
@@ -330,14 +335,14 @@ func TestAckWithRetry_Branches(t *testing.T) {
 	ctx := context.Background()
 
 	// 未创建消费组时 XACK 返回 NOGROUP → 不可恢复 → 立即放弃返回 nil
-	if err := c.ackWithRetry(ctx, "1-1"); err != nil {
+	if err := c.ackWithRetry(ctx, delivery{id: "1-1", attempt: 1}); err != nil {
 		t.Fatalf("NOGROUP 应立即放弃返回 nil: %v", err)
 	}
 
 	// 上下文取消应原样返回
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := c.ackWithRetry(canceled, "1-1"); !errors.Is(err, context.Canceled) {
+	if err := c.ackWithRetry(canceled, delivery{id: "1-1", attempt: 1}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("已取消上下文应返回 Canceled，实际 %v", err)
 	}
 
@@ -345,7 +350,7 @@ func TestAckWithRetry_Branches(t *testing.T) {
 	c.client = unreachableRedis()
 	defer func() { _ = c.client.Close() }()
 	start := time.Now()
-	if err := c.ackWithRetry(ctx, "1-1"); err != nil {
+	if err := c.ackWithRetry(ctx, delivery{id: "1-1", attempt: 1}); err != nil {
 		t.Fatalf("重试耗尽应返回 nil: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed < ackRetryInitialDelay {
@@ -720,7 +725,126 @@ func TestMoveToDead_FailsWhenRedisDown(t *testing.T) {
 		runtime: RuntimeConfig{DefaultMaxLen: 10},
 		cfg:     resolvedGroupConfig{deadStreamKey: "s_dead", logicalStream: "s"},
 	}
-	if err := c.moveToDead(ctx, Entry{ID: "1-0", Stream: "s", Values: map[string]string{"k": "v"}}); err == nil {
+	if err := c.moveToDead(ctx, Entry{ID: "1-0", Stream: "s", Values: map[string]string{"k": "v"}}, 1); err == nil {
 		t.Fatal("连不上 Redis 时写死信应失败")
+	}
+}
+
+func seedPendingMessage(t *testing.T, c *consumer, id, payload string) redisv9.XMessage {
+	t.Helper()
+	ctx := context.Background()
+	if err := c.ensureGroup(ctx, "0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.client.XAdd(ctx, &redisv9.XAddArgs{Stream: c.cfg.streamKey, ID: id, Values: map[string]string{PayloadField: payload}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	return readPendingMessage(t, c)
+}
+
+func readPendingMessage(t *testing.T, c *consumer) redisv9.XMessage {
+	t.Helper()
+	rows, err := c.client.XReadGroup(context.Background(), &redisv9.XReadGroupArgs{Streams: []string{c.cfg.streamKey, ">"}, Group: c.cfg.group, Consumer: c.cfg.consumer, Count: 1, Block: -1}).Result()
+	if err != nil || len(rows) != 1 || len(rows[0].Messages) != 1 {
+		t.Fatalf("读取投递失败: %+v %v", rows, err)
+	}
+	return rows[0].Messages[0]
+}
+
+func TestLateDeliveryCannotFinalizeReclaimedMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, owner  string
+		result       HandleResult
+		acknowledged bool
+	}{
+		{"dead-after-ack", "c2", HandleDead, true},
+		{"dead-after-reclaim", "c2", HandleDead, false},
+		{"ack-after-reclaim", "c2", HandleAck, false},
+		{"same-consumer-new-attempt", "c1", HandleDead, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, client, cleanup := newTestConsumer(t)
+			defer cleanup()
+			ctx := context.Background()
+			msg := seedPendingMessage(t, c, "1-1", "v")
+			err := c.processMessages(ctx, func(ctx context.Context, e Entry) HandleResult {
+				claimed, err := client.XClaim(ctx, &redisv9.XClaimArgs{Stream: "s", Group: "g", Consumer: tc.owner, Messages: []string{e.ID}}).Result()
+				if err != nil || len(claimed) != 1 {
+					t.Fatalf("认领失败: %v %v", claimed, err)
+				}
+				if tc.acknowledged {
+					if n, err := client.XAck(ctx, "s", "g", e.ID).Result(); err != nil || n != 1 {
+						t.Fatalf("新消费者确认失败: %d %v", n, err)
+					}
+				}
+				return tc.result
+			}, []redisv9.XMessage{msg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := streamLen(t, client, "s_dead"); n != 0 {
+				t.Fatalf("过期投递写入了 %d 条死信", n)
+			}
+			pending, err := client.XPendingExt(ctx, &redisv9.XPendingExtArgs{Stream: "s", Group: "g", Start: "-", End: "+", Count: 1}).Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.acknowledged {
+				if len(pending) != 0 {
+					t.Fatalf("新投递已确认: %+v", pending)
+				}
+			} else if len(pending) != 1 || pending[0].Consumer != tc.owner || pending[0].RetryCount != 2 {
+				t.Fatalf("新投递应继续待确认: %+v", pending)
+			}
+		})
+	}
+}
+
+func TestDeadLetterWriteFailureKeepsPending(t *testing.T) {
+	c, client, cleanup := newTestConsumer(t)
+	defer cleanup()
+	ctx := context.Background()
+	msg := seedPendingMessage(t, c, "1-1", "v")
+	if err := client.Set(ctx, "s_dead", "wrong-type", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.processMessages(ctx, func(context.Context, Entry) HandleResult { return HandleDead }, []redisv9.XMessage{msg}); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := client.XPending(ctx, "s", "g").Result(); err != nil || p.Count != 1 {
+		t.Fatalf("死信失败丢失待确认消息: %+v %v", p, err)
+	}
+}
+
+func TestDeadLetterPreservesFirstAndCurrentSource(t *testing.T) {
+	c, client, cleanup := newTestConsumer(t)
+	defer cleanup()
+	ctx := context.Background()
+	msg := seedPendingMessage(t, c, "1-1", "original")
+	var origin any
+	for i, dest := range []string{"dead1", "dead2", "dead3"} {
+		c.cfg.deadStreamKey = dest
+		if err := c.processMessages(ctx, func(context.Context, Entry) HandleResult { return HandleDead }, []redisv9.XMessage{msg}); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := client.XRange(ctx, dest, "-", "+").Result()
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("第 %d 次转存失败: %v %v", i+1, rows, err)
+		}
+		fields := rows[0].Values
+		want, err := json.Marshal(deadMeta{OriginalID: msg.ID, Stream: c.cfg.logicalStream})
+		if err != nil || fields[DeadMetaField] != string(want) || fields[PayloadField] != "original" {
+			t.Fatalf("当前来源错误: %v %v", fields, err)
+		}
+		if i == 0 {
+			origin = fields[DeadMetaField]
+		} else if fields[DeadOriginField] != origin || len(fields) != 3 {
+			t.Fatalf("首跳来源丢失或元数据无界增长: %v", fields)
+		}
+		c.cfg.streamKey, c.cfg.logicalStream = dest, dest
+		if err := c.ensureGroup(ctx, "0"); err != nil {
+			t.Fatal(err)
+		}
+		msg = readPendingMessage(t, c)
 	}
 }

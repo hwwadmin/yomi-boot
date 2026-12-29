@@ -95,3 +95,88 @@ func TestGuardReplayPreservesLargeNumbers(t *testing.T) {
 		t.Fatal("不应接受带尾随内容的快照")
 	}
 }
+
+func TestGuardExactNumberReplayAfterCacheEviction(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.cleanup()
+	ctx := context.Background()
+	key := testKey("decimal")
+	rk := env.guard.resultRedisKey(key)
+	calls := 0
+	const want = `[123456789012345678.99,12345678901234567890123456789,1.2300e-35]`
+	fn := func(context.Context) ([]json.Number, error) {
+		calls++
+		return []json.Number{"123456789012345678.99", "12345678901234567890123456789", "1.2300e-35"}, nil
+	}
+	for _, phase := range []string{"first", "cache", "database", "refilled"} {
+		if phase == "database" {
+			if n, err := env.client.Del(ctx, rk).Result(); err != nil || n != 1 {
+				t.Fatalf("清除缓存失败: %d %v", n, err)
+			}
+		}
+		got, err := Execute(env.guard, env.runner, ctx, key, fn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil || string(raw) != want || calls != 1 {
+			t.Fatalf("%s: got=%s calls=%d err=%v", phase, raw, calls, err)
+		}
+		if cache, err := env.client.Get(ctx, rk).Result(); err != nil || cache != want {
+			t.Fatalf("%s: cache=%s err=%v", phase, cache, err)
+		}
+	}
+}
+
+func TestDBSnapshotLegacyAndReservedKey(t *testing.T) {
+	for _, input := range []string{"", `{"order":42}`, `{"__yomi_snapshot_v1:7":"42"}`, `123456789012345678.99`} {
+		encoded, err := encodeDBSnapshot(7, []byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if input == `{"order":42}` && string(encoded) != input {
+			t.Fatal("普通快照应沿用旧格式")
+		}
+		decoded, err := decodeDBSnapshot(7, encoded)
+		if err != nil || string(decoded) != input {
+			t.Fatalf("快照往返失败: %q -> %q -> %q err=%v", input, encoded, decoded, err)
+		}
+	}
+	const legacy = `{"amount":123.45}`
+	if got, err := decodeDBSnapshot(7, []byte(legacy)); err != nil || string(got) != legacy {
+		t.Fatalf("历史快照无法回放: %q %v", got, err)
+	}
+	if _, err := decodeDBSnapshot(7, []byte(`{"__yomi_snapshot_v1:7":"{"}`)); err == nil {
+		t.Fatal("损坏的快照封装不能当成业务结果")
+	}
+}
+
+func TestGuardRepairsCorruptCacheOnlyFromCompletedRecord(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.cleanup()
+	ctx := context.Background()
+	calls := 0
+	fn := func(context.Context) (string, error) { calls++; return "done", nil }
+	key := testKey("broken-cache")
+	if _, err := Execute(env.guard, env.runner, ctx, key, fn); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := func(key Key) {
+		t.Helper()
+		if err := env.client.Set(ctx, env.guard.resultRedisKey(key), "{", 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	corrupt(key)
+	if got, err := Execute(env.guard, env.runner, ctx, key, fn); err != nil || got != "done" || calls != 1 {
+		t.Fatalf("回源失败: got=%q calls=%d err=%v", got, calls, err)
+	}
+	if cache, err := env.client.Get(ctx, env.guard.resultRedisKey(key)).Result(); err != nil || cache != `"done"` {
+		t.Fatalf("缓存没有修复: %q %v", cache, err)
+	}
+	missing := testKey("broken-no-db")
+	corrupt(missing)
+	if _, err := Execute(env.guard, env.runner, ctx, missing, fn); err == nil || calls != 1 {
+		t.Fatalf("没有可信记录时不应执行业务: calls=%d err=%v", calls, err)
+	}
+}

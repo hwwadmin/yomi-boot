@@ -193,6 +193,20 @@ func (p *Processor) Close() {
 
 // push 将发件箱事件推送到 Kafka，成功则标记 SentSuccess，失败则写入 DLQ
 func (p *Processor) push(ctx context.Context, row model.SysEventOutbox) error {
+	token, err := p.outboxRepo.BeginDelivery(ctx, row.ID, row.FetchToken)
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		logger.Warn(ctx, "[消息队列事件]排队期间认领已失效，跳过发送", "eventId", row.EventID)
+		return nil
+	}
+	row.FetchToken = token
+	return p.publishClaimed(ctx, row)
+}
+
+// publishClaimed 发送已获发送权的记录，回写仍须匹配同一令牌。
+func (p *Processor) publishClaimed(ctx context.Context, row model.SysEventOutbox) error {
 	evt := model.WireEvent{
 		EventID: row.EventID,
 		Topic:   row.Topic,

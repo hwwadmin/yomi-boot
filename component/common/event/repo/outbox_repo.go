@@ -227,6 +227,21 @@ func (r *OutboxRepo) claimed(ctx context.Context, token string) *gorm.DB {
 		Where("status = ? AND fetch_token = ?", model.OutboxStatusFetched, token)
 }
 
+// BeginDelivery 出队时校验认领并刷新抓取时间。换用独立发送令牌，
+// 保证同一队列项最多一方获得发送权；即使 MySQL 时间精度只有秒也能判断命中。
+func (r *OutboxRepo) BeginDelivery(ctx context.Context, id int64, token string) (string, error) {
+	next := uuid.NewString()
+	result := r.claimed(ctx, token).Where("id = ?", id).
+		Updates(map[string]any{"fetch_time": time.Now(), "fetch_token": next})
+	if result.Error != nil {
+		return "", errors.Wrap(result.Error, "校验发件箱发送权失败")
+	}
+	if result.RowsAffected == 0 {
+		return "", nil
+	}
+	return next, nil
+}
+
 // MarkSentSuccess 仅将本轮认领且仍为 FETCHED 的记录标记为发送成功，返回是否实际更新
 func (r *OutboxRepo) MarkSentSuccess(ctx context.Context, id int64, sentTime time.Time, token string) (bool, error) {
 	result := r.claimed(ctx, token).Where("id = ?", id).

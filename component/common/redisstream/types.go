@@ -11,8 +11,11 @@ import (
 // PayloadField 是 AddBytes / AddJSON 写入 Stream 的默认字段名
 const PayloadField = "payload"
 
-// DeadMetaField 是死信消息中存放框架元数据的独立字段名（JSON），避免覆盖业务字段
-const DeadMetaField = "__rs_meta"
+// 死信保留字段。业务字段应避免使用这两个名称。
+const (
+	DeadMetaField   = "__rs_meta"   // 本次转存前的 stream 和 ID（JSON）
+	DeadOriginField = "__rs_origin" // 再次转存时保留首跳的 DeadMetaField，后续不再覆盖
+)
 
 // Entry 表示一条已读取的 Stream 消息
 type Entry struct {

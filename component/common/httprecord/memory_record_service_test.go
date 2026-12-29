@@ -203,3 +203,39 @@ func TestMemoryConsumerCanRestartUntilServiceCloses(t *testing.T) {
 		t.Fatal("已关闭的服务不能启动消费者")
 	}
 }
+
+func TestMemoryQueueSnapshotsReusedRecordAndHeaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	svc := NewMemoryHttpRecordService(4)
+	defer svc.Close()
+	headers := map[string]string{"trace": "a"}
+	r := &HttpRecord{Path: "/first", StatusCode: 201, RequestHeaders: headers}
+	svc.Handle(ctx, r)
+	r.Path, r.StatusCode, headers["trace"] = "/second", 503, "b"
+	svc.Handle(ctx, r)
+	svc.Handle(ctx, &HttpRecord{Path: "/third", RequestHeaders: headers})
+	headers["trace"] = "changed"
+	svc.Handle(ctx, &HttpRecord{Path: "/empty"})
+	results := make(chan HttpRecord, 4)
+	if err := StartMemoryRecordConsumer(ctx, svc, MemoryRecordConsumerConfig{Workers: 2}, func(_ context.Context, r *HttpRecord) RecordHandleResult {
+		results <- *r
+		return HandleOK()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]HttpRecord)
+	for range 4 {
+		select {
+		case item := <-results:
+			got[item.Path] = item
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if len(got) != 4 || got["/first"].StatusCode != 201 || got["/first"].RequestHeaders["trace"] != "a" ||
+		got["/second"].StatusCode != 503 || got["/second"].RequestHeaders["trace"] != "b" ||
+		got["/third"].RequestHeaders["trace"] != "b" || got["/empty"].RequestHeaders != nil {
+		t.Fatalf("消费记录应保留各自入队时的值: %+v", got)
+	}
+}

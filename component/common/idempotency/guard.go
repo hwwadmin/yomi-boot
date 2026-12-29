@@ -91,7 +91,7 @@ func NewGuardWithNamespace(
 	}
 }
 
-// snapshot 是已完成请求的可回放快照：result 返回给调用方，data 与 DB 存储的原始字节一致，
+// snapshot 是已完成请求的可回放快照：result 返回给调用方，data 是解开数据库封装后的业务 JSON，
 // 回写结果缓存时原样使用，保证 Redis 与 DB 的快照始终相同
 type snapshot[T any] struct {
 	result T
@@ -189,10 +189,12 @@ func execute[T any](
 	rk := g.resultRedisKey(key)
 
 	// Step 1: 无锁快路径，命中结果缓存直接返回
-	if result, found, err := loadFromRedis[T](g, ctx, rk); err != nil {
-		return zero, err
-	} else if found {
-		return result, nil
+	cached, found, cacheErr := loadFromRedis[T](g, ctx, rk)
+	if cacheErr != nil && !found {
+		return zero, cacheErr
+	}
+	if found && cacheErr == nil {
+		return cached, nil
 	}
 
 	// Step 2: 缓存未命中，按幂等键获取分布式锁并启用看门狗续期
@@ -205,7 +207,11 @@ func execute[T any](
 	err := distlock.RunWithLock(ctx, lock, func(runCtx context.Context) error {
 		// Step 3: 锁内 double-check，避免并发 miss 重复走后续流程
 		if cached, found, err := loadFromRedis[T](g, runCtx, rk); err != nil {
-			return err
+			if !found {
+				return err
+			}
+			// 仅解码失败允许回源。查到已完成记录后，沿用正常的缓存回填路径。
+			cacheErr = err
 		} else if found {
 			result = cached
 			committed = true
@@ -226,6 +232,11 @@ func execute[T any](
 				writeCache(g, runCtx, rk, snap.data)
 			}
 			return nil
+		}
+
+		if cacheErr != nil {
+			// 坏缓存可能属于已经提交的请求。没有可信的数据库快照时不能重做业务。
+			return errors.Wrap(cacheErr, "幂等缓存损坏且没有已完成记录")
 		}
 
 		// Step 5: 事务内抢占处理权、执行业务并标记完成，任一环节失败回滚事务
@@ -350,7 +361,7 @@ func findCompletedSnapshot[T any](g *Guard, ctx context.Context, key Key) (*snap
 
 // loadFromRedis 从 Redis 读取并反序列化幂等结果
 //
-// found 为 false 表示 Key 不存在，err 非 nil 表示 Redis 读写失败
+// found 表示是否读到键。found=true 且 err 非 nil 是解码失败，区别于 Redis 读失败。
 func loadFromRedis[T any](g *Guard, ctx context.Context, rk string) (T, bool, error) {
 	var zero T
 	if rk == "" {
@@ -364,10 +375,7 @@ func loadFromRedis[T any](g *Guard, ctx context.Context, rk string) (T, bool, er
 		return zero, false, nil
 	}
 	result, err := unmarshalResult[T]([]byte(payload))
-	if err != nil {
-		return zero, false, err
-	}
-	return result, true, nil
+	return result, true, err
 }
 
 // isOnlyLockLost 判断错误链里是否只有锁丢失。

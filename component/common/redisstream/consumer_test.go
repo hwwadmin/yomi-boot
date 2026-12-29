@@ -175,11 +175,11 @@ func TestConsumerDoesNotClaimItsActiveBatch(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// 跨过认领空闲阈值和多个认领间隔，首条已写死信但整批仍待确认。
+	// 跨过认领空闲阈值和多个认领间隔，首条写入死信时已确认，仅慢消息仍待确认。
 	time.Sleep(250 * time.Millisecond)
 	pending, err := client.XPendingExt(ctx, &redisv9.XPendingExtArgs{Stream: stream, Group: "g", Start: "-", End: "+", Count: 2}).Result()
 	close(release)
-	if err != nil || len(pending) != 2 || pending[0].RetryCount != 1 || pending[1].RetryCount != 1 {
+	if err != nil || len(pending) != 1 || pending[0].RetryCount != 1 {
 		t.Fatalf("不应重新认领本批消息: %+v err=%v", pending, err)
 	}
 	for {
@@ -520,7 +520,7 @@ func TestAckWithRetry_GivesUpWhenRedisUnavailable(t *testing.T) {
 		},
 	}
 	begin := time.Now()
-	err := c.ackWithRetry(context.Background(), "1-0")
+	err := c.ackWithRetry(context.Background(), delivery{id: "1-0", attempt: 1})
 	if err != nil {
 		t.Fatalf("ackWithRetry: %v", err)
 	}

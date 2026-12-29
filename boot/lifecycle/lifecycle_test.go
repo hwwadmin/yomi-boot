@@ -319,3 +319,26 @@ func TestRunContextReleasePanicPreservesDrainError(t *testing.T) {
 		t.Fatalf("释放次数或聚合错误不符: calls=%d err=%v", calls, err)
 	}
 }
+
+func TestReadyCancellationSkipsLaterHooksAndDrains(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var steps []string
+	step := func(name string) Hook {
+		return func(context.Context) error { steps = append(steps, name); return nil }
+	}
+	app := &App{
+		HTTPServer: &http.Server{Addr: "127.0.0.1:0"},
+		OnReady: []Hook{
+			func(context.Context) error { steps = append(steps, "cancel"); cancel(); return nil },
+			step("should-not-run"),
+		},
+		OnDraining: []Hook{step("drain")}, Release: step("release"),
+	}
+	if err := RunContext(ctx, func(context.Context) *App { return app }); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(steps, []string{"cancel", "drain", "release"}) {
+		t.Fatalf("取消后的生命周期顺序错误: %v", steps)
+	}
+}

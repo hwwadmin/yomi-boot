@@ -279,3 +279,25 @@ func TestSectionNamesUseViperCaseRules(t *testing.T) {
 		t.Fatalf("大小写冲突不能覆盖上一次成功配置: err=%v port=%d", err, dest.Port)
 	}
 }
+
+func TestLoadConfigRejectsDiscardedInputWithoutChangingActiveConfig(t *testing.T) {
+	t.Setenv("YOMI_TEST_PORT", "9090")
+	target := &testHTTPConfig{Port: 80}
+	reg := config.NewRegistry().Register(config.NewSection("http", target, nil))
+	if _, err := config.LoadConfig(writeTempYAML(t, "---\nhttp: {port: 8080}\n...\n"), reg); err != nil || target.Port != 8080 {
+		t.Fatalf("单文档加载失败: %+v %v", target, err)
+	}
+	for _, tc := range []struct{ name, raw, want string }{
+		{"multiple", "http: {port: 9000}\n---\nunknown: {}\n", "一个 YAML 文档"},
+		{"multiple-with-env", "http: {port: ${YOMI_TEST_PORT}}\n---\nhttp: {port: 9001}\n", "一个 YAML 文档"},
+		{"padded", "' http ': {port: 9090}\n", "首尾空白"},
+		{"padded-with-env", "'http ': {port: ${YOMI_TEST_PORT}}\n", "首尾空白"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.LoadConfig(writeTempYAML(t, tc.raw), reg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || cfg != nil || target.Port != 8080 {
+				t.Fatalf("应拒绝输入且不改变已有配置: cfg=%v port=%d err=%v", cfg, target.Port, err)
+			}
+		})
+	}
+}

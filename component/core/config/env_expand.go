@@ -72,7 +72,7 @@ func expandYAMLScalars(raw string) (string, error) {
 	}
 
 	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(masked), &doc); err != nil {
+	if err := decodeSingleYAML(masked, &doc); err != nil {
 		return "", err
 	}
 	replacer := strings.NewReplacer(replacements...)

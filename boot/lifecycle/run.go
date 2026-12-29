@@ -123,6 +123,10 @@ func normalizeServeError(err error) error {
 // runReadyHooks 按序执行就绪钩子，遇错立即返回
 func runReadyHooks(ctx context.Context, hooks []Hook) error {
 	for _, hook := range hooks {
+		// 与启动前取消一致，交由 RunContext 走正常排空和资源释放。
+		if ctx.Err() != nil {
+			return nil
+		}
 		if hook == nil {
 			continue
 		}

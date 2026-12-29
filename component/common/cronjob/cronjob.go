@@ -111,6 +111,12 @@ func runScheduler(ctx context.Context, job Job, h Handler, factory distlock.Dist
 
 // fire 单次触发：TryLock 互斥后按 MaxRunDuration 执行 Handler
 func fire(ctx context.Context, job Job, h Handler, factory distlock.DistLockFactory) {
+	// cron 在独立协程中触发任务，保护范围还需覆盖取锁、续锁绑定和释放。
+	defer func() {
+		if fault := recover(); fault != nil {
+			logger.Error(ctx, "cronjob.fire.panic", "name", job.Name, "panic", fault, "stack", string(debug.Stack()))
+		}
+	}()
 	opts := []distlock.LockOption{
 		distlock.WithTTL(defaultExecLockTTL),
 		distlock.WithWatchdog(true),

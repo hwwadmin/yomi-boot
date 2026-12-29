@@ -65,6 +65,10 @@ func (r *Repository) FindByKey(ctx context.Context, bizID, bizSubID string) (*Sy
 	if row.BizID != bizID || row.BizSubID != bizSubID {
 		return nil, errors.New("幂等键不完全匹配，请检查 t_sys_biz 的排序规则")
 	}
+	row.ResponseData, err = decodeDBSnapshot(row.ID, row.ResponseData)
+	if err != nil {
+		return nil, err
+	}
 	return &row, nil
 }
 
@@ -79,9 +83,13 @@ func (r *Repository) markCompleted(ctx context.Context, id int64, key *Key, resp
 	if key != nil {
 		query = query.Where("biz_id = ? AND biz_sub_id = ?", key.BizID, key.BizSubID)
 	}
+	stored, err := encodeDBSnapshot(id, responseData)
+	if err != nil {
+		return errors.Wrap(err, "编码幂等响应失败")
+	}
 	result := query.Updates(map[string]any{
 		"status":        StatusCompleted,
-		"response_data": responseData,
+		"response_data": stored,
 	})
 	if result.Error != nil {
 		return errors.Wrap(result.Error, "更新幂等记录状态失败")

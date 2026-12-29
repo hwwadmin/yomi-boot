@@ -6,6 +6,7 @@ package cronjob
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
@@ -66,6 +67,20 @@ func parseSpec(spec string) (err error) {
 			err = errors.Newf("解析异常（spec=%q）: %v", spec, r)
 		}
 	}()
-	_, err = specParser.Parse(spec)
-	return err
+	schedule, err := specParser.Parse(spec)
+	if err != nil {
+		return err
+	}
+	// robfig/cron 会把非正 @every 时长提升到 1 秒，须检查未经舍入的原值。
+	if _, ok := schedule.(cron.ConstantDelaySchedule); ok {
+		fields := strings.Fields(spec)
+		interval, err := time.ParseDuration(fields[len(fields)-1])
+		if err != nil || interval <= 0 {
+			return errors.New("cronjob 的 @every 执行间隔必须大于 0")
+		}
+	}
+	if schedule.Next(time.Now()).IsZero() {
+		return errors.Newf("cronjob 没有可用的下一次执行时间: %s", spec)
+	}
+	return nil
 }

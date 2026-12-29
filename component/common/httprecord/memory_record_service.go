@@ -5,6 +5,7 @@ package httprecord
 
 import (
 	"context"
+	"maps"
 	"sync"
 
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
@@ -60,8 +61,11 @@ func (s *MemoryHttpRecordService) Handle(ctx context.Context, record *HttpRecord
 	default:
 	}
 
+	// 记录异步消费，调用方在 Handle 返回后可以复用结构体和请求头。
+	snapshot := *record
+	snapshot.RequestHeaders = maps.Clone(record.RequestHeaders)
 	select {
-	case s.queue <- record:
+	case s.queue <- &snapshot:
 	default:
 		logger.Warn(ctx, "HTTP 访问记录内存队列已满，已丢弃",
 			traceid.Traceparent, record.TraceParent,

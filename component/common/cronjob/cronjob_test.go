@@ -573,3 +573,51 @@ func TestSkipWarnThrottle(t *testing.T) {
 		t.Fatal("second skip within interval should not warn")
 	}
 }
+
+type cronPanicLock struct {
+	cronErrLock
+	attempts, releases int
+}
+
+func (l *cronPanicLock) TryLock(context.Context) (bool, error) {
+	l.attempts++
+	if l.attempts == 1 {
+		panic("try lock")
+	}
+	return true, nil
+}
+
+func (l *cronPanicLock) Unlock(context.Context) error {
+	l.releases++
+	if l.releases == 1 {
+		panic("unlock")
+	}
+	return nil
+}
+
+func TestFireContainsLockPanicsAndRunsNextTick(t *testing.T) {
+	lock := &cronPanicLock{}
+	calls := 0
+	for range 3 {
+		fire(context.Background(), Job{Name: "panic-lock"}, func(context.Context) error { calls++; return nil }, cronStubFactory{lock: lock})
+	}
+	if lock.attempts != 3 || lock.releases != 2 || calls != 2 {
+		t.Fatalf("抢锁和释放异常后未继续执行: attempts=%d unlocks=%d calls=%d", lock.attempts, lock.releases, calls)
+	}
+}
+
+func TestJobRequiresRunnableSchedule(t *testing.T) {
+	validate := func(spec string) error {
+		return (Job{Name: "validate", Spec: spec}).validate(func(context.Context) error { return nil }, cronStubFactory{lock: cronErrLock{}})
+	}
+	for _, spec := range []string{"@every 0s", "@every -1s", "CRON_TZ=UTC @every -2s", "0 0 0 31 2 *"} {
+		if err := validate(spec); err == nil {
+			t.Errorf("不应接受 %q", spec)
+		}
+	}
+	for _, spec := range []string{"@every 1s", "TZ=UTC @every 500ms", "CRON_TZ=UTC 0 0 0 29 2 *", "@daily"} {
+		if err := validate(spec); err != nil {
+			t.Errorf("有效计划 %q 被拒绝: %v", spec, err)
+		}
+	}
+}

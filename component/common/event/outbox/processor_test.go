@@ -176,11 +176,18 @@ func TestProcessorKeepsFailureAndDeadLetterAtomic(t *testing.T) {
 			t.Fatalf("推送失败应返回 %v，实际 %v", tc.want, err)
 		}
 		var current model.SysEventOutbox
-		if err := db.First(&current, row.ID).Error; err != nil || current.Status != model.OutboxStatusFetched || current.FetchToken != token {
+		if err := db.First(&current, row.ID).Error; err != nil || current.Status != model.OutboxStatusFetched {
 			t.Fatalf("写死信失败不应独立提交状态: %+v err=%v", current, err)
 		}
+		if current.FetchToken == "" || current.FetchToken == row.FetchToken || current.FetchTime == nil || current.FetchTime.Before(time.Now().Add(-time.Minute)) {
+			t.Fatalf("出队应换发令牌并刷新认领时间: %+v", current)
+		}
+		row = current
 	}
-	if n, err := r.ResetFetchedTimeout(ctx, "svc", time.Now().Add(-5*time.Minute), 20); err != nil || n != 1 {
+	if n, err := r.ResetFetchedTimeout(ctx, "svc", time.Now().Add(-5*time.Minute), 20); err != nil || n != 0 {
+		t.Fatalf("刷新认领时间后不应提前回收: n=%d err=%v", n, err)
+	}
+	if n, err := r.ResetFetchedTimeout(ctx, "svc", time.Now().Add(5*time.Minute), 20); err != nil || n != 1 {
 		t.Fatalf("已认领消息应能回收: n=%d err=%v", n, err)
 	}
 }
@@ -292,7 +299,8 @@ func TestProcessorPush(t *testing.T) {
 			t.Fatalf("初始化发件箱数据失败: %v", err)
 		}
 
-		if err := p.push(ctx, row); err == nil {
+		// 模拟已取得发送权后、发送期间状态被其他任务改变。
+		if err := p.publishClaimed(ctx, row); err == nil {
 			t.Fatal("推送失败应返回错误")
 		}
 		var dlqCount int64
@@ -494,7 +502,64 @@ func TestProcessor_SubmitAndPushFailures(t *testing.T) {
 		outboxRepo:     dead,
 		dlq:            NewDlqHandler(cfg.Runtime{ServiceName: "svc"}, dead, repo.NewOutboxDlqRepo(newDeadDB(t)), pub, passthroughExecutor{}, nil),
 	}
-	if err := p.push(ctx, row); err == nil {
+	if err := p.push(ctx, row); err == nil || pub.calls() != 0 {
+		t.Fatalf("无法确认认领时不能发送: calls=%d err=%v", pub.calls(), err)
+	}
+	if err := p.publishClaimed(ctx, row); err == nil {
 		t.Fatal("推送失败且状态回写失败时应返回错误")
+	}
+}
+
+type pausedOutboxQueue struct {
+	stubWorker
+	task worker.WorkerHandler
+}
+
+func (w *pausedOutboxQueue) TrySubmit(task worker.WorkerHandler) error {
+	w.task = task
+	return nil
+}
+
+func TestProcessorRejectsQueuedTaskAfterReclaim(t *testing.T) {
+	ctx := context.Background()
+	w := &pausedOutboxQueue{}
+	pub := &stubPublisher{}
+	p, db, cleanup := newTestProcessor(t, w, pub)
+	defer cleanup()
+	r := p.outboxRepo
+	row := model.SysEventOutbox{ID: 304, ServiceName: "svc", Topic: "orders", EventID: "order", Status: model.OutboxStatusPending}
+	if err := r.Insert(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(at time.Time) string {
+		t.Helper()
+		ids, token, err := r.MarkFetchedBatch(ctx, []int64{row.ID}, at)
+		if err != nil || len(ids) != 1 || token == "" {
+			t.Fatalf("认领失败: ids=%v err=%v", ids, err)
+		}
+		return token
+	}
+	row.FetchToken = claim(time.Now().Add(-time.Hour))
+	row.Status = model.OutboxStatusFetched
+	p.Offer(ctx, row)
+	if w.task == nil {
+		t.Fatal("未入队")
+	}
+	if n, err := r.ResetFetchedTimeout(ctx, "svc", time.Now().Add(-time.Minute), 10); err != nil || n != 1 {
+		t.Fatalf("回收失败: %d %v", n, err)
+	}
+	row.FetchToken = claim(time.Now())
+	if err := w.task(ctx); err != nil || pub.calls() != 0 {
+		t.Fatalf("认领变化后旧任务仍发送: calls=%d err=%v", pub.calls(), err)
+	}
+	if err := p.push(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.task(ctx); err != nil || pub.calls() != 1 {
+		t.Fatalf("已发送后旧任务仍发送: calls=%d err=%v", pub.calls(), err)
+	}
+	var saved model.SysEventOutbox
+	if err := db.First(&saved, row.ID).Error; err != nil || saved.Status != model.OutboxStatusSentSuccess {
+		t.Fatalf("最终状态异常: %v %v", saved.Status, err)
 	}
 }

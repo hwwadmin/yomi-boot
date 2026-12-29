@@ -461,7 +461,7 @@ func (c *consumer) claimPending(ctx context.Context, handler Handler) {
 }
 
 // processMessages 串行调用 Handler，收集本批待确认 ID，结束后一次批量 XACK。
-// HandleDead 先 moveToDead 再纳入 ack 批次，保证死信写入早于确认。
+// HandleDead 在独立的原子操作内完成转存与确认。
 func (c *consumer) processMessages(
 	ctx context.Context,
 	handler Handler,
@@ -470,8 +470,16 @@ func (c *consumer) processMessages(
 	if len(messages) == 0 {
 		return nil
 	}
-	ackIDs := make([]string, 0, len(messages))
-	for _, msg := range messages {
+	attempts, err := c.deliveryAttempts(ctx, messages)
+	if err != nil {
+		logger.Warn(ctx, "读取 Redis Stream 投递次数失败，保留在 PEL", "stream", c.cfg.logicalStream, "error", err)
+		return ctx.Err()
+	}
+	ackIDs := make([]delivery, 0, len(messages))
+	for i, msg := range messages {
+		if attempts[i] == 0 {
+			continue
+		}
 		entry := Entry{
 			Stream: c.cfg.logicalStream,
 			ID:     msg.ID,
@@ -487,12 +495,12 @@ func (c *consumer) processMessages(
 			entry.Values = stringifyValues(msg.Values)
 		}
 
-		shouldAck, err := c.finalizeHandleResult(ctx, entry, result)
+		shouldAck, err := c.finalizeHandleResult(ctx, entry, result, attempts[i])
 		if err != nil {
 			return err
 		}
 		if shouldAck {
-			ackIDs = append(ackIDs, entry.ID)
+			ackIDs = append(ackIDs, delivery{id: entry.ID, attempt: attempts[i]})
 		}
 	}
 	if len(ackIDs) == 0 {
@@ -516,21 +524,20 @@ func (c *consumer) processMessages(
 	return ctx.Err()
 }
 
-// finalizeHandleResult 按 Handler 返回值做非 XACK 收尾，返回是否应纳入本批确认
-func (c *consumer) finalizeHandleResult(ctx context.Context, entry Entry, result HandleResult) (bool, error) {
+// finalizeHandleResult 按 Handler 返回值收尾，返回是否应纳入本批确认
+func (c *consumer) finalizeHandleResult(ctx context.Context, entry Entry, result HandleResult, attempt int64) (bool, error) {
 	switch result {
 	case HandleAck:
 		return true, nil
 	case HandleDead:
-		if err := c.moveToDead(ctx, entry); err != nil {
+		if err := c.moveToDead(ctx, entry, attempt); err != nil {
 			logger.Error(ctx, "写入 Redis Stream dead 失败，保留在 PEL",
 				"stream", entry.Stream,
 				"id", entry.ID,
 				"error", err,
 			)
-			return false, nil
 		}
-		return true, nil
+		return false, nil
 	case HandleRetry:
 		logger.Warn(ctx, "Redis Stream 消费返回 Retry，保留在 PEL 并继续",
 			"stream", entry.Stream,
@@ -548,13 +555,17 @@ func (c *consumer) finalizeHandleResult(ctx context.Context, entry Entry, result
 }
 
 // ackWithRetry 批量提交 XACK；瞬时失败有限次退避重试，超限或不可恢复错误则放弃并留 PEL
-func (c *consumer) ackWithRetry(ctx context.Context, ids ...string) error {
+func (c *consumer) ackWithRetry(ctx context.Context, ids ...delivery) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	args := []any{c.cfg.group, c.cfg.consumer}
+	for _, d := range ids {
+		args = append(args, d.id, d.attempt)
+	}
 	delay := jitterDelay(ackRetryInitialDelay)
 	for attempt := 1; attempt <= ackRetryMaxAttempts; attempt++ {
-		err := c.client.XAck(ctx, c.cfg.streamKey, c.cfg.group, ids...).Err()
+		err := ackDeliveries.Run(ctx, c.client, []string{c.cfg.streamKey}, args...).Err()
 		if err == nil {
 			return nil
 		}
@@ -610,12 +621,8 @@ func nextAckRetryDelay(current time.Duration) time.Duration {
 	return jitterDelay(next)
 }
 
-// moveToDead 将消息写入死信 stream；框架元数据写入独立字段 DeadMetaField，不覆盖业务字段
-func (c *consumer) moveToDead(ctx context.Context, entry Entry) error {
-	values := make(map[string]any, len(entry.Values)+1)
-	for k, v := range entry.Values {
-		values[k] = v
-	}
+// moveToDead 原子地转存并确认当前投递。XADD 失败时不会执行 XACK。
+func (c *consumer) moveToDead(ctx context.Context, entry Entry, attempt int64) error {
 	metaRaw, err := json.Marshal(deadMeta{
 		OriginalID: entry.ID,
 		Stream:     entry.Stream,
@@ -623,17 +630,22 @@ func (c *consumer) moveToDead(ctx context.Context, entry Entry) error {
 	if err != nil {
 		return errors.Wrap(err, "序列化死信 meta 失败")
 	}
-	values[DeadMetaField] = string(metaRaw)
-
-	args := &redisv9.XAddArgs{
-		Stream: c.cfg.deadStreamKey,
-		Values: values,
-	}
+	args := []any{c.cfg.group, c.cfg.consumer, entry.ID, attempt}
 	if c.runtime.DefaultMaxLen > 0 {
-		args.MaxLen = c.runtime.DefaultMaxLen
-		args.Approx = true
+		args = append(args, "MAXLEN", "~", c.runtime.DefaultMaxLen)
 	}
-	if err := c.client.XAdd(ctx, args).Err(); err != nil {
+	args = append(args, "*", DeadMetaField, string(metaRaw))
+	for key, value := range entry.Values {
+		if key == DeadMetaField {
+			if _, exists := entry.Values[DeadOriginField]; exists {
+				continue
+			}
+			key = DeadOriginField
+		}
+		args = append(args, key, value)
+	}
+	keys := []string{c.cfg.streamKey, c.cfg.deadStreamKey}
+	if err := deadLetter.Run(ctx, c.client, keys, args...).Err(); err != nil {
 		return errors.Wrap(err, "Redis Stream dead XADD 失败")
 	}
 	return nil

@@ -2,9 +2,11 @@ package config
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 
@@ -91,15 +93,38 @@ func validateSection(s Section, cfg *Config) error {
 	return s.Validate(cfg)
 }
 
+// decodeSingleYAML 显式读到流结尾。yaml.Unmarshal 对第二个文档不报错，
+// 因此环境变量展开前和根键校验时都需要执行这一检查。
+func decodeSingleYAML(content string, target any) error {
+	decoder := yaml.NewDecoder(strings.NewReader(content))
+	if err := decoder.Decode(target); err != nil {
+		if err == io.EOF {
+			return nil
+		}
+		return err
+	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("配置文件只能包含一个 YAML 文档")
+	}
+	return nil
+}
+
 // yamlRootKeys 从已展开 YAML 文本提取根层 key
 func yamlRootKeys(expanded string) ([]string, error) {
 	var root map[string]any
-	if err := yaml.Unmarshal([]byte(expanded), &root); err != nil {
+	if err := decodeSingleYAML(expanded, &root); err != nil {
 		return nil, err
 	}
 	keys := make([]string, 0, len(root))
 	seen := make(map[string]string, len(root))
 	for k := range root {
+		if strings.TrimSpace(k) != k {
+			return nil, errors.Newf("配置根 key 不能包含首尾空白: %q", k)
+		}
 		key := sectionKey(k)
 		if other, found := seen[key]; found {
 			return nil, errors.Newf("配置根 key 重复: %s 与 %s", other, k)
