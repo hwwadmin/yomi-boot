@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
@@ -50,6 +51,34 @@ http:
 type constantID struct{}
 
 func (constantID) NextID() (int64, error) { return 42, nil }
+
+func TestServeGinMode(t *testing.T) {
+	original := gin.Mode()
+	t.Cleanup(func() { gin.SetMode(original) })
+	for _, tc := range []struct{ name, env, initial, want string }{
+		{"default", "", gin.DebugMode, gin.ReleaseMode},
+		{"explicit debug", gin.DebugMode, gin.DebugMode, gin.DebugMode},
+		{"test mode", "", gin.TestMode, gin.TestMode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(gin.EnvGinMode, tc.env)
+			gin.SetMode(tc.initial)
+			b := standard(t, 8080, "snowflake:\n  worker_id: 1\n")
+			// 在创建引擎之前检查模式，随后终止装配，避免实际监听端口。
+			stop := errors.New("stop after checking Gin mode")
+			var got string
+			if err := b.Use(server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) {
+				got = gin.Mode()
+				return server.Routing{}, stop
+			})); err != nil {
+				t.Fatal(err)
+			}
+			if err := Serve(b); !errors.Is(err, stop) || got != tc.want {
+				t.Fatalf("mode=%q, want %q, err=%v", got, tc.want, err)
+			}
+		})
+	}
+}
 
 func TestStandardReplacementAndBindFailure(t *testing.T) {
 	ln, err := net.Listen("tcp", ":0")

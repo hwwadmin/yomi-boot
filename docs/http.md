@@ -10,6 +10,8 @@
 
 ## 把业务路由交给 Gin
 
+`boot.Run` 和 `boot.Serve` 默认使用 Gin 的 `release` 模式，启动时隐藏调试警告和路由列表。需要查看路由时，启动前设置 `GIN_MODE=debug`。业务日志和访问日志仍由 `log` 配置控制。直接使用 `Runtime.Run` 的宿主自行管理进程级 Gin 模式。
+
 准备好[配置文件](config.md)，在项目中实现 `Routes` 方法，再通过 `server.Wire` 注册。下面的例子增加一个 `GET /ping` 接口。
 
 ```go
