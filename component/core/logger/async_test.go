@@ -35,7 +35,7 @@ func TestFlushUsesOneDeadlineForQueueAndBarrier(t *testing.T) {
 		w := &flushStepWriter{entered: make(chan struct{}, 2), release: make(chan struct{})}
 		s := newAsyncSink("slow", w, 1)
 		defer func() { close(w.release); s.Stop() }()
-		hub := &logHub{sinks: []*asyncSink{s}}
+		hub := &Logger{sinks: []*asyncSink{s}}
 		_, _ = s.Write([]byte("first"))
 		<-w.entered
 		_, _ = s.Write([]byte("second"))
@@ -475,5 +475,27 @@ func TestAsyncSink_FlushAfterStop(t *testing.T) {
 	sink.Stop()
 	if err := sink.Flush(time.Second); err != nil {
 		t.Fatalf("停止后 Flush 应直接返回: %v", err)
+	}
+}
+
+func TestAsyncSinkConcurrentWriteAndStop(t *testing.T) {
+	const count = 128
+	var out bytes.Buffer
+	sink := newAsyncSink("concurrent", &out, count)
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for range count {
+		group.Go(func() {
+			<-start
+			if _, err := sink.Write([]byte("x")); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Go(func() { <-start; sink.Stop() })
+	close(start)
+	group.Wait()
+	if out.Len() != count || len(sink.queue) != 0 {
+		t.Fatalf("written=%d queued=%d", out.Len(), len(sink.queue))
 	}
 }

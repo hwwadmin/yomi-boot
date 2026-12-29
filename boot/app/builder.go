@@ -46,6 +46,7 @@ func (o *Options) defaults() error {
 type Builder struct {
 	opts     Options
 	defs     []plugin.Definition
+	removed  []plugin.Definition
 	sections []config.Section
 	frozen   bool
 }
@@ -105,6 +106,7 @@ func (b *Builder) Use(defs ...plugin.Definition) error {
 		}
 		b.defs = append(b.defs, d)
 	}
+	b.removed = slices.DeleteFunc(b.removed, func(d plugin.Definition) bool { return b.index(d.ID) >= 0 })
 	return nil
 }
 
@@ -127,6 +129,9 @@ func (b *Builder) Remove(id string) error {
 	i := b.index(id)
 	if i < 0 {
 		return fmt.Errorf("%w: unknown plugin %q", ErrDefinition, id)
+	}
+	if b.defs[i].Section != "" {
+		b.removed = append(b.removed, b.defs[i])
 	}
 	b.defs = slices.Delete(b.defs, i, i+1)
 	return nil
@@ -154,6 +159,18 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 			return nil, fmt.Errorf("%w: %w", ErrConfig, err)
 		}
 		cfg = *loaded
+	}
+	for _, d := range b.removed {
+		if !cfg.Supplied(d.Section) {
+			continue
+		}
+		spec, err := decide(d, &cfg)
+		if err != nil {
+			return nil, err
+		}
+		if spec.Enabled && !spec.Fallback {
+			return nil, fmt.Errorf("%w: removed plugin %s is enabled by section %s", ErrConfig, d.ID, d.Section)
+		}
 	}
 	g, err := compile(ctx, b.defs, &cfg)
 	if err != nil {

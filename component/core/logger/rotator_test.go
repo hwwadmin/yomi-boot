@@ -125,34 +125,16 @@ func TestFileRotator_CompressHistoryOnSizeRotate(t *testing.T) {
 		t.Fatalf("触发滚动: %v", err)
 	}
 
-	// 压缩在异步 goroutine 里执行：用 deadline 轮询等 .log.gz 产物出现且内容完整可解
-	// （gzip 流能完整解出原文 ⟺ goroutine 已跑完 copy+close），不靠裸 sleep 定成败
-	deadline := time.Now().Add(2 * time.Second)
-	var readErr error
-	for {
-		content, gzErr := readGzipFile(historyPath + ".gz")
-		if gzErr == nil && string(content) == "rotate me" {
-			readErr = nil
-			break
-		}
-		readErr = gzErr
-		if time.Now().After(deadline) {
-			t.Fatalf("压缩 goroutine 未完成: %v", readErr)
-		}
-		time.Sleep(5 * time.Millisecond)
+	// Close 返回时压缩与清理必须已完成，不再允许后台访问测试目录。
+	if err := rot.Close(); err != nil {
+		t.Fatal(err)
 	}
-
-	// compressHistoryFile 成功后会在读句柄关闭之后删除原文件（defer 内先 Close 再 Remove）
-	for {
-		if _, statErr := os.Stat(historyPath); os.IsNotExist(statErr) {
-			break
-		} else if statErr != nil {
-			t.Fatalf("stat 历史文件: %v", statErr)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("压缩完成后原历史文件未被删除: %s", historyPath)
-		}
-		time.Sleep(5 * time.Millisecond)
+	content, err := readGzipFile(historyPath + ".gz")
+	if err != nil || string(content) != "rotate me" {
+		t.Fatalf("archive=%q err=%v", content, err)
+	}
+	if _, err = os.Stat(historyPath); !os.IsNotExist(err) {
+		t.Fatalf("uncompressed history remains: %v", err)
 	}
 }
 

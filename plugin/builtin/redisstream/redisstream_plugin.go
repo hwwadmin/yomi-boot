@@ -21,20 +21,29 @@ func Definition() plugin.Definition {
 			Requires: []plugin.Port{cache.Client.Port()},
 			Provides: []plugin.Port{stream.Publish.Port(), stream.Consumers.Port()},
 			New: func() plugin.Unit {
-				r := &plugin.Resource{}
-				r.Open = func(_ context.Context, s plugin.Scope) error {
-					components, err := redisstream.NewComponents(c.ToConfig(), plugin.MustGet(s, cache.Client))
-					if err != nil {
-						return err
-					}
-					r.Release = func(context.Context) error { return components.Close() }
-					if err = plugin.Provide(s, stream.Publish, components.Publisher); err != nil {
-						return err
-					}
-					return plugin.Provide[redisstream.Subscriptions](s, stream.Consumers, components.Consumer)
-				}
-				return r
+				return &streamUnit{config: c.ToConfig()}
 			},
 		}
 	})
 }
+
+type streamUnit struct {
+	config     redisstream.Config
+	components *redisstream.Components
+}
+
+func (u *streamUnit) Init(ctx context.Context, s plugin.Scope) error {
+	c, err := redisstream.NewComponents(ctx, u.config, plugin.MustGet(s, cache.Client))
+	if err != nil {
+		return err
+	}
+	u.components = c
+	if err = plugin.Provide[redisstream.Sender](s, stream.Publish, struct{ redisstream.Sender }{c.Publisher}); err != nil {
+		return err
+	}
+	return plugin.Provide[redisstream.Subscriptions](s, stream.Consumers, struct{ redisstream.Subscriptions }{c.Consumer})
+}
+
+func (u *streamUnit) Drain(context.Context) error { return u.components.Publisher.Drain() }
+
+func (u *streamUnit) Close(context.Context) error { return u.components.Close() }

@@ -66,7 +66,7 @@ func (r *Runtime) runTask(n *node, name string, fn func(plugin.Work) error, wait
 	}
 	var err error
 	if !wait || r.intake.Err() == nil {
-		w := plugin.Work{Intake: r.intake, Active: r.active, Admit: func() (func(), bool) { return r.admit(n) }}
+		w := plugin.Work{Intake: n.intake, Active: n.active, Admit: func() (func(), bool) { return r.admit(n) }}
 		err = protect(func() error { return fn(w) })
 	}
 	r.mu.Lock()
@@ -103,4 +103,6 @@ func (r *Runtime) admit(n *node) (func(), bool) {
 	}), true
 }
 
-func (g *tasks) Active() context.Context { return g.r.active }
+func (g *tasks) Ready() <-chan struct{} { return g.r.open }
+
+func (g *tasks) Active() context.Context { return g.n.active }

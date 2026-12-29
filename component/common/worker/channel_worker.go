@@ -85,7 +85,7 @@ func (w *channelWorker) Start() {
 		go w.watchParentCtx()
 	}
 
-	logger.InfoWithoutCtx(fmt.Sprintf("worker.%s.start", w.cfg.Name), "backend", channelBackend)
+	logger.Info(w.ctx, fmt.Sprintf("worker.%s.start", w.cfg.Name), "backend", channelBackend)
 }
 
 // execute 消费任务队列；jobs 关闭后 range 会排空剩余任务，再退出协程
@@ -205,7 +205,7 @@ func (w *channelWorker) shutdown() {
 		}
 		w.cancel()
 
-		logger.InfoWithoutCtx(fmt.Sprintf("worker.%s.stop", w.cfg.Name), "backend", channelBackend)
+		logger.Info(w.ctx, fmt.Sprintf("worker.%s.stop", w.cfg.Name), "backend", channelBackend)
 	})
 }
 
@@ -213,7 +213,7 @@ func (w *channelWorker) shutdown() {
 func (w *channelWorker) watchParentCtx() {
 	defer func() {
 		if r := recover(); r != nil {
-			logger.WarnWithoutCtx(fmt.Sprintf("worker.%s.watch_parent_ctx.panic", w.cfg.Name), "panic", r)
+			logger.Warn(w.ctx, fmt.Sprintf("worker.%s.watch_parent_ctx.panic", w.cfg.Name), "panic", r)
 		}
 	}()
 	select {

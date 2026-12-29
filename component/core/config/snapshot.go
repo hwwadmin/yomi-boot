@@ -4,7 +4,7 @@ import "reflect"
 
 // Clone 为各插件提供独立的配置树，避免选择阶段的修改影响其他节点。
 func (c *Config) Clone() *Config {
-	out := &Config{order: c.Keys(), sections: make(map[string]any, len(c.sections))}
+	out := &Config{supplied: c.supplied, order: c.Keys(), sections: make(map[string]any, len(c.sections))}
 	for k, v := range c.sections {
 		out.sections[k] = cloneSetting(reflect.ValueOf(v)).Interface()
 	}

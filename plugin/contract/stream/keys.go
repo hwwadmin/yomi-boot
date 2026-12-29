@@ -6,6 +6,6 @@ import (
 )
 
 var (
-	Publish   = plugin.Define[redisstream.PublisherService]("stream.publish")
+	Publish   = plugin.Define[redisstream.Sender]("stream.publish")
 	Consumers = plugin.Define[redisstream.Subscriptions]("stream.subscriptions")
 )

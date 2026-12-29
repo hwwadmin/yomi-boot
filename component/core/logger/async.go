@@ -37,10 +37,11 @@ type asyncSink struct {
 	name string    // name 是 stderr 告警中的 sink 标识
 	dst  io.Writer // dst 是真正落盘的底层 writer
 
-	queue   chan sinkTask // queue 是待落盘任务队列
-	dropped atomic.Int64  // dropped 累计尚未打出的入队失败（队列满）条数
-	failed  atomic.Int64  // failed 累计尚未打出的底层写入失败条数
-	running atomic.Bool   // running 为 false 后不再入队，Write 直接同步写底层
+	queue     chan sinkTask // queue 是待落盘任务队列
+	dropped   atomic.Int64  // dropped 累计尚未打出的入队失败（队列满）条数
+	failed    atomic.Int64  // failed 累计尚未打出的底层写入失败条数
+	admission sync.RWMutex  // 关闭写端前，等待已获准的入队操作完成。
+	running   bool
 
 	warnOut      io.Writer     // warnOut 是告警输出；nil 时用 stderr
 	warnInterval time.Duration // warnInterval 是两次告警的最小间隔；<=0 时用 dropWarnInterval
@@ -68,7 +69,7 @@ func newAsyncSink(name string, dst io.Writer, queueSize int) *asyncSink {
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}
-	s.running.Store(true)
+	s.running = true
 	go s.consumeLoop()
 	go s.warnLoop()
 	return s
@@ -78,10 +79,16 @@ func newAsyncSink(name string, dst io.Writer, queueSize int) *asyncSink {
 // zap 传入的缓冲在 Write 返回后即被复用，必须在此拷贝字节快照。
 // 停机后同步直写底层兜底（文件已关时错误忽略）。
 func (s *asyncSink) Write(p []byte) (int, error) {
-	if !s.running.Load() {
+	s.admission.RLock()
+	if !s.running {
+		s.admission.RUnlock()
+		<-s.done
+		s.admission.Lock()
+		defer s.admission.Unlock()
 		_, _ = s.dst.Write(p)
 		return len(p), nil
 	}
+	defer s.admission.RUnlock()
 	cp := make([]byte, len(p))
 	copy(cp, p)
 	select {
@@ -95,7 +102,9 @@ func (s *asyncSink) Write(p []byte) (int, error) {
 
 // Flush 等待入队时刻之前的全部日志落盘；超时返回错误
 func (s *asyncSink) Flush(timeout time.Duration) error {
-	if !s.running.Load() {
+	s.admission.RLock()
+	if !s.running {
+		s.admission.RUnlock()
 		return nil
 	}
 	barrier := sinkTask{done: make(chan struct{})}
@@ -104,7 +113,9 @@ func (s *asyncSink) Flush(timeout time.Duration) error {
 	defer timer.Stop()
 	select {
 	case s.queue <- barrier:
+		s.admission.RUnlock()
 	case <-timer.C:
+		s.admission.RUnlock()
 		return errors.Newf("logger: sink[%s] flush 入队超时（队列已满）", s.name)
 	}
 	select {
@@ -121,8 +132,10 @@ func (s *asyncSink) Flush(timeout time.Duration) error {
 // Stop 停止接受新日志，先等消费协程排空，再让告警协程打出剩余次数并退出；幂等
 func (s *asyncSink) Stop() {
 	s.stopOnce.Do(func() {
-		s.running.Store(false)
+		s.admission.Lock()
+		s.running = false
 		close(s.stop)
+		s.admission.Unlock()
 		<-s.done
 		close(s.warnStop)
 		<-s.warnDone

@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
 )
 
 // TestMiddleware_DisabledPassesThrough 验证中间件关闭时直接放行
@@ -34,7 +33,6 @@ func TestMiddleware_DisabledPassesThrough(t *testing.T) {
 // TestMiddleware_RequiresToken 验证启用时无 Token 拒绝请求
 func TestMiddleware_RequiresToken(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 
 	cfg := token.Config{
 		MiddlewareEnabled: true,

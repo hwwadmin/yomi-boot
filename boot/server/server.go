@@ -6,7 +6,6 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
-	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/response"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
 	"github.com/hwwadmin/yomi-boot/plugin"
@@ -16,6 +15,7 @@ import (
 )
 
 type Routing struct {
+	Encoder        response.Encoder
 	Registrars     []router.Registrar
 	Middlewares    []gin.HandlerFunc
 	AnonymousPaths []string
@@ -32,10 +32,6 @@ func Engine() plugin.Definition {
 	return plugin.Definition{ID: "http.engine", Decide: func(c *config.Config) (plugin.Spec, error) {
 		cfg := config.MustSection[routerplugin.BootConfig](c, routerplugin.SectionKey).ToConfig()
 		return plugin.Value(httpserver.Handler, dependencies(c), func(_ context.Context, s plugin.Scope) (http.Handler, error) {
-			if !response.Registered() {
-				response.MustRegister(response.DefaultEncoder{})
-			}
-			logger.SetupGin()
 			routing := plugin.MustGet(s, Routes)
 			return router.NewRouter(cfg.RouterPrefixClean(), routing.Registrars, middlewares(c, s, routing), cfg.TrustedProxies)
 		}, nil), nil

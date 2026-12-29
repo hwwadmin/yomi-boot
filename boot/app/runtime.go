@@ -4,13 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
 type State string
+
+// PhaseResult 只保留有限的阶段结果。原始错误仅通过事件和终态返回。
+type PhaseResult struct {
+	PluginID, Phase string
+	Duration        time.Duration
+	Failed          bool
+}
 
 const (
 	Planned      State = "planned"
@@ -28,21 +37,31 @@ const (
 
 type Event struct {
 	PluginID, Phase string
+	State           State
+	Inflight, Tasks int
 	Duration        time.Duration
 	Err             error
 }
 
+// ComponentStats 是当前应用的组件观测值。
+type ComponentStats = telemetry.Snapshot
+
 type Snapshot struct {
-	State    State
-	Inflight map[string]int
-	Tasks    map[string]int
-	Phases   map[string]string
-	Busy     []string
-	Err      error
+	Components    ComponentStats
+	Ready         bool
+	History       []PhaseResult
+	DroppedEvents uint64
+	State         State
+	Inflight      map[string]int
+	Tasks         map[string]int
+	Phases        map[string]string
+	Busy          []string
+	Err           error
 }
 
 // Runtime 只有 Run 驱动阶段。停止、故障、业务准入共享同一把短锁，钩子在锁外执行。
 type Runtime struct {
+	meter          telemetry.Meter
 	opts           Options
 	graph          graph
 	nodes          []*node
@@ -51,16 +70,20 @@ type Runtime struct {
 	open, done     chan struct{}
 	events         chan Event
 
-	mu          sync.Mutex
-	state       State
-	stopAt      time.Time
-	cancelStart context.CancelFunc
-	result      error
+	mu            sync.Mutex
+	state         State
+	stopAt        time.Time
+	cancelStart   context.CancelFunc
+	result        error
+	history       []PhaseResult
+	droppedEvents uint64
 }
 
 type node struct {
 	*entry
 	unit                  plugin.Unit
+	ancestors             []*node
+	intake, active        context.Context
 	entered, startEntered bool
 	pending               <-chan error
 	// 以下运行期字段在 Runtime.mu 下读写。
@@ -74,21 +97,40 @@ type node struct {
 
 func newRuntime(o Options, g graph) *Runtime {
 	r := &Runtime{opts: o, graph: g, state: Planned, open: make(chan struct{}), done: make(chan struct{})}
-	r.intake, r.pause = context.WithCancel(context.Background())
-	r.active, r.cancel = context.WithCancel(context.Background())
+	base := r.meter.Bind(context.Background())
+	r.intake, r.pause = context.WithCancel(base)
+	r.active, r.cancel = context.WithCancel(base)
 	for _, e := range g.order {
-		r.nodes = append(r.nodes, &node{entry: e})
+		n := &node{entry: e}
+		for _, ancestor := range r.nodes {
+			if e.ancestors[ancestor.entry] {
+				n.ancestors = append(n.ancestors, ancestor)
+			}
+		}
+		r.nodes = append(r.nodes, n)
 	}
 	return r
 }
 
-func (r *Runtime) Plan() Plan { return r.graph.plan() }
+func (n *node) bind(ctx context.Context) context.Context {
+	for _, dep := range n.ancestors {
+		if provider, ok := dep.unit.(plugin.ContextBinder); ok {
+			ctx = provider.BindContext(ctx)
+		}
+	}
+	return ctx
+}
+
+func (r *Runtime) Plan() Plan { return r.graph.plan(r.opts) }
 
 func (r *Runtime) Snapshot() Snapshot {
+	stats := r.meter.Snapshot()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := Snapshot{
-		State:    r.state,
+		Components: stats,
+		State:      r.state, Ready: r.state == Running,
+		History: slices.Clone(r.history), DroppedEvents: r.droppedEvents,
 		Inflight: make(map[string]int),
 		Tasks:    make(map[string]int),
 		Phases:   make(map[string]string),
@@ -159,7 +201,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		r.mu.Unlock()
 		return nil
 	}
-	start, cancel := context.WithTimeout(ctx, r.opts.StartupTimeout)
+	start, cancel := context.WithTimeout(r.meter.Bind(ctx), r.opts.StartupTimeout)
 	r.cancelStart = cancel
 	r.state = Initializing
 	r.mu.Unlock()
@@ -199,19 +241,24 @@ func (r *Runtime) start(ctx context.Context) error {
 	for _, n := range r.nodes {
 		s := &scope{spec: n.spec, inputs: values, outputs: make(map[plugin.Port]any)}
 		err := r.call(ctx, n, "init", func() error {
+			n.intake, n.active = n.bind(r.intake), n.bind(r.active)
+			ctx := n.bind(ctx)
 			n.unit = n.spec.New()
 			if n.unit == nil {
 				return fmt.Errorf("%w: nil unit", ErrContract)
 			}
 			n.entered = true
-			return n.unit.Init(ctx, s)
+			if err := n.unit.Init(ctx, s); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return s.finish(true)
 		})
-		contractErr := s.finish(err == nil)
 		if err != nil {
+			_ = s.finish(false)
 			return err
-		}
-		if contractErr != nil {
-			return &LifecycleError{ErrContract, "init", n.id, contractErr}
 		}
 	}
 	if err := r.advance(ctx, Starting); err != nil {
@@ -223,7 +270,7 @@ func (r *Runtime) start(ctx context.Context) error {
 			group := &tasks{r: r, n: n, names: make(map[string]bool)}
 			err := r.call(ctx, n, "start", func() error {
 				n.startEntered = true
-				return starter.Start(ctx, group)
+				return starter.Start(n.bind(ctx), group)
 			})
 			count += group.seal()
 			if err != nil {
@@ -236,7 +283,7 @@ func (r *Runtime) start(ctx context.Context) error {
 	}
 	for _, n := range r.nodes {
 		if c, ok := n.unit.(plugin.Checker); ok {
-			if err := r.call(ctx, n, "check", func() error { return c.Check(ctx) }); err != nil {
+			if err := r.call(ctx, n, "check", func() error { return c.Check(n.bind(ctx)) }); err != nil {
 				return err
 			}
 		}
@@ -271,21 +318,13 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 	r.mu.Unlock()
 	defer func() {
 		if err != nil {
-			err = &LifecycleError{ErrPhase, phase, n.id, err}
-		}
-		r.mu.Lock()
-		if err == nil {
-			n.phase = phase + ".done"
-		} else {
-			n.phase = phase + ".failed"
-		}
-		r.mu.Unlock()
-		if r.events != nil {
-			select {
-			case r.events <- Event{n.id, phase, time.Since(t), err}:
-			default:
+			code := ErrPhase
+			if errors.Is(err, ErrContract) {
+				code = ErrContract
 			}
+			err = &LifecycleError{code, phase, n.id, err}
 		}
+		r.record(n, phase, time.Since(t), err)
 	}()
 	if err = ctx.Err(); err != nil {
 		return err
@@ -298,5 +337,23 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 	case <-ctx.Done():
 		n.pending = done
 		return ctx.Err()
+	}
+}
+
+func (r *Runtime) record(n *node, phase string, duration time.Duration, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n.phase = phase + ".done"
+	if err != nil {
+		n.phase = phase + ".failed"
+	}
+	r.history = append(r.history, PhaseResult{PluginID: n.id, Phase: phase, Duration: duration, Failed: err != nil})
+	if r.events != nil {
+		event := Event{PluginID: n.id, Phase: phase, State: r.state, Inflight: n.inflight, Tasks: n.tasks, Duration: duration, Err: err}
+		select {
+		case r.events <- event:
+		default:
+			r.droppedEvents++
+		}
 	}
 }

@@ -33,7 +33,7 @@ func (r *Runtime) reverse(state State, end time.Time, fn func(context.Context, *
 	r.mu.Lock()
 	r.state = state
 	r.mu.Unlock()
-	ctx, cancel := context.WithDeadline(context.Background(), end)
+	ctx, cancel := context.WithDeadline(r.meter.Bind(context.Background()), end)
 	defer cancel()
 	for i := len(r.nodes) - 1; i >= 0; i-- {
 		n := r.nodes[i]
@@ -53,7 +53,7 @@ func (r *Runtime) drain(ctx context.Context, n *node) error {
 		return &LifecycleError{ErrPhase, "drain", n.id, err}
 	}
 	if d, ok := n.unit.(plugin.Drainer); ok {
-		return r.call(ctx, n, "drain", func() error { return d.Drain(ctx) })
+		return r.call(ctx, n, "drain", func() error { return d.Drain(n.bind(ctx)) })
 	}
 	return nil
 }
@@ -92,7 +92,7 @@ func (r *Runtime) stop(ctx context.Context, n *node) error {
 		return errors.Join(errs...)
 	}
 	if s, ok := n.unit.(plugin.Stopper); ok && n.startEntered {
-		if err := r.call(ctx, n, "stop", func() error { return s.Stop(ctx) }); err != nil {
+		if err := r.call(ctx, n, "stop", func() error { return s.Stop(n.bind(ctx)) }); err != nil {
 			return errors.Join(errors.Join(errs...), r.block(n, err))
 		}
 	}
@@ -114,7 +114,7 @@ func (r *Runtime) release(ctx context.Context, n *node) error {
 	if ctx.Err() != nil {
 		return r.block(n, ctx.Err())
 	}
-	err := r.call(ctx, n, "close", func() error { return n.unit.Close(ctx) })
+	err := r.call(ctx, n, "close", func() error { return n.unit.Close(n.bind(ctx)) })
 	if n.pending != nil {
 		return r.block(n, err)
 	}
@@ -123,20 +123,16 @@ func (r *Runtime) release(ctx context.Context, n *node) error {
 
 // 未证实退出的节点及其全部依赖必须继续存活。无关分支仍可清理。
 func (r *Runtime) block(n *node, cause error) error {
-	blocked := map[*entry]bool{n.entry: true}
 	var names []string
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := len(r.nodes) - 1; i >= 0; i-- {
 		other := r.nodes[i]
-		if !blocked[other.entry] {
+		if other != n && !n.entry.ancestors[other.entry] {
 			continue
 		}
 		other.busy = true
 		names = append(names, other.id)
-		for _, d := range other.deps {
-			blocked[d] = true
-		}
 	}
 	return &LifecycleError{ErrBusy, "shutdown", n.id, fmt.Errorf("%v: %w", names, cause)}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 
 	redisv9 "github.com/redis/go-redis/v9"
 )
@@ -81,7 +82,7 @@ func TestConsumerRecreatesMissingGroupWithoutSkippingGap(t *testing.T) {
 	defer cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 	defer cancel()
-	components, err := NewComponents(Config{BlockMS: 50, ClaimIntervalMS: 100}, client)
+	components, err := NewComponents(t.Context(), Config{BlockMS: 50, ClaimIntervalMS: 100}, client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +141,7 @@ func TestConsumerDoesNotClaimItsActiveBatch(t *testing.T) {
 	defer cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	components, err := NewComponents(Config{BlockMS: 50, Count: 2, ClaimMinIdleMS: 80, ClaimIntervalMS: 30}, client)
+	components, err := NewComponents(t.Context(), Config{BlockMS: 50, Count: 2, ClaimMinIdleMS: 80, ClaimIntervalMS: 30}, client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +214,7 @@ func TestConsumer_AckFlow(t *testing.T) {
 		ClaimMinIdleMS:  1000,
 		ClaimIntervalMS: 500,
 	}
-	components, err := NewComponents(cfg, client)
+	components, err := NewComponents(t.Context(), cfg, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -285,7 +286,7 @@ func TestConsumer_RetryLeavesPELAndContinues(t *testing.T) {
 		ClaimMinIdleMS:  5000,
 		ClaimIntervalMS: 5000,
 	}
-	components, err := NewComponents(cfg, client)
+	components, err := NewComponents(t.Context(), cfg, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -363,7 +364,7 @@ func TestConsumer_Dead(t *testing.T) {
 		ClaimMinIdleMS:  5000,
 		ClaimIntervalMS: 5000,
 	}
-	components, err := NewComponents(cfg, client)
+	components, err := NewComponents(t.Context(), cfg, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -451,7 +452,7 @@ func TestConsumer_BatchAckClearsPending(t *testing.T) {
 		ClaimMinIdleMS:  5000,
 		ClaimIntervalMS: 5000,
 	}
-	components, err := NewComponents(cfg, client)
+	components, err := NewComponents(t.Context(), cfg, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -536,7 +537,7 @@ func TestConsumer_StopTimeoutWhenHandlerBlocks(t *testing.T) {
 	defer cleanup()
 
 	zero := int64(0)
-	components, err := NewComponents(Config{
+	components, err := NewComponents(t.Context(), Config{
 		DefaultMaxLen:   &zero,
 		BlockMS:         100,
 		ClaimIntervalMS: 60_000,
@@ -619,7 +620,7 @@ func TestConsumer_StartFailsAfterClose(t *testing.T) {
 	defer cleanup()
 
 	zero := int64(0)
-	components, err := NewComponents(Config{
+	components, err := NewComponents(t.Context(), Config{
 		DefaultMaxLen: &zero,
 		BlockMS:       100,
 	}, client)
@@ -653,7 +654,7 @@ func TestConsumer_StartFailsWhenRedisUnavailable(t *testing.T) {
 	cleanup() // 关闭底层连接，使后续命令失败
 
 	zero := int64(0)
-	components, err := NewComponents(Config{
+	components, err := NewComponents(t.Context(), Config{
 		DefaultMaxLen: &zero,
 	}, client)
 	if err != nil {
@@ -685,7 +686,7 @@ func TestConsumer_StartSucceedsWhenGroupExists(t *testing.T) {
 	}
 
 	zero := int64(0)
-	components, err := NewComponents(Config{
+	components, err := NewComponents(t.Context(), Config{
 		DefaultMaxLen: &zero,
 		BlockMS:       100,
 	}, client)
@@ -778,13 +779,14 @@ func TestConsumer_ClaimPending(t *testing.T) {
 		ClaimMinIdleMS:  1,
 		ClaimIntervalMS: 50,
 	}
-	components, err := NewComponents(cfg, client)
+	components, err := NewComponents(t.Context(), cfg, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
 	defer func() { _ = components.Close() }()
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	var m telemetry.Meter
+	runCtx, cancel := context.WithCancel(m.Bind(t.Context()))
 	defer cancel()
 
 	done := make(chan string, 1)
@@ -806,6 +808,9 @@ func TestConsumer_ClaimPending(t *testing.T) {
 	case got := <-done:
 		if got != id {
 			t.Fatalf("claimed id=%s want %s", got, id)
+		}
+		if got := m.Snapshot().StreamRetries; got != 1 {
+			t.Fatalf("retries=%d", got)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for claim")
@@ -851,7 +856,7 @@ func TestConsumer_ClaimLoopTickerReclaimsPending(t *testing.T) {
 		ClaimMinIdleMS:  30,
 		ClaimIntervalMS: 100,
 	}
-	components, err := NewComponents(cfg, client)
+	components, err := NewComponents(t.Context(), cfg, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}

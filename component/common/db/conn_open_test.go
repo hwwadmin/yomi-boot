@@ -279,7 +279,7 @@ func TestIdleKeeperLoop(t *testing.T) {
 	sqlDB.SetMaxOpenConns(5)
 	sqlDB.SetMaxIdleConns(3)
 
-	k := startIdleKeeper(sqlDB, 2, 3, 20*time.Millisecond)
+	k := startIdleKeeper(t.Context(), sqlDB, 2, 3, 20*time.Millisecond)
 	if k == nil {
 		t.Fatal("keeper 应启动")
 	}
@@ -301,7 +301,7 @@ func TestIdleKeeperLoop(t *testing.T) {
 // TestIdleKeeperLoopOnClosedDB 验证关闭数据源后巡检失败只记日志不 panic
 func TestIdleKeeperLoopOnClosedDB(t *testing.T) {
 	sqlDB, _, cleanup := dbtest.NewSQL(t, dbtest.WithTables(idleTestModel{}))
-	k := startIdleKeeper(sqlDB, 2, 3, 10*time.Millisecond)
+	k := startIdleKeeper(t.Context(), sqlDB, 2, 3, 10*time.Millisecond)
 	cleanup()
 	// 关闭后巡检失败应只记日志，Stop 正常返回
 	time.Sleep(50 * time.Millisecond)

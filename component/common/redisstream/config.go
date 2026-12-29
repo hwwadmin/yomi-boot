@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
-	"github.com/hwwadmin/yomi-boot/component/core/logger"
 )
 
 // 默认运行参数
@@ -49,7 +48,7 @@ type PublishWorkerConfig struct {
 
 // Config 表示 Redis Stream 能力配置
 type Config struct {
-	KeyPrefix       string              // KeyPrefix 拼在逻辑 stream 名之前（直接拼接）；非空时建议以 ':' 结尾，如 "rs:" → "rs:orders"。生产环境应配置以满足《Redis设计规范》§3.2 的分层命名（如 "yomi:rs:"），未配置时 key 为裸逻辑名
+	KeyPrefix       string              // KeyPrefix 拼在逻辑 stream 名之前（直接拼接）；非空时建议以 ':' 结尾，如 "rs:" → "rs:orders"。生产环境应配置以满足《Redis设计规范》`3.2 的分层命名（如 "yomi:rs:"），未配置时 key 为裸逻辑名
 	DefaultMaxLen   *int64              // nil 或 0 不裁剪。正数允许按长度淘汰未读及待重试消息。
 	BlockMS         int                 // BlockMS 是 XREADGROUP 阻塞毫秒，0 表示使用默认值
 	Count           int64               // Count 是单次拉取条数，0 表示使用默认值
@@ -81,13 +80,6 @@ func (c Config) Validate() error {
 	}
 	if err := c.PublishWorker.Validate(); err != nil {
 		return err
-	}
-	prefix := strings.TrimSpace(c.KeyPrefix)
-	if prefix != "" && !strings.HasSuffix(prefix, ":") {
-		logger.WarnWithoutCtx(
-			"key_prefix 建议以 ':' 结尾，否则会与 stream 名直接粘连",
-			"key_prefix", prefix,
-		)
 	}
 	return nil
 }

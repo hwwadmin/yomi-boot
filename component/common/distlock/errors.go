@@ -6,7 +6,7 @@ package distlock
 import "github.com/hwwadmin/yomi-boot/component/core/errors"
 
 var (
-	// ErrLockNotHeld 当前实例从未持有锁或已释放时调用 Unlock
+	// ErrLockNotHeld 当前实例未持有、正在释放或已释放时再次调用 Unlock
 	ErrLockNotHeld = errors.NewNoStack("distlock: 当前未持有锁")
 
 	// ErrLockAlreadyHeld 当前实例已持有锁时再次加锁

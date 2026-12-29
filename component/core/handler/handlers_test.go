@@ -19,7 +19,6 @@ type nameInput struct {
 }
 
 func TestBindJSONRequiresSingleDocument(t *testing.T) {
-	response.RegisterDefaultForTest(t)
 	type input struct {
 		Name string `json:"name" binding:"required"`
 	}
@@ -47,7 +46,7 @@ func TestBindJSONRequiresSingleDocument(t *testing.T) {
 			called = true
 			return nil
 		})
-		resp, ok := response.Enc().Parse(w.Body.Bytes())
+		resp, ok := response.DefaultEncoder{}.Parse(w.Body.Bytes())
 		if !ok || resp.Code != tc.code || called != (tc.code == "OK") {
 			t.Errorf("body=%q limit=%d: called=%t response=%s", tc.body, tc.limit, called, w.Body)
 		}
@@ -56,7 +55,6 @@ func TestBindJSONRequiresSingleDocument(t *testing.T) {
 
 func TestHandlersAndHealth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 
 	engine := gin.New()
 	engine.GET("/ok", func(c *gin.Context) {

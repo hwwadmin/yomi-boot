@@ -31,7 +31,7 @@ import (
 type Deps struct {
 	DB              *gorm.DB
 	TxExecutor      tx.Executor
-	KafkaPublisher  yomikafka.PublisherService // 事件投递要求同步发布等待确认，自定义实现须提供 WaitsForAck() bool
+	KafkaPublisher  yomikafka.Sender // 事件投递要求同步发布等待确认，自定义实现须提供 WaitsForAck() bool
 	DistLockFactory distlock.DistLockFactory
 	Redis           yomiredis.RedisService
 	IDGenerator     snowflake.Generator
@@ -51,7 +51,7 @@ type Components struct {
 	inboxDlqHandler  *InboxDlqHandler
 	retentionCleaner *RetentionCleaner
 	processor        *outbox.Processor
-	kafkaPublisher   yomikafka.PublisherService
+	kafkaPublisher   yomikafka.Sender
 	txExecutor       tx.Executor
 	lockFactory      distlock.DistLockFactory
 
@@ -134,11 +134,6 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 		c.retentionCleaner = NewRetentionCleaner(runtime, outboxRepo, inboxRepo)
 	}
 
-	logger.InfoWithoutCtx("[消息队列事件]主体服务名",
-		"serviceName", runtime.ServiceName,
-		"outboxEnabled", runtime.OutboxEnabled,
-		"inboxEnabled", runtime.InboxEnabled,
-	)
 	return c, nil
 }
 
@@ -195,7 +190,7 @@ func (c *Components) Start(parentCtx context.Context) error {
 		return err
 	}
 	c.started = true
-	logger.InfoWithoutCtx("[消息队列事件]后台任务已启动",
+	logger.Info(c.runCtx, "[消息队列事件]后台任务已启动",
 		"serviceName", c.cfg.ServiceName,
 		"outboxEnabled", c.cfg.OutboxEnabled,
 		"inboxEnabled", c.cfg.InboxEnabled,
@@ -259,7 +254,7 @@ func (c *Components) scheduleTasks(runCtx context.Context, schedule roundrobin.S
 			return err
 		}
 	} else {
-		logger.InfoWithoutCtx("[消息队列事件]发布侧未启用，跳过发件箱后台任务")
+		logger.Info(runCtx, "[消息队列事件]发布侧未启用，跳过发件箱后台任务")
 	}
 
 	if c.cfg.InboxEnabled {

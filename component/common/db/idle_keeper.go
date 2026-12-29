@@ -100,14 +100,14 @@ func ensureMinIdle(ctx context.Context, sqlDB *sql.DB, minIdle, maxIdle int) err
 }
 
 // startIdleKeeper 启动最小空闲保活；返回 stop，可重复调用且幂等
-func startIdleKeeper(sqlDB *sql.DB, minIdle, maxIdle int, interval time.Duration) *idleKeeper {
+func startIdleKeeper(parent context.Context, sqlDB *sql.DB, minIdle, maxIdle int, interval time.Duration) *idleKeeper {
 	if minIdle <= 0 || sqlDB == nil {
 		return nil
 	}
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	k := &idleKeeper{
 		db:       sqlDB,
 		minIdle:  minIdle,
@@ -126,7 +126,7 @@ func (k *idleKeeper) loop(ctx context.Context) {
 	// panic 兜底：保活协程崩溃不得打崩进程；done 仍会关闭，Stop 不会卡住
 	defer func() {
 		if r := recover(); r != nil {
-			logger.ErrorWithoutCtx("数据库空闲连接保活 goroutine panic", "panic", r)
+			logger.Error(ctx, "数据库空闲连接保活 goroutine panic", "panic", r)
 		}
 	}()
 	ticker := time.NewTicker(k.interval)
@@ -140,7 +140,7 @@ func (k *idleKeeper) loop(ctx context.Context) {
 			err := ensureMinIdle(cctx, k.db, k.minIdle, k.maxIdle)
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				logger.WarnWithoutCtx("维持最小空闲连接失败", "min_idle", k.minIdle, "error", err)
+				logger.Warn(ctx, "维持最小空闲连接失败", "min_idle", k.minIdle, "error", err)
 			}
 		}
 	}

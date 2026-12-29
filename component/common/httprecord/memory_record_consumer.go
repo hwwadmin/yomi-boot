@@ -14,7 +14,8 @@ import (
 
 // MemoryRecordConsumerConfig 表示 HTTP 访问记录内存消费者参数
 type MemoryRecordConsumerConfig struct {
-	Workers int // Workers 是消费协程数
+	Ready   <-chan struct{} // 非空时等到应用就绪才允许消费
+	Workers int             // Workers 是消费协程数
 }
 
 // StartMemoryRecordConsumer 启动 HTTP 访问记录内存队列消费者
@@ -60,6 +61,15 @@ func StartMemoryRecordConsumer(
 		wg.Add(1)
 		go func(workerIndex int) {
 			defer wg.Done()
+			if cfg.Ready != nil {
+				select {
+				case <-cfg.Ready:
+				case <-runCtx.Done():
+					return
+				case <-svc.ctx.Done():
+					return
+				}
+			}
 			runMemoryRecordWorker(runCtx, svc, workerIndex, handler)
 		}(i)
 	}

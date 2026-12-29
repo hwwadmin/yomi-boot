@@ -6,20 +6,31 @@ import (
 	"testing"
 )
 
-// 检验可执行入口的实际传递依赖，防止新增基础包间接把标准预设带回精简应用。
+// 检验入口的实际传递依赖。精简应用不能通过日志、链路追踪或聚合包隐式引入 Web 栈。
 func TestMinimalDependencies(t *testing.T) {
-	for _, target := range []string{"./worker", "./minimal-http"} {
-		t.Run(target, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", target)
-			out, err := cmd.CombinedOutput()
+	web := []string{"github.com/gin-gonic/gin", "github.com/hwwadmin/yomi-boot/boot/server", "github.com/hwwadmin/yomi-boot/component/core/response"}
+	worker := []string{"gorm.io/", "github.com/segmentio/kafka-go", "github.com/hwwadmin/yomi-boot/component/common/oss"}
+	minimal := []string{"github.com/redis/go-redis/", "github.com/hwwadmin/yomi-boot/plugin/builtin"}
+	for _, tc := range []struct {
+		name               string
+		targets, forbidden []string
+	}{
+		{"worker", []string{"./worker"}, append(append(web, worker...), minimal...)},
+		{"minimal-http", []string{"./minimal-http"}, append(append(web, worker...), minimal...)},
+		{"stream-worker", []string{"./stream-worker"}, append(web, worker...)},
+		{"infrastructure", []string{"../plugin/builtin/db", "../plugin/builtin/event", "../plugin/builtin/kafka", "../plugin/builtin/redisstream", "../plugin/builtin/idempotency", "../plugin/builtin/logger"}, web},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"list", "-deps"}, tc.targets...)
+			out, err := exec.CommandContext(t.Context(), "go", args...).CombinedOutput()
 			if err != nil {
 				t.Fatalf("go list: %v\n%s", err, out)
 			}
 			for dep := range strings.Lines(string(out)) {
 				dep = strings.TrimSpace(dep)
-				for _, forbidden := range []string{"github.com/gin-gonic/gin", "gorm.io/", "github.com/segmentio/kafka-go", "github.com/redis/go-redis/", "github.com/hwwadmin/yomi-boot/plugin/builtin", "github.com/hwwadmin/yomi-boot/component/common/oss"} {
-					if strings.HasPrefix(dep, forbidden) {
-						t.Errorf("%s includes %s", target, dep)
+				for _, prefix := range tc.forbidden {
+					if strings.HasPrefix(dep, prefix) {
+						t.Errorf("%s includes %s", tc.name, dep)
 					}
 				}
 			}

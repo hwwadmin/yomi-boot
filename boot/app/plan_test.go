@@ -3,9 +3,12 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/plugin"
@@ -154,6 +157,68 @@ func TestBuilderEditsAndBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := New(Options{ShutdownTimeout: 100, StopReserve: 50, CloseReserve: 50}).Build(t.Context()); !errors.Is(err, ErrConfig) {
+		t.Fatal(err)
+	}
+}
+
+func TestPlanExplainsDependenciesAndShutdown(t *testing.T) {
+	worker := plugin.Fixed("job", plugin.Spec{Entry: plugin.Worker, Enabled: true, Requires: ports("data"), Optional: ports("log", "audit"), After: []string{"db"}, New: func() plugin.Unit { panic("dry run") }})
+	r := build(t, Options{ShutdownTimeout: 8 * time.Second}, worker, def("db", ports("data", "log"), nil))
+	p := r.Plan()
+	step := p.Steps[1]
+	want := []Edge{{"db", "requires", "data"}, {"db", "optional", "log"}, {"db", "after", ""}}
+	if !reflect.DeepEqual(step.Edges, want) || len(step.DependsOn) != 1 || step.Entry != plugin.Worker || p.Providers["data"] != "db" || p.Budget.CloseReserve != 2*time.Second || !reflect.DeepEqual(p.CloseOrder, []string{"job", "db"}) {
+		t.Fatal(p)
+	}
+	step.Edges[0].Provider = "other"
+	p.Providers["data"] = "other"
+	p.CloseOrder[0] = "other"
+	if next := r.Plan(); next.Providers["data"] != "db" || next.CloseOrder[0] != "job" || !reflect.DeepEqual(next.Steps[1].Edges, want) {
+		t.Fatal(next)
+	}
+}
+
+func TestRemovedPluginExplicitConfig(t *testing.T) {
+	type settings struct {
+		Enabled bool `mapstructure:"enabled"`
+	}
+	for _, tc := range []struct {
+		body     string
+		conflict bool
+	}{{"demo: {enabled: true}", true}, {"demo: {enabled: false}", false}, {"{}", false}} {
+		t.Run(tc.body, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			b := New(Options{ConfigPath: path})
+			if err := b.Section(func() config.Section { return config.NewSection("demo", &settings{}, nil) }); err != nil {
+				t.Fatal(err)
+			}
+			d := plugin.Configured("sample", "demo", func(s *settings) plugin.Spec { return plugin.Spec{Enabled: true, Fallback: !s.Enabled} })
+			if err := b.Use(d); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Remove("sample"); err != nil {
+				t.Fatal(err)
+			}
+			_, err := b.Build(t.Context())
+			if tc.conflict {
+				if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "sample") {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestOptionalProviderFailureAbortsInit(t *testing.T) {
+	cause := errors.New("log unavailable")
+	logger := plugin.Fixed("logger", plugin.Value(plugin.Define[string]("log"), nil, func(context.Context, plugin.Scope) (string, error) { return "", cause }, nil))
+	consumer := plugin.Fixed("job", plugin.Spec{Enabled: true, Optional: ports("log"), New: func() plugin.Unit { t.Error("consumer started"); return &testUnit{} }})
+	if err := build(t, Options{}, consumer, logger).Run(t.Context()); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
 }

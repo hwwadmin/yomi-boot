@@ -24,23 +24,44 @@ func PublisherDefinition() plugin.Definition {
 			Enabled:  true,
 			Provides: provides,
 			New: func() plugin.Unit {
-				r := &plugin.Resource{}
-				r.Open = func(ctx context.Context, s plugin.Scope) error {
-					pub, err := kafka.NewPublisher(ctx, c.ToPublisherConfig())
-					if err != nil {
-						return err
-					}
-					r.Release = func(context.Context) error { return pub.Close() }
-					if err = plugin.Provide(s, broker.Publish, pub); err != nil || !confirmed {
-						return err
-					}
-					if err = kafka.RequireBrokerAck(pub); err != nil {
-						return err
-					}
-					return plugin.Provide(s, broker.Confirmed, pub)
-				}
-				return r
+				return &publisherUnit{config: c.ToPublisherConfig(), confirmed: confirmed}
 			},
 		}
 	})
+}
+
+type publisherUnit struct {
+	config    kafka.PublisherConfig
+	confirmed bool
+	pub       kafka.ManagedPublisher
+}
+
+// 保留确认语义，但不向调用方暴露 Close 和 Drain。
+type sender struct{ kafka.Sender }
+
+func (s sender) WaitsForAck() bool { return kafka.RequireBrokerAck(s.Sender) == nil }
+
+func (u *publisherUnit) Init(ctx context.Context, s plugin.Scope) error {
+	pub, err := kafka.NewPublisher(ctx, u.config)
+	if err != nil {
+		return err
+	}
+	u.pub = pub
+	var port kafka.Sender = sender{pub}
+	if err = plugin.Provide(s, broker.Publish, port); err != nil || !u.confirmed {
+		return err
+	}
+	if err = kafka.RequireBrokerAck(port); err != nil {
+		return err
+	}
+	return plugin.Provide(s, broker.Confirmed, port)
+}
+
+func (u *publisherUnit) Drain(context.Context) error { return u.pub.Drain() }
+
+func (u *publisherUnit) Close(context.Context) error {
+	if u.pub == nil {
+		return nil
+	}
+	return u.pub.Close()
 }

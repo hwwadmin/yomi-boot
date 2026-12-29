@@ -64,7 +64,7 @@ func TestMustStartRedisStreamRecordConsumer(t *testing.T) {
 		client, cleanup := redistest.NewClient(t)
 		defer cleanup()
 
-		components, err := redisstream.NewComponents(redisstream.Config{}, client)
+		components, err := redisstream.NewComponents(t.Context(), redisstream.Config{}, client)
 		if err != nil {
 			t.Fatalf("NewComponents: %v", err)
 		}

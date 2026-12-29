@@ -225,9 +225,18 @@ func TestBlockedTaskProtectsDependencies(t *testing.T) {
 }
 
 func TestUnexpectedTaskExit(t *testing.T) {
-	r := build(t, Options{}, unit("worker", &testUnit{start: func(g plugin.Tasks) error { return g.Loop("job", func(plugin.Work) error { return nil }) }}))
-	if err := r.Run(t.Context()); !errors.Is(err, ErrTaskExited) {
-		t.Fatal(err)
+	failure := errors.New("lost consumer")
+	for name, job := range map[string]func(plugin.Work) error{
+		"return": func(plugin.Work) error { return nil },
+		"error":  func(plugin.Work) error { return failure },
+		"panic":  func(plugin.Work) error { panic("crash") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := build(t, Options{}, unit("worker", &testUnit{start: func(g plugin.Tasks) error { return g.Loop("job", job) }}))
+			if err := r.Run(t.Context()); !errors.Is(err, ErrTaskExited) || (name == "error" && !errors.Is(err, failure)) || r.Snapshot().Ready {
+				t.Fatal(err, r.Snapshot())
+			}
+		})
 	}
 }
 
@@ -385,5 +394,26 @@ func TestInflightHTTPFinishesBeforeDatabaseClose(t *testing.T) {
 	}
 	if !slices.Equal(order, []string{"write", "close"}) {
 		t.Fatal(order)
+	}
+}
+
+func TestObserverBackpressureDoesNotBlockShutdown(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	var defs []plugin.Definition
+	for i := range 24 {
+		defs = append(defs, unit(fmt.Sprintf("resource-%d", i), &testUnit{}))
+	}
+	r := build(t, Options{Observer: func(Event) { <-release }}, defs...)
+	if err := r.Run(t.Context()); !errors.Is(err, ErrConfig) {
+		t.Fatal(err)
+	}
+	s := r.Snapshot()
+	if s.Ready || s.DroppedEvents == 0 || len(s.History) != 4*len(defs) {
+		t.Fatal(s)
+	}
+	s.History[0].PluginID = "other"
+	if r.Snapshot().History[0].PluginID == "other" {
+		t.Fatal("snapshot is mutable")
 	}
 }

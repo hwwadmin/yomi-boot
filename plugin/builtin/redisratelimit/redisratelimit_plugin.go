@@ -14,9 +14,11 @@ const Name = "redisratelimit"
 func Definition() plugin.Definition {
 	return plugin.Configured(Name, SectionKey, func(c *BootConfig) plugin.Spec {
 		if !c.EnabledOrDefault() {
-			return plugin.Value(auth.Limit, nil, func(context.Context, plugin.Scope) (redisratelimit.LimitService, error) {
+			noop := plugin.Value(auth.Limit, nil, func(context.Context, plugin.Scope) (redisratelimit.LimitService, error) {
 				return redisratelimit.NewNoop(), nil
 			}, nil)
+			noop.Fallback = true
+			return noop
 		}
 		return plugin.Spec{
 			Enabled:  true,

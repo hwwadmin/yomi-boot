@@ -14,7 +14,7 @@ type BootConfig struct {
 	Name     string `mapstructure:"name"`     // Name 是服务名称
 	Env      string `mapstructure:"env"`      // Env 是当前运行环境
 	Version  string `mapstructure:"version"`  // Version 是当前版本号
-	Timezone string `mapstructure:"timezone"` // Timezone 是进程时区，启动时锁定到 time.Local，默认 UTC
+	Timezone string `mapstructure:"timezone"` // Timezone 是应用时区，默认 UTC
 }
 
 // ToConfig 转换为运行时配置并填充默认值

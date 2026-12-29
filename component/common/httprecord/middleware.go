@@ -166,7 +166,7 @@ func (m *HttpRecordMiddleware) buildRecord(
 	}
 
 	if record.ResponseBody != "" {
-		record.BizCode, record.BizMsg = parseBizResponse(record.ResponseBody)
+		record.BizCode, record.BizMsg = parseBizResponse(c, record.ResponseBody)
 	}
 
 	if record.StatusCode == 0 {
@@ -353,11 +353,8 @@ func collectRequestHeaders(r *http.Request, mask *masking.Service) map[string]st
 }
 
 // parseBizResponse 从响应 JSON 中解析业务 code 与 msg（经已注册 Encoder.Parse）
-func parseBizResponse(body string) (code, msg string) {
-	if !response.Registered() {
-		return "", ""
-	}
-	parsed, ok := response.Enc().Parse([]byte(body))
+func parseBizResponse(c *gin.Context, body string) (code, msg string) {
+	parsed, ok := response.For(c).Parse([]byte(body))
 	if !ok {
 		return "", ""
 	}

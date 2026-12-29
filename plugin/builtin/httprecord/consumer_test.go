@@ -134,3 +134,31 @@ func TestResolveConsumerGroupID(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryConsumerWaitsForReadiness(t *testing.T) {
+	b := builder(t, "  enabled: true\n  provider: memory\n")
+	called := make(chan struct{}, 1)
+	sink := plugin.Fixed("sink", plugin.Value(records.Handler, nil, func(context.Context, plugin.Scope) (httprecord.RecordHandler, error) {
+		return func(context.Context, *httprecord.HttpRecord) httprecord.RecordHandleResult {
+			called <- struct{}{}
+			return httprecord.HandleOK()
+		}, nil
+	}, nil))
+	send := plugin.Fixed("writer", plugin.Spec{Enabled: true, Requires: []plugin.Port{records.Service.Port()}, New: func() plugin.Unit {
+		return &plugin.Resource{Open: func(ctx context.Context, s plugin.Scope) error {
+			plugin.MustGet(s, records.Service).Handle(ctx, &httprecord.HttpRecord{Path: "/early"})
+			return nil
+		}}
+	}})
+	if err := b.Use(send, sink); err != nil {
+		t.Fatal(err)
+	}
+	r, err := b.Build(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 没有入口，启动检查之后必须回滚。已入队记录全部记作丢弃。
+	if err = r.Run(t.Context()); !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "discarded 1") || len(called) != 0 || r.Snapshot().Components.RecordDiscarded != 1 {
+		t.Fatalf("calls=%d err=%v", len(called), err)
+	}
+}

@@ -14,8 +14,8 @@ import (
 	redisv9 "github.com/redis/go-redis/v9"
 )
 
-// PublisherService 表示 Redis Stream 发布能力
-type PublisherService interface {
+// Sender 只授予 Redis Stream 消息发送权限。
+type Sender interface {
 	// Add 向指定 stream 追加一条消息（字段 map）
 	Add(ctx context.Context, stream string, values map[string]string) (id string, err error)
 	// AddBytes 将 payload 写入默认字段后追加
@@ -28,9 +28,20 @@ type PublisherService interface {
 	AddBytesAsync(ctx context.Context, stream string, payload []byte) error
 	// AddJSONAsync 序列化 JSON 后异步入队发布
 	AddJSONAsync(ctx context.Context, stream string, value any) error
+}
+
+// PublisherService 由拥有底层连接的组件持有。
+type PublisherService interface {
+	Sender
 	// Close 幂等关闭发布者，之后的发布调用返回错误；不关闭底层 Redis 客户端。
 	// NewPublisher 只标记关闭。NewComponents 返回的实现会先排空发布工作池，再标记关闭。
 	Close() error
+}
+
+// ManagedPublisher 先排空异步队列，所有使用者退出后再关闭同步发布端。
+type ManagedPublisher interface {
+	PublisherService
+	Drain() error
 }
 
 // Publisher 封装 Redis Stream 发布

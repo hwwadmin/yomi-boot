@@ -7,6 +7,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/hwwadmin/yomi-boot/component/core/logger/ginlog"
+
 	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/utf8util"
@@ -27,7 +29,7 @@ func TestShortWriteDoesNotRecordBusinessSuccess(t *testing.T) {
 	for _, asString := range []bool{false, true} {
 		svc := &recorderService{}
 		g := newTestEngine(t, Config{MiddlewareEnabled: true, RecordResponseBody: true}, svc, newTestMaskService(t))
-		g.Use(logger.Middleware(logger.AccessConfig{RecordBody: true}))
+		g.Use(ginlog.Middleware(logger.AccessConfig{RecordBody: true}))
 		g.GET("/", func(c *gin.Context) {
 			const body = `{"code":"OK","msg":"success"}`
 			var n int

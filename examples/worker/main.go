@@ -48,7 +48,10 @@ func process(ctx context.Context) {
 
 func run(ctx context.Context) error {
 	b := app.New(app.Options{})
-	if err := b.Use(plugin.Fixed("worker", plugin.Spec{Enabled: true, New: func() plugin.Unit { return worker{} }})); err != nil {
+	if err := b.Use(plugin.Fixed("worker", plugin.Spec{
+		Entry:   plugin.Worker,
+		Enabled: true, New: func() plugin.Unit { return worker{} },
+	})); err != nil {
 		return err
 	}
 	r, err := b.Build(ctx)

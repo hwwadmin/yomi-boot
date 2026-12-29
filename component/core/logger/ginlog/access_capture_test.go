@@ -1,4 +1,4 @@
-package logger
+package ginlog
 
 import (
 	"bytes"
@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hwwadmin/yomi-boot/component/core/logger"
 
 	"github.com/gin-gonic/gin"
 )
@@ -35,7 +37,7 @@ func (b *partialRequest) Close() error {
 func TestAccessCapturePreservesReadFailure(t *testing.T) {
 	original := &partialRequest{}
 	req := httptest.NewRequest(http.MethodPost, "/", original)
-	captured := captureRequestBody(req, AccessConfig{RecordBody: true}, nil)
+	captured := captureRequestBody(req, logger.AccessConfig{RecordBody: true}, nil)
 	if !original.closed || captured.OmittedReason != omitCaptureFailed || captured.Value != "" {
 		t.Fatalf("失败时应关闭原始流且不采集残片: closed=%t capture=%+v", original.closed, captured)
 	}
@@ -48,7 +50,7 @@ func TestAccessCapturePreservesReadFailure(t *testing.T) {
 		t.Fatalf("尾部: %q err=%v", rest, err)
 	}
 	empty := httptest.NewRequest(http.MethodPost, "/", errReadCloser{})
-	captureRequestBody(empty, AccessConfig{RecordBody: true}, nil)
+	captureRequestBody(empty, logger.AccessConfig{RecordBody: true}, nil)
 	if _, err := io.ReadAll(empty.Body); err == nil || err.Error() != "read" {
 		t.Fatalf("读取零字节时也应保留错误: %v", err)
 	}
@@ -57,14 +59,14 @@ func TestAccessCapturePreservesReadFailure(t *testing.T) {
 func TestCaptureRequestBody_EmptyAndImage(t *testing.T) {
 	empty := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(""))
 	empty.Header.Set("Content-Type", "application/json")
-	got := captureRequestBody(empty, AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
+	got := captureRequestBody(empty, logger.AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
 	if got.OmittedReason != "" || got.Value != "" {
 		t.Fatalf("空正文应直接返回: %+v", got)
 	}
 
 	image := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("png"))
 	image.Header.Set("Content-Type", "image/png")
-	got = captureRequestBody(image, AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
+	got = captureRequestBody(image, logger.AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
 	if got.OmittedReason != omitImageContent {
 		t.Fatalf("图片正文应省略: %+v", got)
 	}
@@ -96,7 +98,7 @@ func TestCaptureRequestBody_MultipartOmitted(t *testing.T) {
 	buf, contentType := buildMultipartBody(t)
 	req := httptest.NewRequest(http.MethodPost, "/upload", buf)
 	req.Header.Set("Content-Type", contentType)
-	got := captureRequestBody(req, AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
+	got := captureRequestBody(req, logger.AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
 	if got.OmittedReason != omitFileUpload {
 		t.Fatalf("multipart 正文应按 file_upload 省略: %+v", got)
 	}
@@ -115,20 +117,20 @@ func TestCaptureRequestBody_MultipartOmitted(t *testing.T) {
 // 只落 file_upload 省略原因，不落正文；且正文未被消费，handler 仍能正常解析表单
 func TestAccessMiddleware_MultipartBodyOmitted(t *testing.T) {
 	dir := t.TempDir()
-	closeFn, err := InitLogger("test-svc", "test", Config{
+	closeFn, err := logger.InitLogger("test-svc", "test", logger.Config{
 		Dir:      dir,
 		Level:    "info",
 		Rotation: testRotation(),
 	}, nil)
 	if err != nil {
-		t.Fatalf("InitLogger: %v", err)
+		t.Fatalf("logger.InitLogger: %v", err)
 	}
 	defer func() { _ = closeFn() }()
 
 	buf, contentType := buildMultipartBody(t)
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.Use(Middleware(AccessConfig{RecordBody: true, MaxBodyBytes: 1024}))
+	router.Use(Middleware(logger.AccessConfig{RecordBody: true, MaxBodyBytes: 1024}))
 	router.POST("/upload", func(c *gin.Context) {
 		if note := c.Request.FormValue("note"); note != "hello" {
 			t.Errorf("普通字段应可正常解析: %q", note)
@@ -140,7 +142,7 @@ func TestAccessMiddleware_MultipartBodyOmitted(t *testing.T) {
 	req.Header.Set("Content-Type", contentType)
 	router.ServeHTTP(httptest.NewRecorder(), req)
 
-	_ = Sync()
+	_ = logger.Sync()
 	accessPath := filepath.Join(dir, "access", "access.log")
 	assertFileContains(t, accessPath, `"body_omitted_reason":"file_upload"`)
 	assertFileNotContains(t, accessPath, "png-bytes")
@@ -182,7 +184,7 @@ func TestAccessCaptureDiscardsPartialResponse(t *testing.T) {
 		} else {
 			_, err = w.Write([]byte("tail"))
 		}
-		got := w.captureResult(AccessConfig{RecordBody: true}, nil, "application/json")
+		got := w.captureResult(logger.AccessConfig{RecordBody: true}, nil, "application/json")
 		if !errors.Is(err, io.ErrShortWrite) || got.Value != "" || got.OmittedReason != omitWriteFailed || got.Bytes != 15 {
 			t.Fatalf("短写结果=%+v err=%v", got, err)
 		}
@@ -190,39 +192,39 @@ func TestAccessCaptureDiscardsPartialResponse(t *testing.T) {
 }
 
 func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
-	if captureRequestBody(nil, AccessConfig{RecordBody: true}, nil).OmittedReason != "" {
+	if captureRequestBody(nil, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != "" {
 		t.Fatal("nil 请求应返回空采集结果")
 	}
 	imageReq := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString("png"))
 	imageReq.Header.Set("Content-Type", "image/png")
-	if captureRequestBody(imageReq, AccessConfig{RecordBody: true}, nil).OmittedReason != omitImageContent {
+	if captureRequestBody(imageReq, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != omitImageContent {
 		t.Fatal("图片正文应省略")
 	}
 	pdfReq := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString("pdf"))
 	pdfReq.Header.Set("Content-Type", "application/pdf")
-	if captureRequestBody(pdfReq, AccessConfig{RecordBody: true}, nil).OmittedReason != omitBinaryContent {
+	if captureRequestBody(pdfReq, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != omitBinaryContent {
 		t.Fatal("二进制正文应省略")
 	}
 	emptyBody := httptest.NewRequest(http.MethodPost, "/", nil)
 	emptyBody.Header.Set("Content-Type", "application/json")
 	emptyBody.Body = nil
-	if captureRequestBody(emptyBody, AccessConfig{RecordBody: true}, nil).OmittedReason != "" {
+	if captureRequestBody(emptyBody, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != "" {
 		t.Fatal("空 body 应直接返回")
 	}
 	failReq := httptest.NewRequest(http.MethodPost, "/", errReadCloser{})
 	failReq.Header.Set("Content-Type", "text/plain")
-	if captureRequestBody(failReq, AccessConfig{RecordBody: true, MaxBodyBytes: 0}, nil).OmittedReason != omitCaptureFailed {
+	if captureRequestBody(failReq, logger.AccessConfig{RecordBody: true, MaxBodyBytes: 0}, nil).OmittedReason != omitCaptureFailed {
 		t.Fatal("读取失败应标记采集失败")
 	}
 	zeroLen := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString("ab"))
 	zeroLen.ContentLength = 0
 	zeroLen.Header.Set("Content-Type", "text/plain")
-	got := captureRequestBody(zeroLen, AccessConfig{RecordBody: true, MaxBodyBytes: 8}, nil)
+	got := captureRequestBody(zeroLen, logger.AccessConfig{RecordBody: true, MaxBodyBytes: 8}, nil)
 	if got.Value != "ab" || got.Bytes != 2 {
 		t.Fatalf("零 Content-Length 应回填字节数: %+v", got)
 	}
 	headers := http.Header{"X-Empty": {}, "X-Long": {string(bytes.Repeat([]byte("a"), 20))}}
-	collected := collectHeaders(headers, AccessConfig{MaxFieldBytes: 4}, nil)
+	collected := collectHeaders(headers, logger.AccessConfig{MaxFieldBytes: 4}, nil)
 	if _, ok := collected["x-empty"]; ok || collected["x-long"] == "" {
 		t.Fatalf("header 采集结果 = %v", collected)
 	}
@@ -235,11 +237,11 @@ func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
 			t.Fatal(err)
 		}
 		writer.capture([]byte("more"))
-		image := writer.captureResult(AccessConfig{RecordBody: true}, nil, "image/png")
+		image := writer.captureResult(logger.AccessConfig{RecordBody: true}, nil, "image/png")
 		if image.OmittedReason != omitImageContent {
 			t.Fatal("响应图片应省略")
 		}
-		disabled := writer.captureResult(AccessConfig{}, nil, "text/plain")
+		disabled := writer.captureResult(logger.AccessConfig{}, nil, "text/plain")
 		if disabled.OmittedReason != omitAccessBodyDisabled {
 			t.Fatal("关闭正文时应给出原因")
 		}
@@ -256,12 +258,12 @@ func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	disabledAccess := false
-	router.Use(Middleware(AccessConfig{Enabled: &disabledAccess}))
+	router.Use(Middleware(logger.AccessConfig{Enabled: &disabledAccess}))
 	router.GET("/off", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/off", nil))
 
 	sampled := gin.New()
-	sampled.Use(Middleware(AccessConfig{
+	sampled.Use(Middleware(logger.AccessConfig{
 		RecordBody:   false,
 		SkipPaths:    []string{"/skip"},
 		MaxBodyBytes: 32,

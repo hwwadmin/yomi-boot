@@ -26,7 +26,7 @@ func ConsumerDefinition() plugin.Definition {
 						return err
 					}
 					r.Release = manager.CloseContext
-					return plugin.Provide[kafka.Subscriptions](s, broker.Consumers, manager)
+					return plugin.Provide[kafka.Subscriptions](s, broker.Consumers, struct{ kafka.Subscriptions }{manager})
 				}
 				return r
 			},

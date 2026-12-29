@@ -14,6 +14,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 )
 
 // Fetcher 发件箱抓取器
@@ -63,6 +64,14 @@ func (f *Fetcher) doTask(ctx context.Context) error {
 	rows, err := f.outboxRepo.FetchPending(ctx, f.cfg.ServiceName, size)
 	if err != nil {
 		return err
+	}
+	// FetchPending 按创建时间升序排列，复用现有查询，空批次归零。
+	if m := telemetry.From(ctx); m != nil {
+		var age time.Duration
+		if len(rows) > 0 && !rows[0].CreateTime.IsZero() {
+			age = max(0, time.Since(rows[0].CreateTime))
+		}
+		m.OutboxWait.Store(int64(age))
 	}
 	if len(rows) == 0 {
 		return nil

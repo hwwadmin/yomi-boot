@@ -15,6 +15,7 @@ func Definition() plugin.Definition {
 			return plugin.Disabled(SectionKey + ".enabled=false")
 		}
 		return plugin.Spec{
+			Entry:   plugin.Listener,
 			Enabled: true,
 			New:     func() plugin.Unit { return &unit{cfg: c.ToConfig()} },
 		}

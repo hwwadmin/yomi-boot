@@ -26,7 +26,7 @@ func TestManagedStopMidBatch(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
 	zero := int64(0)
-	components, err := NewComponents(Config{DefaultMaxLen: &zero, Count: 5, BlockMS: 100}, client)
+	components, err := NewComponents(t.Context(), Config{DefaultMaxLen: &zero, Count: 5, BlockMS: 100}, client)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,9 +1,11 @@
 package logger
 
 import (
+	"context"
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,19 +27,21 @@ const (
 // callerSkip 日志调用者跳过层级，补偿 component/core/logger、log.go 中 write/get 等包装层
 const callerSkip = 2
 
-// logHub 持有分流后的 zap logger 与异步 sink / 文件滚动器
-type logHub struct {
-	access   *zap.Logger
-	info     *zap.Logger
-	errorL   *zap.Logger
-	debug    *zap.Logger
-	maskSvc  *masking.Service
-	rotators []*FileRotator // rotators 是全部文件滚动器，停机时 flush 后 sync+close
-	sinks    []*asyncSink   // sinks 是全部异步 sink，停机时统一 flush/stop
-	cfg      Config
+// Logger 持有分流后的 zap logger 与异步 sink / 文件滚动器
+type Logger struct {
+	closeOnce sync.Once
+	closeErr  error
+	access    *zap.Logger
+	info      *zap.Logger
+	errorL    *zap.Logger
+	debug     *zap.Logger
+	maskSvc   *masking.Service
+	rotators  []*FileRotator // rotators 是全部文件滚动器，停机时 flush 后 sync+close
+	sinks     []*asyncSink   // sinks 是全部异步 sink，停机时统一 flush/stop
+	cfg       Config
 }
 
-var defaultHub atomic.Pointer[logHub]
+var defaultHub atomic.Pointer[Logger]
 
 // Flush 将各异步 sink 中在途日志落盘；timeout 为总预算，
 // 单个 sink 超时返回错误但不影响其余 sink。异步关闭时为无操作。
@@ -50,7 +54,7 @@ func Flush(timeout time.Duration) error {
 }
 
 // Flush 按总预算逐个刷新 sink；超时的 sink 记入错误
-func (h *logHub) Flush(timeout time.Duration) error {
+func (h *Logger) Flush(timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = defaultFlushTimeout
 	}
@@ -78,7 +82,7 @@ func Sync() error {
 	return hub.sync()
 }
 
-func (hub *logHub) sync() error {
+func (hub *Logger) sync() error {
 	flushErr := hub.Flush(defaultFlushTimeout)
 	var errs []error
 	for _, r := range hub.rotators {
@@ -89,9 +93,18 @@ func (hub *logHub) sync() error {
 	return errors.Join(append([]error{flushErr}, errs...)...)
 }
 
-// InitLogger 读取配置并初始化控制台 + 四文件日志路由，返回资源清理函数。
-// maskSvc 是注入的统一脱敏服务；是否调用由 cfg.MaskSensitive 在组件内聚判定。
-func InitLogger(serviceName, env string, logCfg Config, maskSvc *masking.Service) (func() error, error) {
+// InitLogger 为直接使用组件的进程设置默认日志。应用运行时使用独立的 New 实例。
+func InitLogger(serviceName, env string, cfg Config, mask *masking.Service) (func() error, error) {
+	l, err := New(serviceName, env, cfg, mask)
+	if err != nil {
+		return nil, err
+	}
+	defaultHub.Store(l)
+	return l.Close, nil
+}
+
+// New 创建独立日志输出，调用方拥有关闭责任。
+func New(serviceName, env string, logCfg Config, maskSvc *masking.Service) (*Logger, error) {
 	if err := logCfg.Normalize(); err != nil {
 		return nil, errors.Wrap(err, "日志配置校验失败")
 	}
@@ -100,13 +113,26 @@ func InitLogger(serviceName, env string, logCfg Config, maskSvc *masking.Service
 		maskSvc = nil
 	}
 
-	hub, err := newLogHub(serviceName, env, logCfg, maskSvc)
-	if err != nil {
-		return nil, err
-	}
-	defaultHub.Store(hub)
+	return newLogHub(serviceName, env, logCfg, maskSvc)
+}
 
-	cleanup := func() error {
+type contextKey struct{}
+
+func (hub *Logger) BindContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, contextKey{}, hub)
+}
+
+func fromContext(ctx context.Context) *Logger {
+	if ctx != nil {
+		if hub, ok := ctx.Value(contextKey{}).(*Logger); ok {
+			return hub
+		}
+	}
+	return defaultHub.Load()
+}
+
+func (hub *Logger) Close() error {
+	hub.closeOnce.Do(func() {
 		defaultHub.CompareAndSwap(hub, nil)
 		syncErr := hub.sync()
 		var closeErrs []error
@@ -118,16 +144,30 @@ func InitLogger(serviceName, env string, logCfg Config, maskSvc *masking.Service
 				closeErrs = append(closeErrs, err)
 			}
 		}
-		return errors.Join(append([]error{syncErr}, closeErrs...)...)
-	}
-	return cleanup, nil
+		hub.closeErr = errors.Join(append([]error{syncErr}, closeErrs...)...)
+	})
+	return hub.closeErr
 }
 
+type logClock struct{ location *time.Location }
+
+func (c logClock) Now() time.Time                       { return time.Now().In(c.location) }
+func (logClock) NewTicker(d time.Duration) *time.Ticker { return time.NewTicker(d) }
+
 // newLogHub 构建控制台 + 四文件分流的日志枢纽
-func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*logHub, error) {
+func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*Logger, error) {
+	location := time.Local
+	if cfg.Timezone != "" {
+		loc, err := time.LoadLocation(cfg.Timezone)
+		if err != nil {
+			return nil, err
+		}
+		location = loc
+	}
+	clock := zap.WithClock(logClock{location})
 	fileLevel := parseLevel(cfg.Level, zapcore.InfoLevel)
 
-	hub := &logHub{cfg: cfg, maskSvc: maskSvc}
+	hub := &Logger{cfg: cfg, maskSvc: maskSvc}
 	queueSize := cfg.AsyncQueueSize
 
 	// 控制台关闭时不构建 consoleCore，所有 Tee 仅挂文件 core；
@@ -157,6 +197,7 @@ func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*
 	makeRot := func(logType string) (*FileRotator, error) {
 		return NewFileRotator(RotatorOptions{
 			RootDir:       cfg.Dir,
+			Timezone:      cfg.Timezone,
 			LogType:       logType,
 			MaxSizeMB:     cfg.Rotation.MaxSizeMB,
 			RetentionDays: cfg.Rotation.RetentionDays,
@@ -200,20 +241,20 @@ func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*
 	if cfg.Access.ToConsole && consoleCore != nil {
 		accessCores = append(accessCores, consoleCore)
 	}
-	hub.access = zap.New(zapcore.NewTee(accessCores...), zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
+	hub.access = zap.New(zapcore.NewTee(accessCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
 
 	infoFileEnabler := andLevel(infoOrWarnLevel(), levelEnablerFrom(fileLevel))
 	infoCores := []zapcore.Core{newJSONFileCore(wrapSink(LogTypeInfo, infoRot), infoFileEnabler, LogTypeInfo)}
 	if consoleCore != nil {
 		infoCores = append(infoCores, consoleCore)
 	}
-	hub.info = zap.New(zapcore.NewTee(infoCores...), zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
+	hub.info = zap.New(zapcore.NewTee(infoCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
 
 	errorCores := []zapcore.Core{newJSONFileCore(wrapSink(LogTypeError, errorRot), errorAndAbove(), LogTypeError)}
 	if consoleCore != nil {
 		errorCores = append(errorCores, consoleCore)
 	}
-	hub.errorL = zap.New(zapcore.NewTee(errorCores...), zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
+	hub.errorL = zap.New(zapcore.NewTee(errorCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
 
 	if fileLevel <= zapcore.DebugLevel {
 		debugRot, err := makeRot(LogTypeDebug)
@@ -226,24 +267,24 @@ func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*
 		if consoleCore != nil {
 			debugCores = append(debugCores, consoleCore)
 		}
-		hub.debug = zap.New(zapcore.NewTee(debugCores...), zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
+		hub.debug = zap.New(zapcore.NewTee(debugCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
 	} else {
 		// level 高于 debug 时 debug 日志无处输出；保留空 logger 维持调用方 nil 安全
-		hub.debug = zap.New(zapcore.NewTee(), zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
+		hub.debug = zap.New(zapcore.NewTee(), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
 	}
 
 	return hub, nil
 }
 
 // addSink 为目标创建异步 sink 并登记，供 flush/stop 统一管理
-func (h *logHub) addSink(name string, dst io.Writer, queueSize int) io.Writer {
+func (h *Logger) addSink(name string, dst io.Writer, queueSize int) io.Writer {
 	sink := newAsyncSink(name, dst, queueSize)
 	h.sinks = append(h.sinks, sink)
 	return sink
 }
 
 // abort 构建失败路径：停止已创建的 sink 并关闭已创建的滚动器
-func (h *logHub) abort() {
+func (h *Logger) abort() {
 	for _, s := range h.sinks {
 		s.Stop()
 	}
@@ -379,9 +420,9 @@ func CurrentAccessConfig() AccessConfig {
 	return hub.cfg.Access
 }
 
-// currentMasking 返回当前文件日志的脱敏服务；未注入时为 nil（方法 nil 安全，等价透传）
-func currentMasking() *masking.Service {
-	hub := defaultHub.Load()
+// Masking 返回当前上下文的日志脱敏服务。
+func Masking(ctx context.Context) *masking.Service {
+	hub := fromContext(ctx)
 	if hub == nil {
 		return nil
 	}
@@ -391,5 +432,5 @@ func currentMasking() *masking.Service {
 // MaskQuery 用当前日志脱敏服务处理 query string，与 access 日志同一套服务。
 // 未初始化或未开启脱敏时原样返回。
 func MaskQuery(raw string) string {
-	return currentMasking().MaskQuery(raw)
+	return Masking(context.Background()).MaskQuery(raw)
 }

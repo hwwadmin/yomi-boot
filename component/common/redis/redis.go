@@ -53,7 +53,7 @@ func newClient(ctx context.Context, cfg Config) (*redis.Client, error) {
 		return nil, errors.Wrap(err, "redis连接验证失败")
 	}
 
-	logger.InfoWithoutCtx("初始化redis链接成功", "addr", addr, "db", cfg.DB)
+	logger.Info(ctx, "初始化redis链接成功", "addr", addr, "db", cfg.DB)
 
 	return client, nil
 }

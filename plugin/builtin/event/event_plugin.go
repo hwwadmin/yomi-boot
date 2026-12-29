@@ -23,6 +23,7 @@ func Definition() plugin.Definition {
 		}
 		cfg := c.ToConfig()
 		spec := plugin.Spec{
+			Entry:    plugin.Worker,
 			Enabled:  true,
 			Requires: []plugin.Port{base.App.Port(), database.Primary.Port(), database.Tx.Port(), cache.Locks.Port(), ids.Primary.Port()},
 			New:      func() plugin.Unit { return &unit{cfg: cfg} },

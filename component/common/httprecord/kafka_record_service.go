@@ -14,7 +14,7 @@ import (
 
 // KafkaHttpRecordService 通过 Kafka 异步发布 HTTP 访问记录
 type KafkaHttpRecordService struct {
-	publisher yomikafka.PublisherService
+	publisher yomikafka.Sender
 	topic     string
 }
 
@@ -22,7 +22,7 @@ var _ HttpRecordService = (*KafkaHttpRecordService)(nil)
 
 // NewKafkaHttpRecordService 创建 Kafka HTTP 访问记录服务
 // publisher 与 topic 为必填依赖，缺失时启动期 fail-fast
-func NewKafkaHttpRecordService(publisher yomikafka.PublisherService, topic string) *KafkaHttpRecordService {
+func NewKafkaHttpRecordService(publisher yomikafka.Sender, topic string) *KafkaHttpRecordService {
 	if publisher == nil {
 		panic("httprecord: NewKafkaHttpRecordService publisher 不能为 nil")
 	}

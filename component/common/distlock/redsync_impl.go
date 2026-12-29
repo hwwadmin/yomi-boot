@@ -10,6 +10,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 
 	"github.com/go-redsync/redsync/v4"
 	goredis "github.com/go-redsync/redsync/v4/redis/goredis/v9"
@@ -29,12 +30,14 @@ type redsyncFactory struct {
 
 // redsyncLock 是基于 redsync 的 Lock 实现
 type redsyncLock struct {
+	meter   *telemetry.Meter
 	factory *redsyncFactory // factory 是所属工厂
 	key     string          // key 是完整锁 Key（含前缀）
 	opts    LockOptions     // opts 是加锁参数
 
-	mu    sync.Mutex     // mu 保护本实例持锁状态
-	mutex *redsync.Mutex // mutex 是 redsync 互斥量，nil 表示未持锁
+	releasing bool           // 等待看门狗退出时会暂时释放 mu，同一轮只允许一次解锁。
+	mu        sync.Mutex     // mu 保护本实例持锁状态
+	mutex     *redsync.Mutex // mutex 是 redsync 互斥量，nil 表示未持锁
 
 	watchdogStop  chan struct{}      // watchdogStop 关闭后通知看门狗退出
 	watchdogDone  chan struct{}      // watchdogDone 在看门狗退出后关闭
@@ -94,7 +97,7 @@ func (l *redsyncLock) TryLock(ctx context.Context) (bool, error) {
 	err := mutex.TryLockContext(ctx)
 	if err == nil {
 		l.mutex = mutex
-		l.onHoldAcquiredLocked()
+		l.onHoldAcquiredLocked(ctx)
 		return true, nil
 	}
 	if mappedErr := mapLockContextError(ctx, err, false); mappedErr != nil {
@@ -139,17 +142,19 @@ func (l *redsyncLock) TryLockWithTimeout(ctx context.Context, timeout time.Durat
 // 若看门狗已标记 lost，仍会尝试 UnlockContext 清理 Redis 残留（用持锁 token 匹配，不会误删他人锁），
 // 但返回 ErrLockLost 提醒调用方锁已丢失。
 // 若 Redis 侧锁已失效（Key 过期/被删，或 Key 已被其他实例持有），同样清理本地持锁状态并
-// 返回 ErrLockLost；ErrLockNotHeld 仅表示实例从未持有或已释放。
+// 返回 ErrLockLost；ErrLockNotHeld 表示实例未持有、正在释放或已释放。
 func (l *redsyncLock) Unlock(ctx context.Context) error {
 	ctx = appctx.OrBackground(ctx)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.mutex == nil {
+	if l.mutex == nil || l.releasing {
 		return errors.Sentinel(ErrLockNotHeld)
 	}
 
+	l.releasing = true
+	defer func() { l.releasing = false }()
 	lost := l.lost
 	l.stopWatchdogLocked()
 	// stopWatchdogLocked 在 <-watchdogDone 期间会释放并重新获取 l.mu，
@@ -163,6 +168,7 @@ func (l *redsyncLock) Unlock(ctx context.Context) error {
 		// 必须清理状态，否则实例会永久停留在"持锁"状态且无法再次使用。
 		var taken *redsync.ErrTaken
 		if errors.Is(err, redsync.ErrLockAlreadyExpired) || errors.As(err, &taken) {
+			l.markLostLocked()
 			l.mutex = nil
 			l.lost = false
 			return errors.Sentinel(ErrLockLost)
@@ -172,13 +178,12 @@ func (l *redsyncLock) Unlock(ctx context.Context) error {
 		}
 		return errors.Wrap(err, "释放分布式锁失败")
 	}
+	if !ok {
+		l.markLostLocked()
+	}
 	l.mutex = nil
 	l.lost = false
-	if lost {
-		return errors.Sentinel(ErrLockLost)
-	}
-	if !ok {
-		// 当前单 pool 工厂下 UnlockContext 不会返回 (false, nil)；保留为防御分支。
+	if lost || !ok {
 		return errors.Sentinel(ErrLockLost)
 	}
 	return nil
@@ -205,7 +210,7 @@ func (l *redsyncLock) lockContextWithMutex(ctx context.Context, triesPerAttempt 
 		mutex := l.newMutex(triesPerAttempt)
 		if err := mutex.LockContext(ctx); err == nil {
 			l.mutex = mutex
-			l.onHoldAcquiredLocked()
+			l.onHoldAcquiredLocked(ctx)
 			return nil
 		} else if err := mapLockContextError(ctx, err, true); err != nil {
 			return err

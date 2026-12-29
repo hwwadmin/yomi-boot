@@ -16,6 +16,9 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
 
+	"github.com/hwwadmin/yomi-boot/component/common/kafka"
+	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
+	kg "github.com/segmentio/kafka-go"
 	"gorm.io/gorm"
 )
 
@@ -81,7 +84,7 @@ func TestProcessorAvailableCapacity(t *testing.T) {
 func newTestProcessor(
 	t *testing.T,
 	w worker.WorkerService,
-	pub *stubPublisher,
+	pub kafka.Sender,
 ) (*Processor, *gorm.DB, func()) {
 	t.Helper()
 	gormDB, outboxRepo, dlqRepo, cleanup := newOutboxTestDB(t)
@@ -562,4 +565,71 @@ func TestProcessorRejectsQueuedTaskAfterReclaim(t *testing.T) {
 	if err := db.First(&saved, row.ID).Error; err != nil || saved.Status != model.OutboxStatusSentSuccess {
 		t.Fatalf("最终状态异常: %v %v", saved.Status, err)
 	}
+}
+
+// broker 已确认但回写持续失败时允许补发，旧认领不能覆盖新状态。
+func TestOutboxRecoveryAfterBrokerAck(t *testing.T) {
+	ctx := t.Context()
+	broker := kafkatest.NewMockBroker(t, kafkatest.SeedTopics(1, "topic"))
+	pub := kafkatest.NewPublisher(t, broker)
+	defer func() {
+		if err := pub.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	p, db, cleanup := newTestProcessor(t, &stubWorker{}, pub)
+	defer cleanup()
+	row := mustInsertFetched(t, db, 305, "recovery")
+	unavailable := errors.New("writeback unavailable")
+	var failures int
+	if err := db.Callback().Update().Before("gorm:update").Register("test:fail-writeback", func(txn *gorm.DB) {
+		values, ok := txn.Statement.Dest.(map[string]any)
+		if ok && values["sent_time"] != nil && failures <= sentSuccessPersistRetryTimes {
+			failures++
+			_ = txn.AddError(unavailable)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.push(ctx, row); !errors.Is(err, unavailable) || failures != 1+sentSuccessPersistRetryTimes {
+		t.Fatalf("failures=%d err=%v", failures, err)
+	}
+	var stalled model.SysEventOutbox
+	if err := db.First(&stalled, row.ID).Error; err != nil || stalled.Status != model.OutboxStatusFetched || stalled.FetchToken == "" {
+		t.Fatalf("failed claim: %+v %v", stalled, err)
+	}
+	repo := p.outboxRepo
+	if n, err := repo.ResetFetchedTimeout(ctx, row.ServiceName, time.Now().Add(time.Minute), 10); err != nil || n != 1 {
+		t.Fatalf("reset: %d %v", n, err)
+	}
+	ids, token, err := repo.MarkFetchedBatch(ctx, []int64{row.ID}, time.Now())
+	if err != nil || len(ids) != 1 || token == "" || token == stalled.FetchToken {
+		t.Fatalf("reclaim: %v %v", ids, err)
+	}
+	if updated, err := repo.MarkSentSuccess(ctx, row.ID, time.Now(), stalled.FetchToken); err != nil || updated {
+		t.Fatalf("stale write: %v %v", updated, err)
+	}
+	row.FetchToken = token
+	if err = p.push(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	var saved model.SysEventOutbox
+	if err = db.First(&saved, row.ID).Error; err != nil || saved.Status != model.OutboxStatusSentSuccess {
+		t.Fatalf("final state: %+v %v", saved, err)
+	}
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, err := kg.DialLeader(probe, "tcp", broker.Addr(), row.Topic, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err = conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	end, err := conn.ReadLastOffset()
+	if err != nil || end != 2 {
+		t.Fatalf("broker end offset=%d err=%v", end, err)
+	}
+	t.Logf("writeback failures=%d broker end offset=%d status=%s", failures, end, saved.Status)
 }

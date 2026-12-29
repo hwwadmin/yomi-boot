@@ -6,9 +6,8 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/hwwadmin/yomi-boot/component/core/task"
-
 	"github.com/hwwadmin/yomi-boot/component/core/config"
+	"github.com/hwwadmin/yomi-boot/component/core/task"
 )
 
 // Port 同时标识能力名称和静态类型。相同类型的不同数据源使用不同名称。
@@ -43,11 +42,22 @@ func (k Key[T]) Port() Port            { return k.port }
 
 // Definition 只声明选择逻辑。Decide 和 New 不得获取资源。
 type Definition struct {
-	ID     string
-	Decide func(*config.Config) (Spec, error)
+	Section string // 指定配置段的定义移除后，Build 仍检查该段是否显式启用。
+	ID      string
+	Decide  func(*config.Config) (Spec, error)
 }
 
+// EntryKind 仅用于计划预览，实际常驻任务仍须在 Start 阶段登记。
+type EntryKind string
+
+const (
+	Listener EntryKind = "listener"
+	Worker   EntryKind = "worker"
+)
+
 type Spec struct {
+	Fallback bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。
+	Entry    EntryKind
 	Enabled  bool
 	Reason   string
 	Provides []Port
@@ -107,6 +117,12 @@ type Unit interface {
 	Close(context.Context) error
 }
 
+// ContextBinder 将实例的日志、追踪等上下文值传给依赖本节点的插件。
+// 只允许从传入上下文派生值，不能替换其取消信号或截止时间。按依赖顺序执行。
+type ContextBinder interface {
+	BindContext(context.Context) context.Context
+}
+
 type Starter interface {
 	Start(context.Context, Tasks) error
 }
@@ -118,6 +134,8 @@ type (
 
 // Tasks.Serve 立即启动监听，Loop 在应用就绪后才放行。常驻任务退出会通知应用。
 type Tasks interface {
+	// Ready 在首次通过全部启动检查时关闭。启动失败只取消 Active。
+	Ready() <-chan struct{}
 	Active() context.Context
 	Serve(string, func(Work) error) error
 	Loop(string, func(Work) error) error

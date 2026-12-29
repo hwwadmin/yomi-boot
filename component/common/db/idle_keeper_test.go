@@ -41,12 +41,12 @@ func TestIdleKeeperStopIdempotent(t *testing.T) {
 	var k *idleKeeper
 	k.Stop() // nil 安全
 
-	k = startIdleKeeper(nil, 2, 3, time.Second)
+	k = startIdleKeeper(t.Context(), nil, 2, 3, time.Second)
 	if k != nil {
 		t.Fatal("sqlDB=nil 不应启动 keeper")
 	}
 
-	k = startIdleKeeper(nil, 0, 0, time.Second)
+	k = startIdleKeeper(t.Context(), nil, 0, 0, time.Second)
 	if k != nil {
 		t.Fatal("minIdle=0 不应启动 keeper")
 	}
@@ -155,7 +155,7 @@ func TestIdleHelpers_Edges(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	keeper := startIdleKeeper(sqlDB, 1, 1, 0)
+	keeper := startIdleKeeper(t.Context(), sqlDB, 1, 1, 0)
 	if keeper == nil || keeper.interval != 30*time.Second {
 		t.Fatalf("非正巡检间隔应回退 30s: %+v", keeper)
 	}

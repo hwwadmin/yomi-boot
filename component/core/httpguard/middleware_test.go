@@ -11,14 +11,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
 )
 
 // TestMiddleware_RequestTimeout 验证写超时后返回 REQUEST_TIMEOUT
 func TestMiddleware_RequestTimeout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 
 	engine := gin.New()
 	engine.Use(Middleware(router.Config{WriteTimeoutSeconds: 3}))
@@ -46,7 +44,6 @@ func TestMiddleware_RequestTimeout(t *testing.T) {
 // TestMiddleware_MaxBodyBytes 验证请求体超限返回 REQUEST_BODY_TOO_LARGE
 func TestMiddleware_MaxBodyBytes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 
 	engine := gin.New()
 	engine.Use(Middleware(router.Config{
@@ -79,7 +76,6 @@ func TestMiddleware_MaxBodyBytes(t *testing.T) {
 // TestMiddleware_AllowsSmallBody 验证小请求体正常通过
 func TestMiddleware_AllowsSmallBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 
 	engine := gin.New()
 	engine.Use(Middleware(router.Config{
@@ -145,7 +141,6 @@ func TestMiddleware_InjectsDeadline(t *testing.T) {
 // TestMiddleware_UsesDefaultBodyLimit 验证默认请求体大小限制生效
 func TestMiddleware_UsesDefaultBodyLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 
 	engine := gin.New()
 	engine.Use(Middleware(router.Config{WriteTimeoutSeconds: 30}))

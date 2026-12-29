@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/internal/publishqueue"
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 )
@@ -19,20 +20,18 @@ var _ PublisherService = (*asyncPublisher)(nil)
 // 入队失败（队列满、等待超时、工作池未启动或已停止）直接返回错误，不改为同步发送。
 // 未提供工作池时，异步方法用调用方 ctx 当场发送。
 type asyncPublisher struct {
-	sync        PublisherService
-	worker      worker.WorkerService
-	sendTimeout time.Duration
+	sync  PublisherService
+	queue *publishqueue.Queue
 }
 
 // NewAsyncPublisher 创建带异步发送能力的 Redis Stream 发布者装饰器
-func NewAsyncPublisher(sync PublisherService, publishWorker worker.WorkerService, sendTimeout time.Duration) PublisherService {
+func NewAsyncPublisher(sync PublisherService, publishWorker worker.WorkerService, sendTimeout time.Duration) ManagedPublisher {
 	if sendTimeout <= 0 {
 		sendTimeout = defaultPublishSendTimeout
 	}
 	return &asyncPublisher{
-		sync:        sync,
-		worker:      publishWorker,
-		sendTimeout: sendTimeout,
+		sync:  sync,
+		queue: publishqueue.New(publishWorker, sendTimeout),
 	}
 }
 
@@ -62,7 +61,7 @@ func (p *asyncPublisher) AddAsync(ctx context.Context, stream string, values map
 	}
 	clonedStream := stream
 	clonedValues := cloneStringMap(values)
-	return p.enqueue(ctx, func(sendCtx context.Context) error {
+	return p.queue.Submit(ctx, func(sendCtx context.Context) error {
 		_, err := p.sync.Add(sendCtx, clonedStream, clonedValues)
 		return err
 	})
@@ -88,30 +87,14 @@ func (p *asyncPublisher) AddJSONAsync(ctx context.Context, stream string, value 
 	return p.AddBytesAsync(ctx, stream, payload)
 }
 
-// Close 先排空发布工作池，再释放底层发布者
-func (p *asyncPublisher) Close() error {
-	if p.worker != nil {
-		_ = p.worker.Close()
-		p.worker.Wait()
-	}
-	if p.sync != nil {
-		return p.sync.Close()
-	}
-	return nil
-}
+func (p *asyncPublisher) Drain() error { return p.queue.Drain() }
 
-// enqueue 把发送任务放入工作池。没有工作池时用调用方 ctx 当场发送。
-// 入队失败原样返回，不改为同步发送。
-func (p *asyncPublisher) enqueue(ctx context.Context, send func(context.Context) error) error {
-	if p.worker == nil {
-		return send(ctx)
+func (p *asyncPublisher) Close() error {
+	err := p.Drain()
+	if p.sync != nil {
+		return errors.Join(err, p.sync.Close())
 	}
-	return p.worker.SubmitContext(ctx, func(workerCtx context.Context) error {
-		// 发送 ctx 与工作池自身 ctx 解耦：工作池停机排空时会取消自身 ctx，排队任务仍须以独立超时完成发送
-		sendCtx, cancel := context.WithTimeout(context.WithoutCancel(workerCtx), p.sendTimeout)
-		defer cancel()
-		return send(sendCtx)
-	})
+	return err
 }
 
 // cloneStringMap 拷贝字符串 map，避免异步执行时与调用方共享底层数据

@@ -49,7 +49,10 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	// 每次从注册时的默认值重新绑定。即使某段解析失败，也不影响已有配置。
 	reg.loadMu.Lock()
 	defer reg.loadMu.Unlock()
-	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys()}
+	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys(), supplied: make(map[string]bool, len(rootKeys))}
+	for _, key := range rootKeys {
+		cfg.supplied[key] = true
+	}
 	for i, s := range reg.sections {
 		key := sectionKey(s.Key())
 		target := cloneSetting(reg.defaults[i]).Interface()

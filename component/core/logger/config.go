@@ -70,6 +70,7 @@ func (c AccessConfig) SampleRateOrDefault() float64 {
 //
 // 日志时间统一使用进程时区（启动时由 app.timezone 锁定，默认 UTC）；原 log.timezone 已移除。
 type Config struct {
+	Timezone       string            // 日志时间戳与文件轮转使用同一 IANA 时区
 	Dir            string            // 日志根目录（其下 access/info/error/debug）
 	Level          string            // 文件与控制台最低级别
 	ConsoleEnabled *bool             // 是否输出控制台日志；nil 默认 true

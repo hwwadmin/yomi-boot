@@ -101,13 +101,13 @@ func open(ctx context.Context, cfg Config) (*Conn, error) {
 			_ = sqlDB.Close()
 			return nil, err
 		}
-		keeper := startIdleKeeper(sqlDB, cfg.MinIdleConns, cfg.MaxIdleConns, maintainInterval(idleTimeout))
+		keeper := startIdleKeeper(ctx, sqlDB, cfg.MinIdleConns, cfg.MaxIdleConns, maintainInterval(idleTimeout))
 		if keeper != nil {
 			stop = keeper.Stop
 		}
 	}
 
-	logger.InfoWithoutCtx(
+	logger.Info(ctx,
 		"初始化数据库链接成功",
 		"type", string(cfg.Type),
 		"addr", cfg.Host+":"+fmt.Sprint(cfg.Port),

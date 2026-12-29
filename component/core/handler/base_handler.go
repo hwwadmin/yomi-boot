@@ -122,7 +122,7 @@ func BindAndHandleWithRequest[TIn any, TOut any](c *gin.Context, execute func(ct
 
 // WriteSuccess 输出成功响应
 func WriteSuccess(c *gin.Context, data any) {
-	response.Enc().EncodeSuccess(c, data)
+	response.For(c).EncodeSuccess(c, data)
 }
 
 // WriteFailure 输出失败响应

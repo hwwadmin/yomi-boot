@@ -50,17 +50,16 @@ func TestDefaultEncoderMarshalFailure(t *testing.T) {
 // TestDefaultEncoder_SuccessAndFailure 验证成功与失败响应编码
 func TestDefaultEncoder_SuccessAndFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	RegisterDefaultForTest(t)
 
 	rec := httptest.NewRecorder()
-	Enc().EncodeSuccess(newTestContext(rec), map[string]string{"id": "1"})
+	(DefaultEncoder{}).EncodeSuccess(newTestContext(rec), map[string]string{"id": "1"})
 	body := rec.Body.String()
 	if !strings.Contains(body, `"code":"OK"`) || !strings.Contains(body, `"msg":"success"`) {
 		t.Fatalf("成功响应: %s", body)
 	}
 
 	rec2 := httptest.NewRecorder()
-	Enc().EncodeFailure(newTestContext(rec2), errors.New("TOKEN_REQUIRED"))
+	(DefaultEncoder{}).EncodeFailure(newTestContext(rec2), errors.New("TOKEN_REQUIRED"))
 	if !strings.Contains(rec2.Body.String(), `"code":"TOKEN_REQUIRED"`) {
 		t.Fatalf("失败响应: %s", rec2.Body.String())
 	}
@@ -90,10 +89,9 @@ func TestWireFromErr_NilAndBiz(t *testing.T) {
 // TestDefaultEncoder_PageUnderData 验证分页载荷整体落在 data 下，顶层不出现 total
 func TestDefaultEncoder_PageUnderData(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	RegisterDefaultForTest(t)
 
 	rec := httptest.NewRecorder()
-	Enc().EncodeSuccess(newTestContext(rec), dto.NewPageOutput([]string{"a"}, 1))
+	(DefaultEncoder{}).EncodeSuccess(newTestContext(rec), dto.NewPageOutput([]string{"a"}, 1))
 
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -111,8 +109,8 @@ func TestDefaultEncoder_PageUnderData(t *testing.T) {
 		t.Fatalf("data 应为 {items,total}: %s", body["data"])
 	}
 
-	parsed, ok := Enc().Parse(rec.Body.Bytes())
-	if !ok || !Enc().IsSuccess(parsed.Code) {
+	parsed, ok := (DefaultEncoder{}).Parse(rec.Body.Bytes())
+	if !ok || !(DefaultEncoder{}).IsSuccess(parsed.Code) {
 		t.Fatalf("Parse 应识别本实现写出的 body: %+v ok=%v", parsed, ok)
 	}
 }

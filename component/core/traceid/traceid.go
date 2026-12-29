@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
-
-	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -19,22 +17,19 @@ const (
 	traceFlagsRecorded = "01"
 )
 
-// Middleware 为每个请求建立本跳 span，并把 traceparent 写进响应头。
-// 入站头合法时沿用追踪号和 flags，另建本跳 span；否则新开一条链路。
-func Middleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		rawTP, rawTS := "", ""
-		if c.Request != nil {
-			rawTP = c.Request.Header.Get(Traceparent)
-			rawTS = c.Request.Header.Get(Tracestate)
-		}
-		sc := continueOrNew(rawTP, rawTS)
-		if c.Request != nil {
-			c.Request = c.Request.WithContext(ContextWithSpanContext(c.Request.Context(), sc))
-		}
-		writeTraceparent(c.Writer.Header(), sc)
-		c.Next()
+// StartRequest 从入站请求延续链路，将本跳标识写入响应，返回绑定新 span 的请求。
+func StartRequest(req *http.Request, out http.Header) *http.Request {
+	var tp, ts string
+	if req != nil {
+		tp = req.Header.Get(Traceparent)
+		ts = req.Header.Get(Tracestate)
 	}
+	sc := continueOrNew(tp, ts)
+	writeTraceparent(out, sc)
+	if req == nil {
+		return nil
+	}
+	return req.WithContext(ContextWithSpanContext(req.Context(), sc))
 }
 
 // continueOrNew 接受一条入站 traceparent，或新开一条根链路。

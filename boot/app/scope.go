@@ -48,6 +48,9 @@ func (s *scope) Publish(p plugin.Port, v any) error {
 func (s *scope) finish(commit bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.outputs == nil {
+		return ErrState
+	}
 	defer func() { s.outputs = nil; s.inputs = nil }()
 	if !commit || s.failed != nil {
 		return s.failed

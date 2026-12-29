@@ -18,6 +18,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/task"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 
 	redisv9 "github.com/redis/go-redis/v9"
 )
@@ -491,6 +492,11 @@ func (c *consumer) processMessages(
 			}
 			// 批次最终确认或死信写入后才释放计数。
 			defer done()
+		}
+		if attempts[i] > 1 {
+			if m := telemetry.From(ctx); m != nil {
+				m.StreamRetries.Add(1)
+			}
 		}
 		result := invokeHandler(ctx, handler, entry)
 		if result == HandleDead {

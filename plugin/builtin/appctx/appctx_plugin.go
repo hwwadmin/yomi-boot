@@ -2,8 +2,6 @@ package appctxplugin
 
 import (
 	"context"
-	"errors"
-	"sync/atomic"
 
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/plugin"
@@ -12,21 +10,24 @@ import (
 
 const Name = "app"
 
-// 标准预设仍使用进程级时区、日志和编码器，不能并发驱动两个实例。
-var acquired atomic.Bool
-
 func Definition() plugin.Definition {
 	return plugin.Configured(Name, SectionKey, func(c *BootConfig) plugin.Spec {
 		cfg := c.ToConfig()
-		return plugin.Value(base.App, nil, func(context.Context, plugin.Scope) (appctx.AppCtx, error) {
-			if !acquired.CompareAndSwap(false, true) {
-				return nil, errors.New("app: 已有进程级应用在运行")
-			}
-			if err := appctx.LockTimezone(cfg.Timezone); err != nil {
-				acquired.Store(false)
-				return nil, err
-			}
-			return appctx.NewAppCtx(cfg.Name, cfg.Env, cfg.Version), nil
-		}, func(context.Context, appctx.AppCtx) error { acquired.Store(false); return nil })
+		return plugin.Spec{
+			Enabled:  true,
+			Provides: []plugin.Port{base.App.Port(), base.Location.Port()},
+			New: func() plugin.Unit {
+				return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
+					loc, err := appctx.LoadTimezone(cfg.Timezone)
+					if err != nil {
+						return err
+					}
+					if err = plugin.Provide(s, base.Location, loc); err != nil {
+						return err
+					}
+					return plugin.Provide[appctx.AppCtx](s, base.App, appctx.NewAppCtx(cfg.Name, cfg.Env, cfg.Version))
+				}}
+			},
+		}
 	})
 }

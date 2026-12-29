@@ -147,7 +147,7 @@ func TestRedisStreamServicePanics(t *testing.T) {
 	// 用真实组件充当非 nil publisher
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
-	components, err := redisstream.NewComponents(redisstream.Config{}, client)
+	components, err := redisstream.NewComponents(t.Context(), redisstream.Config{}, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestRedisStreamServicePanics(t *testing.T) {
 func TestRedisStreamServiceHandleNilRecord(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
-	components, err := redisstream.NewComponents(redisstream.Config{}, client)
+	components, err := redisstream.NewComponents(t.Context(), redisstream.Config{}, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestStartRedisStreamRecordConsumerDropsInvalid(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
 
-	components, err := redisstream.NewComponents(redisstream.Config{}, client)
+	components, err := redisstream.NewComponents(t.Context(), redisstream.Config{}, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestMemoryConsumerPanicRecovered(t *testing.T) {
 func TestRedisStreamServiceHandlePublishError(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
-	components, err := redisstream.NewComponents(redisstream.Config{}, client)
+	components, err := redisstream.NewComponents(t.Context(), redisstream.Config{}, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}

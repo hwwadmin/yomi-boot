@@ -8,15 +8,16 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
+	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 
 	kafkago "github.com/segmentio/kafka-go"
 )
 
-// PublisherService 表示 Kafka 消息发布能力接口。
+// Sender 只授予 Kafka 消息发送权限。
 // 同步调用返回后可以复用请求缓冲区。超时或取消时，在途消息的投递结果仍可能未知。
-type PublisherService interface {
+type Sender interface {
 	// Publish 向指定主题发布一条消息。相同内容的消息键进入同一分区；nil 键按轮询分散
 	Publish(ctx context.Context, req PublishRequest) error
 	// PublishBatch 批量发布多条消息
@@ -29,13 +30,24 @@ type PublisherService interface {
 	PublishBatchAsync(ctx context.Context, reqs []PublishRequest) error
 	// PublishJSONAsync 序列化 JSON 后异步入队发布；入队失败直接返回错误，策略同 PublishAsync
 	PublishJSONAsync(ctx context.Context, topic string, key string, value any) error
+}
+
+// PublisherService 由拥有底层连接的组件持有。
+type PublisherService interface {
+	Sender
 	// Close 释放生产者连接
 	Close() error
 }
 
+// ManagedPublisher 先排空异步队列，所有使用者退出后再关闭同步发布端。
+type ManagedPublisher interface {
+	PublisherService
+	Drain() error
+}
+
 // RequireBrokerAck 校验同步发布返回成功时是否已得到 broker 确认。
 // 事件组件的自定义发布者也必须显式声明此能力，普通 Kafka 发布不受限制。
-func RequireBrokerAck(p PublisherService) error {
+func RequireBrokerAck(p Sender) error {
 	provider, ok := p.(interface{ WaitsForAck() bool })
 	if !ok || !provider.WaitsForAck() {
 		return errors.Sentinel(ErrBrokerAckRequired)
@@ -49,7 +61,8 @@ func (p *syncPublisher) WaitsForAck() bool {
 }
 
 // NewPublisher 根据生产者配置创建 Kafka 生产者；ctx 约束连接验证，发布工作池随生产者创建并启动
-func NewPublisher(ctx context.Context, cfg PublisherConfig) (PublisherService, error) {
+func NewPublisher(ctx context.Context, cfg PublisherConfig) (ManagedPublisher, error) {
+	ctx = appctx.OrBackground(ctx)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -69,14 +82,14 @@ func NewPublisher(ctx context.Context, cfg PublisherConfig) (PublisherService, e
 
 	syncer := newSyncPublisher(writer)
 	publishWorkerCfg := buildPublishWorkerConfig(cfg.PublishWorker)
-	publishWorker, err := worker.NewWorker(publishWorkerCfg, context.Background())
+	publishWorker, err := worker.NewWorker(publishWorkerCfg, context.WithoutCancel(ctx))
 	if err != nil {
 		_ = syncer.Close()
 		return nil, err
 	}
 	publishWorker.Start()
 
-	logger.InfoWithoutCtx(
+	logger.Info(ctx,
 		"初始化 Kafka 生产者成功",
 		"brokers", strings.Join(conn.brokers, ","),
 		"security_protocol", NormalizeSecurityProtocol(cfg.Connection.SecurityProtocol),

@@ -11,6 +11,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 )
 
 // MemoryHttpRecordService 通过进程内内存队列异步处理 HTTP 访问记录
@@ -68,20 +69,17 @@ func (s *MemoryHttpRecordService) Handle(ctx context.Context, record *HttpRecord
 
 	s.consumerMu.Lock()
 	defer s.consumerMu.Unlock()
-	if s.sealed {
+	if s.sealed || s.ctx.Err() != nil {
 		s.stats.RejectedClosed++
-		return
-	}
-	select {
-	case <-s.ctx.Done():
-		s.stats.RejectedClosed++
+		if m := telemetry.From(ctx); m != nil {
+			m.RecordRejected.Add(1)
+		}
 		logger.Warn(ctx, "HTTP 访问记录内存队列已关闭，已丢弃",
 			traceid.Traceparent, record.TraceParent,
 			"path", record.Path,
 			"method", record.Method,
 		)
 		return
-	default:
 	}
 
 	// 记录异步消费，调用方在 Handle 返回后可以复用结构体和请求头。
@@ -93,6 +91,9 @@ func (s *MemoryHttpRecordService) Handle(ctx context.Context, record *HttpRecord
 		s.stats.Pending++
 	default:
 		s.stats.RejectedFull++
+		if m := telemetry.From(ctx); m != nil {
+			m.RecordRejected.Add(1)
+		}
 		logger.Warn(ctx, "HTTP 访问记录内存队列已满，已丢弃",
 			traceid.Traceparent, record.TraceParent,
 			"path", record.Path,

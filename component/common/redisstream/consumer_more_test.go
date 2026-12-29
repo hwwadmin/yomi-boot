@@ -490,7 +490,7 @@ func TestMustNewComponents(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
 
-	components := MustNewComponents(Config{PublishWorker: PublishWorkerConfig{WorkNum: 1, Size: 8}}, client)
+	components := MustNewComponents(t.Context(), Config{PublishWorker: PublishWorkerConfig{WorkNum: 1, Size: 8}}, client)
 	if components == nil || components.Publisher == nil || components.Consumer == nil {
 		t.Fatal("MustNewComponents 应返回完整组件")
 	}
@@ -506,12 +506,12 @@ func TestMustNewComponents(t *testing.T) {
 			t.Fatal("nil client 应 panic")
 		}
 	}()
-	MustNewComponents(Config{}, nil)
+	MustNewComponents(t.Context(), Config{}, nil)
 }
 
 // TestNewComponentsNilClient 验证装配阶段对 nil client 的校验
 func TestNewComponentsNilClient(t *testing.T) {
-	if _, err := NewComponents(Config{}, nil); err == nil {
+	if _, err := NewComponents(t.Context(), Config{}, nil); err == nil {
 		t.Fatal("nil client 应返回错误")
 	}
 }
@@ -578,7 +578,7 @@ func TestNewComponentsUsesConfiguredSendTimeout(t *testing.T) {
 	hook := &xaddDeadlineHook{seen: make(chan struct{})}
 	client.AddHook(hook)
 
-	components, err := NewComponents(Config{
+	components, err := NewComponents(t.Context(), Config{
 		PublishWorker: PublishWorkerConfig{WorkNum: 1, Size: 8, SendTimeoutSeconds: 2},
 	}, client)
 	if err != nil {

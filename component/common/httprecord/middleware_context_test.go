@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/core/traceid/gintrace"
+
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/httpguard"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
@@ -40,7 +42,7 @@ func TestMiddlewareHandleContextAlive(t *testing.T) {
 	svc := &ctxCaptureService{}
 	app := appctx.NewAppCtx("svc", "dev", "v1")
 	engine := gin.New()
-	engine.Use(traceid.Middleware())
+	engine.Use(gintrace.Middleware())
 	engine.Use(Middleware(svc, Config{MiddlewareEnabled: true}, app, nil))
 	engine.Use(httpguard.Middleware(router.Config{Port: 8080, ReadTimeoutSeconds: 10, WriteTimeoutSeconds: 15}))
 	engine.GET("/x", func(c *gin.Context) { c.String(http.StatusOK, "ok") })

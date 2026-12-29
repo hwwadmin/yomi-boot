@@ -79,7 +79,7 @@ func TestLoggerConfigMustInitAndAsyncEdges(t *testing.T) {
 	_ = MaskQuery("token=1")
 	closeFn()
 
-	if err := (&logHub{}).Flush(-1); err != nil {
+	if err := (&Logger{}).Flush(-1); err != nil {
 		t.Fatal(err)
 	}
 	block := make(chan struct{})
@@ -92,7 +92,7 @@ func TestLoggerConfigMustInitAndAsyncEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
-	flushErr := (&logHub{sinks: []*asyncSink{slow, fast}}).Flush(time.Nanosecond)
+	flushErr := (&Logger{sinks: []*asyncSink{slow, fast}}).Flush(time.Nanosecond)
 	close(block)
 	slow.Stop()
 	fast.Stop()

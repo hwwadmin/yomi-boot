@@ -23,7 +23,7 @@ type InboxDlqHandler struct {
 	cfg            cfg.Runtime
 	dlqRepo        *repo.InboxDlqRepo
 	inboxRepo      *repo.InboxRepo
-	kafkaPublisher yomikafka.PublisherService
+	kafkaPublisher yomikafka.Sender
 }
 
 // NewInboxDlqHandler 创建收件箱死信后台重投处理器
@@ -31,7 +31,7 @@ func NewInboxDlqHandler(
 	runtime cfg.Runtime,
 	dlqRepo *repo.InboxDlqRepo,
 	inboxRepo *repo.InboxRepo,
-	kafkaPublisher yomikafka.PublisherService,
+	kafkaPublisher yomikafka.Sender,
 ) *InboxDlqHandler {
 	return &InboxDlqHandler{
 		cfg:            runtime,

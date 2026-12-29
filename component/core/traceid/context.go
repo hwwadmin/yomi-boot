@@ -4,8 +4,6 @@ import (
 	"context"
 	"net/http"
 	"strings"
-
-	"github.com/gin-gonic/gin"
 )
 
 type spanContextKey struct{}
@@ -82,14 +80,6 @@ func SpanFromContext(ctx context.Context) SpanContext {
 // FromContext 返回本跳 traceparent。没有链路时返回空字符串。
 func FromContext(ctx context.Context) string {
 	return SpanFromContext(ctx).Traceparent()
-}
-
-// GetTraceparent 从 Gin 请求上下文读取本跳 traceparent。
-func GetTraceparent(c *gin.Context) string {
-	if c == nil || c.Request == nil {
-		return ""
-	}
-	return FromContext(c.Request.Context())
 }
 
 // SetTraceparent 给出站请求写入 traceparent。有 tracestate 时原样带上。没有链路时不写头。

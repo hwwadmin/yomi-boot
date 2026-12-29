@@ -8,6 +8,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
+
 	kafkago "github.com/segmentio/kafka-go"
 )
 
@@ -552,4 +554,20 @@ func TestReaderTimeoutRetriesSameOperationWhileParentActive(t *testing.T) {
 			t.Fatalf("局部超时应重试同一操作，不能提前退出、跳读或重新处理: %v %v", r.steps, err)
 		}
 	})
+}
+
+func TestKafkaRetryMetric(t *testing.T) {
+	var m telemetry.Meter
+	c := &consumer{reader: &scriptedReader{onCommit: func() {}}, maxHandlerRetries: 1}
+	calls := 0
+	err := c.processMessageWithRetry(m.Bind(t.Context()), func(context.Context, Message) ConsumeResult {
+		calls++
+		if calls == 1 {
+			return Retry()
+		}
+		return AckOK()
+	}, Message{}, kafkago.Message{})
+	if err != nil || calls != 2 || m.Snapshot().KafkaRetries != 1 {
+		t.Fatalf("attempts=%d stats=%+v err=%v", calls, m.Snapshot(), err)
+	}
 }

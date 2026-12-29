@@ -40,7 +40,8 @@ type FileRotator struct {
 	closed  bool
 
 	// cleanupMu 防止并发清理叠跑；清理不持 mu，避免阻塞 Write
-	cleanupMu sync.Mutex
+	cleanupMu   sync.Mutex
+	maintenance sync.WaitGroup
 }
 
 // RotatorOptions 创建 FileRotator 的参数
@@ -52,7 +53,7 @@ type RotatorOptions struct {
 	MaxBackups    int
 	MaxTotalMB    int
 	Compress      bool
-	Timezone      string // 为空时使用进程时区（由 app.timezone 在启动时锁定）
+	Timezone      string // 为空时使用进程时区
 }
 
 // NewFileRotator 创建并打开活跃日志文件
@@ -131,8 +132,10 @@ func (r *FileRotator) Sync() error {
 	return nil
 }
 
-// Close 关闭活跃文件
+// Close 封闭写入、关闭活跃文件并等待已经启动的压缩和清理任务退出。
 func (r *FileRotator) Close() error {
+	// scheduleCleanup 只在写锁内登记。释放锁后再等待，closed 保证不再新增任务。
+	defer r.maintenance.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
@@ -264,7 +267,7 @@ func (r *FileRotator) reopenActiveLocked() error {
 
 // scheduleCleanup 在后台先完成本次压缩，再用归档后的体积执行清理。
 func (r *FileRotator) scheduleCleanup(compressPath string) {
-	go func() {
+	r.maintenance.Go(func() {
 		defer func() {
 			if rec := recover(); rec != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "日志清理 goroutine panic: %v\n", rec)
@@ -280,7 +283,7 @@ func (r *FileRotator) scheduleCleanup(compressPath string) {
 		if err := r.cleanup(); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "日志清理失败: %v\n", err)
 		}
-	}()
+	})
 }
 
 // scanNextSeq 扫描目录得到指定日期下一可用历史序号（从 1 起）

@@ -9,6 +9,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 )
 
 // newTestLock 创建测试用 Lock 实例，返回锁及 Redis 资源清理函数
@@ -454,7 +455,8 @@ func TestUnlock_StolenLockReturnsErrLockLost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFactory 失败: %v", err)
 	}
-	ctx := context.Background()
+	var m telemetry.Meter
+	ctx := m.Bind(t.Context())
 	key := "test:unlock-stolen"
 	lock := factory.GetLock(key, WithTTL(5*time.Second))
 
@@ -473,6 +475,9 @@ func TestUnlock_StolenLockReturnsErrLockLost(t *testing.T) {
 		t.Fatalf("锁被抢清理后再次 Unlock 期望 ErrLockNotHeld，实际 %v", err)
 	}
 
+	if got := m.Snapshot().LockLosses; got != 1 {
+		t.Fatalf("losses=%d", got)
+	}
 	// 清掉他人的 Key，确认实例已清理、可重新加锁
 	if err := client.Del(ctx, key).Err(); err != nil {
 		t.Fatalf("Del 失败: %v", err)
@@ -482,5 +487,39 @@ func TestUnlock_StolenLockReturnsErrLockLost(t *testing.T) {
 	}
 	if err := lock.Unlock(ctx); err != nil {
 		t.Fatalf("重新 Unlock 失败: %v", err)
+	}
+}
+
+func TestConcurrentUnlockWhileWatchdogExits(t *testing.T) {
+	lock, cleanup := newTestLock(t, "test:unlock-join", WithTTL(10*time.Second), WithWatchdog(false))
+	defer cleanup()
+	l := lock.(*redsyncLock)
+	if err := l.Lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// 用通道控制看门狗退出时刻，让第二个调用准确落在第一个调用等待退出的窗口内。
+	stop, done := make(chan struct{}), make(chan struct{})
+	l.watchdogStop, l.watchdogDone = stop, done
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- l.Unlock(t.Context()) }()
+	<-stop
+	go func() { second <- l.Unlock(t.Context()) }()
+	select {
+	case err := <-second:
+		if !errors.Is(err, ErrLockNotHeld) {
+			t.Errorf("second unlock: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("second unlock entered watchdog wait")
+	}
+	close(done)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := l.TryLock(t.Context()); !ok || err != nil {
+		t.Fatalf("reuse: %v %v", ok, err)
+	}
+	if err := l.Unlock(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }

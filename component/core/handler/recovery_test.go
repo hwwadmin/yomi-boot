@@ -9,12 +9,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
 )
 
 func TestRecovery_PanicUsesFailureEnvelope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 	discardRecoveryLog(t)
 
 	engine := gin.New()
@@ -40,7 +38,6 @@ func TestRecovery_PanicUsesFailureEnvelope(t *testing.T) {
 
 func TestRecovery_SkipsWhenResponseWritten(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 	discardRecoveryLog(t)
 
 	engine := gin.New()

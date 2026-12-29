@@ -13,7 +13,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-// Start 登记远端订阅或准备内存消费者。HTTP 放行后才会产生新访问记录。
+// Start 登记远端订阅或准备内存消费者。内存队列可提前接收记录，就绪后统一消费。
 func (u *unit) Start(ctx context.Context, g plugin.Tasks) error {
 	if u.handler == nil {
 		return nil
@@ -21,7 +21,7 @@ func (u *unit) Start(ctx context.Context, g plugin.Tasks) error {
 	handler := withTraceparent(u.handler)
 	switch u.cfg.ProviderOrDefault() {
 	case httprecord.ProviderMemory:
-		cfg := httprecord.MemoryRecordConsumerConfig{Workers: u.cfg.Memory.WorkersOrDefault()}
+		cfg := httprecord.MemoryRecordConsumerConfig{Ready: g.Ready(), Workers: u.cfg.Memory.WorkersOrDefault()}
 		return httprecord.StartMemoryRecordConsumer(g.Active(), u.memory, cfg, handler)
 	case httprecord.ProviderKafka:
 		cfg := httprecord.KafkaRecordConsumerConfig{MaxRetries: u.cfg.Consumer.MaxRetry}

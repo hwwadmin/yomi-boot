@@ -2,7 +2,6 @@ package appctx
 
 import (
 	"strings"
-	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 )
@@ -15,7 +14,7 @@ type Config struct {
 	Name     string // Name 是服务名称
 	Env      string // Env 是当前运行环境
 	Version  string // Version 是当前版本号
-	Timezone string // Timezone 是进程时区，启动时锁定到 time.Local，默认 UTC
+	Timezone string // Timezone 是应用时区，默认 UTC
 }
 
 // Normalize 填充安全默认值
@@ -38,11 +37,6 @@ func (c Config) Validate() error {
 	if tz == "" {
 		return errors.New("timezone 不能为空")
 	}
-	if strings.EqualFold(tz, "Local") {
-		return errors.New("timezone 不支持 Local，请使用 IANA 时区名（如 UTC、Asia/Shanghai）")
-	}
-	if _, err := time.LoadLocation(tz); err != nil {
-		return errors.Wrap(err, "timezone 无效: %s", tz)
-	}
-	return nil
+	_, err := LoadTimezone(tz)
+	return err
 }

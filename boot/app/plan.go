@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/plugin"
@@ -12,10 +13,27 @@ import (
 
 // Plan 不携带工厂、配置或运行期资源。Steps 的逆序即释放顺序。
 type Plan struct {
-	Steps   []Step
-	Skipped []Skip
+	Providers  map[string]string
+	CloseOrder []string
+	Budget     Budget
+	Steps      []Step
+	Skipped    []Skip
 }
+type Budget struct {
+	StartupTimeout, ShutdownTimeout, StopReserve, CloseReserve time.Duration
+}
+
+// Edge 区分能力依赖和顺序约束。同一提供者可以满足多个输入。
+type Edge struct {
+	Provider   string
+	Kind       string
+	Capability string
+}
+
 type Step struct {
+	Fallback  bool
+	Entry     plugin.EntryKind
+	Edges     []Edge
 	ID        string
 	DependsOn []string
 	Provides  []string
@@ -25,24 +43,31 @@ type Step struct {
 type Skip struct{ ID, Reason string }
 
 type entry struct {
-	id   string
-	spec plugin.Spec
-	deps []*entry
+	id        string
+	spec      plugin.Spec
+	deps      []*entry
+	edges     []Edge
+	ancestors map[*entry]bool
 }
+
 type graph struct {
 	order   []*entry
 	skipped []Skip
 }
 
-func (g graph) plan() Plan {
-	p := Plan{Skipped: slices.Clone(g.skipped)}
+func (g graph) plan(opts Options) Plan {
+	p := Plan{Skipped: slices.Clone(g.skipped), Providers: make(map[string]string), Budget: Budget{opts.StartupTimeout, opts.ShutdownTimeout, opts.StopReserve, opts.CloseReserve}}
+	for i := len(g.order) - 1; i >= 0; i-- {
+		p.CloseOrder = append(p.CloseOrder, g.order[i].id)
+	}
 	for _, e := range g.order {
-		s := Step{ID: e.id}
+		s := Step{ID: e.id, Fallback: e.spec.Fallback, Entry: e.spec.Entry, Edges: slices.Clone(e.edges)}
 		for _, d := range e.deps {
 			s.DependsOn = append(s.DependsOn, d.id)
 		}
 		for _, k := range e.spec.Provides {
 			s.Provides = append(s.Provides, k.Name())
+			p.Providers[k.Name()] = e.id
 		}
 		for _, k := range e.spec.Requires {
 			s.Requires = append(s.Requires, k.Name())
@@ -55,6 +80,19 @@ func (g graph) plan() Plan {
 	return p
 }
 
+func decide(d plugin.Definition, cfg *config.Config) (plugin.Spec, error) {
+	var spec plugin.Spec
+	err := protect(func() error {
+		var err error
+		spec, err = d.Decide(cfg.Clone())
+		return err
+	})
+	if err != nil {
+		return plugin.Spec{}, &LifecycleError{ErrConfig, "decide", d.ID, err}
+	}
+	return spec, nil
+}
+
 func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) (graph, error) {
 	var g graph
 	var nodes []*entry
@@ -64,14 +102,9 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 		if err := ctx.Err(); err != nil {
 			return graph{}, err
 		}
-		var spec plugin.Spec
-		err := protect(func() error {
-			var err error
-			spec, err = d.Decide(cfg.Clone())
-			return err
-		})
+		spec, err := decide(d, cfg)
 		if err != nil {
-			return graph{}, &LifecycleError{ErrConfig, "decide", d.ID, err}
+			return graph{}, err
 		}
 		if !spec.Enabled {
 			byID[d.ID] = nil
@@ -109,7 +142,10 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 }
 
 func (e *entry) link(providers, byID map[string]*entry) error {
-	add := func(d *entry) {
+	add := func(d *entry, kind, capability string) {
+		if d != nil {
+			e.edges = append(e.edges, Edge{d.id, kind, capability})
+		}
 		if d != nil && !slices.Contains(e.deps, d) {
 			e.deps = append(e.deps, d)
 		}
@@ -130,14 +166,18 @@ func (e *entry) link(providers, byID map[string]*entry) error {
 		if !slices.Contains(d.spec.Provides, p) {
 			return fmt.Errorf("%w: %s requires %v, incompatible provider %s", ErrConflict, e.id, p, d.id)
 		}
-		add(d)
+		kind := "requires"
+		if slices.Contains(e.spec.Optional, p) {
+			kind = "optional"
+		}
+		add(d, kind, p.Name())
 	}
 	for _, id := range e.spec.After {
 		d, ok := byID[id]
 		if !ok {
 			return fmt.Errorf("%w: %s after unknown %s", ErrMissing, e.id, id)
 		}
-		add(d)
+		add(d, "after", "")
 	}
 	return nil
 }
@@ -157,6 +197,13 @@ func sortEntries(nodes []*entry) ([]*entry, error) {
 				blocked = e
 				continue
 			}
+			e.ancestors = make(map[*entry]bool)
+			for _, d := range e.deps {
+				e.ancestors[d] = true
+				for parent := range d.ancestors {
+					e.ancestors[parent] = true
+				}
+			}
 			order = append(order, e)
 			done[e] = true
 			blocked = nil
@@ -164,13 +211,20 @@ func sortEntries(nodes []*entry) ([]*entry, error) {
 		}
 		if blocked != nil {
 			// 残图中的每个节点都至少有一条未满足的边，沿边必能走到真实环路。
-			var path []string
+			var path, causes []string
 			for {
 				if i := slices.Index(path, blocked.id); i >= 0 {
-					return nil, fmt.Errorf("%w: %s", ErrCycle, strings.Join(append(path[i:], blocked.id), " -> "))
+					return nil, fmt.Errorf("%w: %s (%s)", ErrCycle, strings.Join(append(path[i:], blocked.id), " -> "), strings.Join(causes[i:], ", "))
 				}
 				path = append(path, blocked.id)
-				blocked = blocked.deps[slices.IndexFunc(blocked.deps, pending)]
+				next := blocked.deps[slices.IndexFunc(blocked.deps, pending)]
+				for _, edge := range blocked.edges {
+					if edge.Provider == next.id {
+						causes = append(causes, strings.TrimSpace(edge.Kind+" "+edge.Capability))
+						break
+					}
+				}
+				blocked = next
 			}
 		}
 	}

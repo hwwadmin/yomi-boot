@@ -1,4 +1,4 @@
-package logger
+package ginlog
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+
+	"github.com/hwwadmin/yomi-boot/component/core/logger"
 
 	"github.com/hwwadmin/yomi-boot/component/core/utils/ginutil"
 
@@ -17,7 +19,7 @@ import (
 var accessRandFloat64 = rand.Float64
 
 // Middleware 返回成对写入 access 文件的 Gin 中间件（入站 / 出站各一条）
-func Middleware(cfg AccessConfig) gin.HandlerFunc {
+func Middleware(cfg logger.AccessConfig) gin.HandlerFunc {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 8192
 	}
@@ -43,8 +45,8 @@ func Middleware(cfg AccessConfig) gin.HandlerFunc {
 			return
 		}
 
-		mask := currentMasking()
 		ctx := requestContext(c)
+		mask := logger.Masking(ctx)
 		method := ""
 		var ua, query string
 		if c.Request != nil {
@@ -64,7 +66,7 @@ func Middleware(cfg AccessConfig) gin.HandlerFunc {
 
 		// —— 入站快照：先缓冲，不落盘 ——
 		inboundKV := []any{
-			"direction", DirectionInbound,
+			"direction", logger.DirectionInbound,
 			"method", method,
 			"path", reqPath,
 			"client_ip", clientIP,
@@ -101,7 +103,7 @@ func Middleware(cfg AccessConfig) gin.HandlerFunc {
 		// 出站段 panic 不上抛（响应已写出），但必须留痕，否则对应请求的 access 日志会无声缺失
 		defer func() {
 			if p := recover(); p != nil {
-				Error(ctx, "access 出站落盘 panic", "method", method, "path", reqPath, "panic", p, "stack", string(debug.Stack()))
+				logger.Error(ctx, "access 出站落盘 panic", "method", method, "path", reqPath, "panic", p, "stack", string(debug.Stack()))
 			}
 		}()
 
@@ -125,7 +127,7 @@ func Middleware(cfg AccessConfig) gin.HandlerFunc {
 		respHeaders := collectHeaders(c.Writer.Header(), cfg, mask)
 
 		outboundKV := []any{
-			"direction", DirectionOutbound,
+			"direction", logger.DirectionOutbound,
 			"method", method,
 			"path", reqPath,
 			"route", route,
@@ -158,8 +160,8 @@ func Middleware(cfg AccessConfig) gin.HandlerFunc {
 			outboundKV = append(outboundKV, "body_omitted_reason", respBody.OmittedReason)
 		}
 
-		Access(ctx, "http inbound", inboundKV...)
-		Access(requestContext(c), "http outbound", outboundKV...)
+		logger.Access(ctx, "http inbound", inboundKV...)
+		logger.Access(requestContext(c), "http outbound", outboundKV...)
 	}
 }
 

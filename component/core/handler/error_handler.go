@@ -22,7 +22,7 @@ func WriteBusinessError(c *gin.Context, err error) {
 func WriteBusinessErrorWithFallback(c *gin.Context, err error, fallback error) {
 	out := normalizeFailure(err, fallback)
 	logFailure(c, out)
-	response.Enc().EncodeFailure(c, out)
+	response.For(c).EncodeFailure(c, out)
 }
 
 // LogRequestError 记录接口请求异常日志
@@ -98,7 +98,7 @@ func logFailure(c *gin.Context, err error) {
 			"clientIP", ginutil.ClientIP(c),
 		}, keysAndValues...)
 		if r.URL.RawQuery != "" {
-			keysAndValues = append(keysAndValues, "query", logger.MaskQuery(r.URL.RawQuery))
+			keysAndValues = append(keysAndValues, "query", logger.Masking(logCtx).MaskQuery(r.URL.RawQuery))
 		}
 	}
 	logger.Error(logCtx, "接口请求异常", keysAndValues...)

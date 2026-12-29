@@ -32,7 +32,7 @@ type DlqHandler struct {
 	cfg            cfg.Runtime
 	outboxRepo     *repo.OutboxRepo
 	dlqRepo        *repo.OutboxDlqRepo
-	kafkaPublisher yomikafka.PublisherService
+	kafkaPublisher yomikafka.Sender
 	txExecutor     tx.Executor
 	idGen          snowflake.Generator
 }
@@ -42,7 +42,7 @@ func NewDlqHandler(
 	runtime cfg.Runtime,
 	outboxRepo *repo.OutboxRepo,
 	dlqRepo *repo.OutboxDlqRepo,
-	kafkaPublisher yomikafka.PublisherService,
+	kafkaPublisher yomikafka.Sender,
 	txExecutor tx.Executor,
 	idGen snowflake.Generator,
 ) *DlqHandler {

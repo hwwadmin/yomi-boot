@@ -17,7 +17,6 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/common/token"
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
 )
 
@@ -301,7 +300,6 @@ func TestMiddlewareNilService(t *testing.T) {
 
 // TestMiddlewareRecordsBodyReadFailure 验证采集请求体失败时记为读失败、返回 INVALID_BODY，且不进入业务
 func TestMiddlewareRecordsBodyReadFailure(t *testing.T) {
-	response.RegisterDefaultForTest(t)
 	rec := &recorderService{}
 	cfg := Config{MiddlewareEnabled: true, RecordRequestBody: true, RecordResponseBody: true}
 	engine := newTestEngine(t, cfg, rec, nil)

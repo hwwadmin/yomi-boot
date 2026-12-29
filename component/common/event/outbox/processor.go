@@ -37,7 +37,7 @@ type Processor struct {
 	cfg            cfg.Runtime
 	outboxRepo     *repo.OutboxRepo
 	dlq            *DlqHandler
-	kafkaPublisher yomikafka.PublisherService
+	kafkaPublisher yomikafka.Sender
 	txExecutor     tx.Executor
 	worker         worker.WorkerService
 	queueSize      int        // queueSize 是发送队列的实际容量
@@ -51,7 +51,7 @@ func NewProcessor(
 	runtime cfg.Runtime,
 	outboxRepo *repo.OutboxRepo,
 	dlq *DlqHandler,
-	kafkaPublisher yomikafka.PublisherService,
+	kafkaPublisher yomikafka.Sender,
 	txExecutor tx.Executor,
 	parentCtx context.Context,
 ) (*Processor, error) {
@@ -252,6 +252,7 @@ func (p *Processor) publishClaimed(ctx context.Context, row model.SysEventOutbox
 		if !p.markSentSuccessWithRetry(persistCtx, &row, sentTime) {
 			logger.Error(ctx, "[消息队列事件]已发送成功但状态仍未回写成功，请尽快人工核查，避免超时回收后重复发送",
 				"eventId", row.EventID, "topic", row.Topic)
+			return errors.Wrap(updateErr, "发件箱消息已发送，状态回写重试耗尽")
 		}
 	} else if !updated {
 		logger.Warn(ctx, "[消息队列事件]发送成功但状态已非 FETCHED，跳过状态回写",
@@ -304,7 +305,11 @@ func (p *Processor) markSentSuccessWithRetry(ctx context.Context, row *model.Sys
 		logger.Error(ctx, "[消息队列事件]发送成功状态回写失败",
 			"retry", retry, "eventId", row.EventID, "topic", row.Topic, "error", updateErr)
 		if retry < sentSuccessPersistRetryTimes {
-			time.Sleep(sentSuccessPersistRetryInterval)
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(sentSuccessPersistRetryInterval):
+			}
 		}
 	}
 	return false

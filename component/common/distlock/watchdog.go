@@ -9,6 +9,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 )
 
 // watchdogInterval 返回看门狗续期间隔，默认 TTL/3
@@ -24,7 +25,8 @@ func (l *redsyncLock) watchdogInterval() time.Duration {
 }
 
 // onHoldAcquiredLocked 在成功持锁后启动看门狗；调用方须已持有 l.mu
-func (l *redsyncLock) onHoldAcquiredLocked() {
+func (l *redsyncLock) onHoldAcquiredLocked(ctx context.Context) {
+	l.meter = telemetry.From(ctx)
 	l.lost = false
 	l.holdStartedAt = time.Now()
 	if !l.opts.Watchdog {
@@ -119,6 +121,9 @@ func (l *redsyncLock) markLostLocked() {
 		return
 	}
 	l.lost = true
+	if l.meter != nil {
+		l.meter.LockLosses.Add(1)
+	}
 	if l.heldCancel != nil {
 		l.heldCancel()
 	}

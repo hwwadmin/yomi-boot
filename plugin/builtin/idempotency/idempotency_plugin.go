@@ -20,6 +20,7 @@ func Definition() plugin.Definition {
 			return plugin.Disabled(SectionKey + ".stale_cleaner_enabled=false")
 		}
 		return plugin.Spec{
+			Entry:    plugin.Worker,
 			Enabled:  true,
 			Requires: []plugin.Port{base.App.Port(), database.Primary.Port(), cache.Locks.Port()},
 			New: func() plugin.Unit {

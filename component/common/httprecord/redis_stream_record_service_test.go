@@ -17,7 +17,7 @@ func TestRedisStreamHttpRecordService_Handle(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
 
-	components, err := redisstream.NewComponents(redisstream.Config{}, client)
+	components, err := redisstream.NewComponents(t.Context(), redisstream.Config{}, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestRedisStreamHttpRecordService_Handle(t *testing.T) {
 func TestRecordConsumerStartsAtOldestUnlessExplicitlyLatest(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
-	components, err := redisstream.NewComponents(redisstream.Config{BlockMS: 100}, client)
+	components, err := redisstream.NewComponents(t.Context(), redisstream.Config{BlockMS: 100}, client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestStartRedisStreamRecordConsumer(t *testing.T) {
 	client, cleanup := redistest.NewClient(t)
 	defer cleanup()
 
-	components, err := redisstream.NewComponents(redisstream.Config{}, client)
+	components, err := redisstream.NewComponents(t.Context(), redisstream.Config{}, client)
 	if err != nil {
 		t.Fatalf("NewComponents: %v", err)
 	}

@@ -14,7 +14,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
 	sharederr "github.com/hwwadmin/yomi-boot/component/core/shared/error"
 )
 
@@ -41,9 +40,6 @@ func TestLogRequestError_MasksQueryLikeAccess(t *testing.T) {
 
 func TestNormalizeFailureKeepsCauseOutOfWireCode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	if !response.Registered() {
-		response.MustRegister(response.DefaultEncoder{})
-	}
 
 	t.Run("timeout", func(t *testing.T) {
 		rec, log := captureFailure(t, func(c *gin.Context) {
@@ -123,9 +119,6 @@ func TestNormalizeFailureKeepsCauseOutOfWireCode(t *testing.T) {
 
 func TestWriteBusinessError_NilBizAndFallback(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	if !response.Registered() {
-		response.MustRegister(response.DefaultEncoder{})
-	}
 
 	t.Run("nil request error", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())

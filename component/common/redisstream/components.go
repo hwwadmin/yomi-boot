@@ -5,6 +5,7 @@ package redisstream
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
@@ -16,12 +17,15 @@ import (
 
 // Components 聚合 Redis Stream 发布者与消费者管理器
 type Components struct {
-	Publisher PublisherService // Publisher 是消息发布者
+	Publisher ManagedPublisher // Publisher 是消息发布者
 	Consumer  *ConsumerManager // Consumer 是消费者管理器
 }
 
 // NewComponents 基于已有 Redis 客户端创建组件；不关闭 client
-func NewComponents(cfg Config, client *redisv9.Client) (*Components, error) {
+func NewComponents(ctx context.Context, cfg Config, client *redisv9.Client) (*Components, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if client == nil {
 		return nil, errors.New("redisstream: Redis client 不能为 nil")
 	}
@@ -33,14 +37,17 @@ func NewComponents(cfg Config, client *redisv9.Client) (*Components, error) {
 	syncPublisher := NewPublisher(client, runtime)
 
 	publishWorkerCfg := buildPublishWorkerConfig(cfg.PublishWorker)
-	publishWorker, err := worker.NewWorker(publishWorkerCfg, context.Background())
+	publishWorker, err := worker.NewWorker(publishWorkerCfg, context.WithoutCancel(ctx))
 	if err != nil {
 		_ = syncPublisher.Close()
 		return nil, err
 	}
 	publishWorker.Start()
 
-	logger.InfoWithoutCtx(
+	if runtime.KeyPrefix != "" && !strings.HasSuffix(runtime.KeyPrefix, ":") {
+		logger.Warn(ctx, "key_prefix 建议以 ':' 结尾，否则会与 stream 名直接粘连", "key_prefix", runtime.KeyPrefix)
+	}
+	logger.Info(ctx,
 		"初始化 Redis Stream 组件成功",
 		"key_prefix", runtime.KeyPrefix,
 		"default_maxlen", runtime.DefaultMaxLen,

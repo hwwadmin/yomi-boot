@@ -11,6 +11,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 )
 
 // TestFetcherFetchSize 验证抓取量不超过发送队列可用容量
@@ -56,15 +57,24 @@ func TestFetcherDoTask(t *testing.T) {
 	for i := range rows {
 		rows[i].ID = int64(i + 1)
 	}
+	rows[0].CreateTime = time.Now().Add(-time.Minute)
 	if err := gormDB.Create(&rows).Error; err != nil {
 		t.Fatalf("初始化发件箱数据失败: %v", err)
 	}
 
 	f := NewFetcher(cfg.Runtime{ServiceName: "svc", FetchSize: 10}, p.outboxRepo, p)
-	if err := f.doTask(context.Background()); err != nil {
+	var m telemetry.Meter
+	ctx := m.Bind(t.Context())
+	if err := f.doTask(ctx); err != nil {
 		t.Fatalf("抓取任务失败: %v", err)
 	}
 
+	if wait := m.Snapshot().OutboxWait; wait < 59*time.Second {
+		t.Fatalf("pending age: %v", wait)
+	}
+	if err := f.doTask(ctx); err != nil || m.Snapshot().OutboxWait != 0 {
+		t.Fatalf("empty poll: %v %v", m.Snapshot(), err)
+	}
 	if got := w.submitted(); got != 2 {
 		t.Fatalf("期望提交 2 条本服务 PENDING 事件，实际 %d 条", got)
 	}

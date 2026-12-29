@@ -7,6 +7,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/base"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/broker"
@@ -29,6 +30,7 @@ func Definition() plugin.Definition {
 			New:      func() plugin.Unit { return &unit{cfg: cfg, consume: consume} },
 		}
 		if consume {
+			spec.Entry = plugin.Worker
 			spec.Requires = append(spec.Requires, records.Handler.Port())
 		}
 		if cfg.ProviderOrDefault() == httprecord.ProviderMemory {
@@ -99,10 +101,13 @@ func (u *unit) Stop(ctx context.Context) error {
 	return u.memory.Wait(ctx)
 }
 
-func (u *unit) Close(context.Context) error {
+func (u *unit) Close(ctx context.Context) error {
 	if u.memory != nil {
 		u.memory.Close()
 		if stats := u.memory.Stats(); stats.Discarded != 0 {
+			if m := telemetry.From(ctx); m != nil {
+				m.RecordDiscarded.Add(uint64(stats.Discarded))
+			}
 			return fmt.Errorf("httprecord: discarded %d queued records", stats.Discarded)
 		}
 	}

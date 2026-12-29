@@ -2,8 +2,10 @@ package dbplugin
 
 import (
 	"context"
+	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/database"
 )
@@ -26,6 +28,13 @@ func Definition() plugin.Definition {
 						return err
 					}
 					r.Release = func(context.Context) error { return conn.Close() }
+					if meter := telemetry.From(ctx); meter != nil {
+						pool, err := conn.GORM().DB()
+						if err != nil {
+							return err
+						}
+						meter.TrackPool(func() (int64, time.Duration) { stats := pool.Stats(); return stats.WaitCount, stats.WaitDuration })
+					}
 					return plugin.Provide(s, database.Primary, database.Source{Root: conn.GORM(), Dialect: conn.Type()})
 				}
 				return r

@@ -53,27 +53,27 @@ func ErrorWithoutCtx(msg string, keysAndValues ...any) {
 
 // Access 写入 access 文件日志（不进入 info/error/debug 文件）
 func Access(ctx context.Context, msg string, keysAndValues ...any) {
-	keysAndValues = currentMasking().MaskKV(keysAndValues...)
+	keysAndValues = Masking(ctx).MaskKV(keysAndValues...)
 	fields := withTraceparent(ctx, kvToFields(keysAndValues...))
-	accessLogger().Info(msg, fields...)
+	accessLogger(ctx).Info(msg, fields...)
 }
 
 // write 写入指定级别日志。上下文有链路时写入那条 traceparent；没有时保留调用方传入的非空 traceparent。
 func write(ctx context.Context, level zapcore.Level, msg string, keysAndValues ...any) {
-	keysAndValues = currentMasking().MaskKV(keysAndValues...)
+	keysAndValues = Masking(ctx).MaskKV(keysAndValues...)
 	fields := withTraceparent(ctx, kvToFields(keysAndValues...))
 
 	switch level {
 	case zapcore.DebugLevel:
-		debugLogger().Debug(msg, fields...)
+		debugLogger(ctx).Debug(msg, fields...)
 	case zapcore.InfoLevel:
-		infoLogger().Info(msg, fields...)
+		infoLogger(ctx).Info(msg, fields...)
 	case zapcore.WarnLevel:
-		infoLogger().Warn(msg, fields...)
+		infoLogger(ctx).Warn(msg, fields...)
 	case zapcore.ErrorLevel:
-		errorLogger().Error(msg, fields...)
+		errorLogger(ctx).Error(msg, fields...)
 	default:
-		infoLogger().Warn(msg, append(fields, zap.String("unexpected_level", level.String()))...)
+		infoLogger(ctx).Warn(msg, append(fields, zap.String("unexpected_level", level.String()))...)
 	}
 }
 
@@ -124,32 +124,32 @@ func keepCallerTraceparent(fields []zap.Field) []zap.Field {
 }
 
 // accessLogger 返回 access 文件 logger，未初始化时回退开发模式 logger
-func accessLogger() *zap.Logger {
-	if hub := defaultHub.Load(); hub != nil && hub.access != nil {
+func accessLogger(ctx context.Context) *zap.Logger {
+	if hub := fromContext(ctx); hub != nil && hub.access != nil {
 		return hub.access
 	}
 	return fallbackLogger()
 }
 
 // infoLogger 返回 info 文件 logger（含控制台 Tee）
-func infoLogger() *zap.Logger {
-	if hub := defaultHub.Load(); hub != nil && hub.info != nil {
+func infoLogger(ctx context.Context) *zap.Logger {
+	if hub := fromContext(ctx); hub != nil && hub.info != nil {
 		return hub.info
 	}
 	return fallbackLogger()
 }
 
 // errorLogger 返回 error 文件 logger（含控制台 Tee）
-func errorLogger() *zap.Logger {
-	if hub := defaultHub.Load(); hub != nil && hub.errorL != nil {
+func errorLogger(ctx context.Context) *zap.Logger {
+	if hub := fromContext(ctx); hub != nil && hub.errorL != nil {
 		return hub.errorL
 	}
 	return fallbackLogger()
 }
 
 // debugLogger 返回 debug logger（文件或仅控制台）
-func debugLogger() *zap.Logger {
-	if hub := defaultHub.Load(); hub != nil && hub.debug != nil {
+func debugLogger(ctx context.Context) *zap.Logger {
+	if hub := fromContext(ctx); hub != nil && hub.debug != nil {
 		return hub.debug
 	}
 	return fallbackLogger()

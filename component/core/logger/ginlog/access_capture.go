@@ -1,10 +1,12 @@
-package logger
+package ginlog
 
 import (
 	"bytes"
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/hwwadmin/yomi-boot/component/core/logger"
 
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
@@ -53,7 +55,7 @@ func (r *failedRequestBody) Read(p []byte) (int, error) {
 }
 
 // captureRequestBody 读取并还原请求体，按 content-type 与配置决定是否省略
-func captureRequestBody(r *http.Request, cfg AccessConfig, mask *masking.Service) bodyCapture {
+func captureRequestBody(r *http.Request, cfg logger.AccessConfig, mask *masking.Service) bodyCapture {
 	out := bodyCapture{}
 	if r == nil {
 		return out
@@ -123,7 +125,7 @@ func omitReasonByContentType(ct string) string {
 }
 
 // collectHeaders 采集 HTTP Header，敏感键脱敏，超长值按 UTF-8 边界截断
-func collectHeaders(h http.Header, cfg AccessConfig, mask *masking.Service) map[string]string {
+func collectHeaders(h http.Header, cfg logger.AccessConfig, mask *masking.Service) map[string]string {
 	if len(h) == 0 {
 		return nil
 	}
@@ -200,7 +202,7 @@ func (w *accessBodyWriter) capture(b []byte) {
 }
 
 // captureResult 根据已采集缓冲与 content-type 生成 bodyCapture
-func (w *accessBodyWriter) captureResult(cfg AccessConfig, mask *masking.Service, contentType string) bodyCapture {
+func (w *accessBodyWriter) captureResult(cfg logger.AccessConfig, mask *masking.Service, contentType string) bodyCapture {
 	out := bodyCapture{ContentType: contentType}
 	if w.writeFailed {
 		out.OmittedReason = omitWriteFailed

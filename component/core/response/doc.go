@@ -1,7 +1,4 @@
-// Package response 定义 HTTP 响应编码器接口（Encoder）及其进程级全局注册
-//
-// 字段形状、成败语义与 HTTP 状态码均由实现决定。标准 HTTP 预设使用已注册的编码器或注册 DefaultEncoder。
-// 低层启动路径须在 main 中显式 MustRegister，禁止包 init 静默注册。
-//
-// @author zwei
+// Package response 定义 HTTP 响应编码和业务码解析契约。
+// 响应处理器和访问记录通过 For 取得同一个请求级编码器。
+// 标准应用在 server.Routing.Encoder 指定实现，独立 Gin 引擎可以安装 Middleware。
 package response

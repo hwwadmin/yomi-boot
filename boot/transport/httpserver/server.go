@@ -87,7 +87,10 @@ func Definition(newServer func() *http.Server) plugin.Definition {
 }
 
 func Spec(newServer func() *http.Server) plugin.Spec {
-	return plugin.Spec{Enabled: true, Requires: []plugin.Port{Handler.Port()}, New: func() plugin.Unit {
-		return &Listener{Server: newServer()}
-	}}
+	return plugin.Spec{
+		Entry:   plugin.Listener,
+		Enabled: true, Requires: []plugin.Port{Handler.Port()}, New: func() plugin.Unit {
+			return &Listener{Server: newServer()}
+		},
+	}
 }

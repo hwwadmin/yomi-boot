@@ -11,6 +11,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/task"
+	"github.com/hwwadmin/yomi-boot/internal/telemetry"
 
 	kafkago "github.com/segmentio/kafka-go"
 )
@@ -140,7 +141,7 @@ func NewConsumerManager(ctx context.Context, cfg ConsumerManagerConfig) (Manager
 		return nil, errors.Wrap(err, "kafka连接验证失败")
 	}
 
-	logger.InfoWithoutCtx(
+	logger.Info(ctx,
 		"初始化 Kafka 消费者管理器成功",
 		"brokers", strings.Join(conn.brokers, ","),
 		"security_protocol", NormalizeSecurityProtocol(cfg.Connection.SecurityProtocol),
@@ -410,6 +411,9 @@ func (c *consumer) processMessageWithRetry(
 			return nil
 		}
 
+		if m := telemetry.From(ctx); m != nil {
+			m.KafkaRetries.Add(1)
+		}
 		logConsumeRetry(ctx, msg, result)
 		if result != ConsumeRetryManaged {
 			retries++

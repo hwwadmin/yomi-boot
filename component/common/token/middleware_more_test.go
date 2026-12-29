@@ -15,7 +15,6 @@ import (
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
 )
 
 // newE2ETokenService 构建基于临时 Redis 的真实令牌服务（多端登录模式，无需分布式锁）
@@ -36,7 +35,6 @@ func newE2ETokenService(t *testing.T) token.TokenService {
 func newAuthRouter(t *testing.T, svc token.TokenService, cfg token.Config) (*gin.Engine, *int64) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	response.RegisterDefaultForTest(t)
 
 	var operatorID int64
 	router := gin.New()

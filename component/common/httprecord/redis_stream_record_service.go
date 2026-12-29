@@ -13,7 +13,7 @@ import (
 
 // RedisStreamHttpRecordService 通过 Redis Stream 异步发布 HTTP 访问记录
 type RedisStreamHttpRecordService struct {
-	publisher redisstream.PublisherService
+	publisher redisstream.Sender
 	stream    string
 }
 
@@ -21,7 +21,7 @@ var _ HttpRecordService = (*RedisStreamHttpRecordService)(nil)
 
 // NewRedisStreamHttpRecordService 创建 Redis Stream HTTP 访问记录服务
 // publisher 与 stream 为必填依赖，缺失时启动期 fail-fast
-func NewRedisStreamHttpRecordService(publisher redisstream.PublisherService, stream string) *RedisStreamHttpRecordService {
+func NewRedisStreamHttpRecordService(publisher redisstream.Sender, stream string) *RedisStreamHttpRecordService {
 	if publisher == nil {
 		panic("httprecord: NewRedisStreamHttpRecordService publisher 不能为 nil")
 	}
