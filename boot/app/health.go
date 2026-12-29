@@ -126,17 +126,13 @@ func (r *Runtime) monitor(n *node, probe plugin.HealthChecker, policy HealthPoli
 }
 
 func (r *Runtime) reportHealth(n *node, policy HealthPolicy, err error) {
-	if errors.Is(err, ErrBusy) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		r.requestStop(r.blockLocked(n, "health", err))
-		return
-	}
+	busy := errors.Is(err, ErrBusy)
 	now := time.Now()
 	h := HealthStatus{Policy: policy, CheckedAt: now, Healthy: err == nil, ErrorCode: errorCode(err), Err: err}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state != Checking && r.state != Running {
+	// 停机时忽略普通取消，但仍保留超时后才返回的资源占用。
+	if !busy && r.state != Checking && r.state != Running {
 		return
 	}
 	h.ChangedAt = n.health.ChangedAt
@@ -148,6 +144,10 @@ func (r *Runtime) reportHealth(n *node, policy HealthPolicy, err error) {
 		h.LastHealthyAt = now
 	}
 	n.health = h
+	if busy {
+		r.requestStop(r.blockLocked(n, "health", err))
+		return
+	}
 	if policy != Critical || !r.opts.PauseOnCriticalFailure {
 		return
 	}

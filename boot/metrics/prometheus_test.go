@@ -1,13 +1,121 @@
 package metrics
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/boot/app"
+	"github.com/hwwadmin/yomi-boot/plugin"
 )
+
+func TestBusyHealthIsVisibleAtShutdown(t *testing.T) {
+	for _, mode := range []string{"initial", "periodic", "late"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+				u := &plugin.MonitoredResource{Resource: plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}, Probe: func(ctx context.Context) error {
+					calls++
+					if mode == "periodic" && calls == 1 {
+						return nil
+					}
+					if mode == "late" {
+						<-ctx.Done()
+						time.Sleep(time.Millisecond)
+					}
+					return plugin.ErrBusy
+				}}
+				b := app.New(app.Options{HealthInterval: time.Second, HealthTimeout: time.Second, HealthPolicies: map[string]app.HealthPolicy{"storage": app.Critical}})
+				job := plugin.Job("worker", nil, func(plugin.Scope) plugin.StartFunc {
+					return func(_ context.Context, g plugin.Tasks) error {
+						return g.Loop("hold", func(w plugin.Work) error { <-w.Intake.Done(); return nil })
+					}
+				})
+				if err := b.Use(plugin.Fixed("storage", plugin.Spec{Enabled: true, New: func() plugin.Unit { return u }}), job); err != nil {
+					t.Fatal(err)
+				}
+				r, err := b.Build(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Run(t.Context()); !errors.Is(err, plugin.ErrBusy) {
+					t.Fatal(err)
+				}
+				s := r.Snapshot()
+				h := s.Health["storage"]
+				if s.Ready || s.Resources["storage"] != app.Protected || h.Healthy || !errors.Is(h.Err, plugin.ErrBusy) || h.ErrorCode != plugin.ErrBusy.Error() || h.CheckedAt.IsZero() || h.ChangedAt.IsZero() {
+					t.Fatalf("state=%s resource=%s health=%+v", s.State, s.Resources["storage"], h)
+				}
+				if mode == "periodic" && (h.LastHealthyAt.IsZero() || !h.ChangedAt.After(h.LastHealthyAt)) {
+					t.Fatal(h)
+				}
+				var buf strings.Builder
+				if err := WritePrometheus(&buf, s); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(buf.String(), `plugin_healthy{plugin="storage"} 0`) {
+					t.Fatal(buf.String())
+				}
+			})
+		})
+	}
+}
+
+func TestStartContractFailureIsRecordedOnce(t *testing.T) {
+	events := make(chan app.Event, 2)
+	b := app.New(app.Options{Observer: func(e app.Event) {
+		if e.Phase == "start" {
+			events <- e
+		}
+	}})
+	if err := b.Use(plugin.Job("empty", nil, func(plugin.Scope) plugin.StartFunc {
+		return func(context.Context, plugin.Tasks) error { return nil }
+	})); err != nil {
+		t.Fatal(err)
+	}
+	r, err := b.Build(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(t.Context()); !errors.Is(err, app.ErrContract) {
+		t.Fatal(err)
+	}
+	snap := r.Snapshot()
+	if snap.State != app.Failed || snap.Resources["empty"] != app.Released {
+		t.Fatal(snap)
+	}
+	var starts int
+	for _, p := range snap.History {
+		if p.Phase == "start" {
+			starts++
+			if !p.Failed || p.ErrorCode != app.ErrContract.Error() || p.Outcome != app.HookReturned {
+				t.Errorf("start result = %+v", p)
+			}
+		}
+	}
+	if starts != 1 {
+		t.Errorf("got %d start results", starts)
+	}
+	select {
+	case e := <-events:
+		if !errors.Is(e.Err, app.ErrContract) || e.PluginID != "empty" {
+			t.Errorf("start event = %+v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing start event")
+	}
+	var out strings.Builder
+	if err := WritePrometheus(&out, snap); err != nil {
+		t.Fatal(err)
+	}
+	const counter = `plugin_phase_failures_total{plugin="empty",phase="start"}`
+	if strings.Count(out.String(), counter) != 1 || !strings.Contains(out.String(), counter+" 1\n") {
+		t.Errorf("missing or repeated start failure in %s", out.String())
+	}
+}
 
 func TestPrometheus(t *testing.T) {
 	var out strings.Builder

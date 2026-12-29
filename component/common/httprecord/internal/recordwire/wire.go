@@ -1,7 +1,7 @@
-// Package httprecord 提供 HTTP 访问记录采集与处理能力
+// Package recordwire 提供 HTTP 访问记录采集与处理能力
 //
 // @author zwei
-package httprecord
+package recordwire
 
 import (
 	"time"
@@ -9,8 +9,8 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 )
 
-// wireRecord 是 Kafka 消息序列化结构
-type wireRecord struct {
+// Record 是队列消息序列化结构
+type Record struct {
 	TraceParent           string            `json:"traceparent"`
 	ServiceType           string            `json:"serviceType"`
 	ServiceVersion        string            `json:"serviceVersion"`
@@ -35,12 +35,12 @@ type wireRecord struct {
 	BizMsg                string            `json:"bizMsg,omitempty"`
 }
 
-// toWireRecord 将访问记录转换为 Kafka 消息结构
-func toWireRecord(record *accesslog.Record) wireRecord {
+// FromRecord 将访问记录转换为队列消息结构
+func FromRecord(record *accesslog.Record) Record {
 	if record == nil {
-		return wireRecord{}
+		return Record{}
 	}
-	return wireRecord{
+	return Record{
 		TraceParent:           record.TraceParent,
 		ServiceType:           record.ServiceType,
 		ServiceVersion:        record.ServiceVersion,
@@ -66,8 +66,8 @@ func toWireRecord(record *accesslog.Record) wireRecord {
 	}
 }
 
-// fromWireRecord 将 Kafka 消息结构转换为访问记录
-func fromWireRecord(wire wireRecord) *accesslog.Record {
+// ToRecord 将队列消息结构转换为访问记录
+func ToRecord(wire Record) *accesslog.Record {
 	if wire.Method == "" && wire.Path == "" && wire.TraceParent == "" {
 		return nil
 	}

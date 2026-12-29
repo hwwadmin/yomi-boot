@@ -27,6 +27,15 @@ func SessionFromContext(ctx context.Context) (*TokenSession, bool) {
 	return session, ok
 }
 
+// SessionIdentity 只暴露访问记录需要的用户和客户端信息，匿名请求返回零值。
+func SessionIdentity(ctx context.Context) (int64, string) {
+	session, _ := SessionFromContext(ctx)
+	if session == nil {
+		return 0, ""
+	}
+	return session.UserID, session.ClientType
+}
+
 // OperatorID 从令牌会话中返回当前操作者用户 ID
 func OperatorID(ctx context.Context) (int64, error) {
 	session, ok := SessionFromContext(ctx)

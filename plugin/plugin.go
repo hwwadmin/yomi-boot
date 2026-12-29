@@ -108,7 +108,7 @@ type Constraint struct{ IfPresent, Require Port }
 
 type Spec struct {
 	OnDemand       bool          // 仅在装配清单需要其输出时启用的适配器。
-	RunIfAvailable []Port        // 无输出入口只在存在任一指定能力时运行。
+	RunIfAvailable []Port        // 无输出入口至少命中一项才运行。同名但类型或分组不符会报错。
 	IntakeBlock    time.Duration // 显式配置的阻塞领取时长，0 使用适配器默认值。
 	Constraints    []Constraint
 	Fallback       bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。

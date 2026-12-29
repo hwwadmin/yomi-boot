@@ -1,11 +1,10 @@
-package httprecord
+package kafkaadapter
 
 import (
 	"testing"
 
-	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 )
 
 // TestMapRecordHandlerResultToKafka 验证 accesslog.Result 到 Kafka ConsumeResult 的映射

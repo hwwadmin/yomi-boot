@@ -1,7 +1,7 @@
 // HTTP 访问记录中间件的端到端测试：真实 gin 引擎 + 记录收集服务
 //
 // @author zwei
-package httprecord
+package ginrecord
 
 import (
 	"context"
@@ -13,11 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
 	"github.com/gin-gonic/gin"
-
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
 )
@@ -85,10 +84,10 @@ func newTestMaskService(t *testing.T) *masking.Service {
 }
 
 // newTestEngine 构建带记录中间件的 gin 引擎与收集服务；mask 为注入的脱敏服务，nil 表示不脱敏
-func newTestEngine(t *testing.T, cfg Config, svc accesslog.Service, mask *masking.Service) *gin.Engine {
+func newTestEngine(t *testing.T, cfg httprecord.Config, svc accesslog.Service, mask *masking.Service) *gin.Engine {
 	t.Helper()
 	engine := gin.New()
-	engine.Use(Middleware(svc, cfg, stubApp{}, mask))
+	engine.Use(Middleware(svc, cfg, stubApp{}, mask, token.SessionIdentity))
 	return engine
 }
 
@@ -109,7 +108,7 @@ func authenticatedRequest(method, target, body string) *http.Request {
 // TestMiddlewareCapturesFullRecord 验证开启全部开关时记录的完整采集与脱敏
 func TestMiddlewareCapturesFullRecord(t *testing.T) {
 	rec := &recorderService{}
-	cfg := Config{
+	cfg := httprecord.Config{
 		MiddlewareEnabled:  true,
 		RecordRequestBody:  true,
 		RecordResponseBody: true,
@@ -175,7 +174,7 @@ func TestMiddlewareCapturesFullRecord(t *testing.T) {
 // TestMiddlewareSkipsDisabledAndSkipPaths 验证总开关关闭与命中跳过路径时不采集
 func TestMiddlewareSkipsDisabledAndSkipPaths(t *testing.T) {
 	rec := &recorderService{}
-	cfg := Config{
+	cfg := httprecord.Config{
 		MiddlewareEnabled: true,
 		SkipPaths:         []string{"/health"},
 	}
@@ -210,7 +209,7 @@ func TestMiddlewareSkipsDisabledAndSkipPaths(t *testing.T) {
 // （即使注入了脱敏服务也原文直出：开关判定内聚在组件）
 func TestMiddlewareWithoutMasking(t *testing.T) {
 	rec := &recorderService{}
-	cfg := Config{
+	cfg := httprecord.Config{
 		MiddlewareEnabled:  true,
 		RecordRequestBody:  true,
 		RecordResponseBody: true,
@@ -249,7 +248,7 @@ func TestMiddlewareWithoutMasking(t *testing.T) {
 func TestMiddlewareTruncationFlags(t *testing.T) {
 	rec := &recorderService{}
 	four := 4
-	cfg := Config{
+	cfg := httprecord.Config{
 		MiddlewareEnabled:   true,
 		RecordRequestBody:   true,
 		RecordResponseBody:  true,
@@ -276,7 +275,7 @@ func TestMiddlewareTruncationFlags(t *testing.T) {
 // TestMiddlewareSafeInvokeRecoversPanic 验证记录处理 panic 不影响 HTTP 主链路
 func TestMiddlewareSafeInvokeRecoversPanic(t *testing.T) {
 	rec := &recorderService{panicOnHandle: true}
-	cfg := Config{MiddlewareEnabled: true}
+	cfg := httprecord.Config{MiddlewareEnabled: true}
 	engine := newTestEngine(t, cfg, rec, nil)
 	engine.GET("/boom", func(c *gin.Context) { c.Status(http.StatusOK) })
 
@@ -289,7 +288,7 @@ func TestMiddlewareSafeInvokeRecoversPanic(t *testing.T) {
 
 // TestMiddlewareNilService 验证未注入服务时请求正常完成
 func TestMiddlewareNilService(t *testing.T) {
-	cfg := Config{MiddlewareEnabled: true}
+	cfg := httprecord.Config{MiddlewareEnabled: true}
 	engine := newTestEngine(t, cfg, nil, nil)
 	engine.GET("/no-svc", func(c *gin.Context) { c.Status(http.StatusOK) })
 
@@ -303,7 +302,7 @@ func TestMiddlewareNilService(t *testing.T) {
 // TestMiddlewareRecordsBodyReadFailure 验证采集请求体失败时记为读失败、返回 INVALID_BODY，且不进入业务
 func TestMiddlewareRecordsBodyReadFailure(t *testing.T) {
 	rec := &recorderService{}
-	cfg := Config{MiddlewareEnabled: true, RecordRequestBody: true, RecordResponseBody: true}
+	cfg := httprecord.Config{MiddlewareEnabled: true, RecordRequestBody: true, RecordResponseBody: true}
 	engine := newTestEngine(t, cfg, rec, nil)
 	called := false
 	engine.POST("/api", func(c *gin.Context) {
@@ -343,7 +342,7 @@ func TestMiddlewareOmitsBinaryBodies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &recorderService{}
 			four := 4
-			cfg := Config{
+			cfg := httprecord.Config{
 				MiddlewareEnabled:   true,
 				RecordRequestBody:   true,
 				RecordResponseBody:  true,
@@ -390,7 +389,7 @@ func TestMiddlewareOmitsBinaryBodies(t *testing.T) {
 // TestMiddlewareSkipsResponseCaptureWhenDisabled 验证未记录响应体时不采集正文，状态码和请求体仍记录
 func TestMiddlewareSkipsResponseCaptureWhenDisabled(t *testing.T) {
 	rec := &recorderService{}
-	cfg := Config{
+	cfg := httprecord.Config{
 		MiddlewareEnabled:  true,
 		RecordRequestBody:  true,
 		RecordResponseBody: false,
@@ -428,5 +427,5 @@ func TestMiddlewareNilAppPanics(t *testing.T) {
 			t.Fatal("app 为 nil 应 panic")
 		}
 	}()
-	Middleware(nil, Config{}, nil, nil)
+	Middleware(nil, httprecord.Config{}, nil, nil, nil)
 }

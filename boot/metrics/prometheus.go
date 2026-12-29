@@ -11,7 +11,7 @@ import (
 )
 
 // WritePrometheus 导出一个应用的状态。标签只取插件 ID、固定阶段名和固定类别。
-// 每个钩子至多执行一次，持续时间为单次观测值，失败计数为 0 或 1。
+// 每个插件阶段只记录一次结果，包含该阶段的契约校验，失败计数为 0 或 1。
 func WritePrometheus(out io.Writer, s app.Snapshot) error {
 	// bufio.Writer 保留首次写失败，统一从 Flush 返回。
 	w := bufio.NewWriter(out)

@@ -10,7 +10,12 @@ type StartFunc func(context.Context, Tasks) error
 
 // Job 为只借用依赖的 Worker 绑定启动函数。bind 在 Init 执行，返回的函数不应保存 Scope。
 func Job(id string, needs []Port, bind func(Scope) StartFunc) Definition {
-	return Fixed(id, Spec{Entry: Worker, Enabled: true, Requires: needs, New: func() Unit { return &job{bind: bind} }})
+	return Fixed(id, JobSpec(needs, bind))
+}
+
+// JobSpec 用于按配置选择的 Worker，与 Job 共享入口及任务登记约束。
+func JobSpec(needs []Port, bind func(Scope) StartFunc) Spec {
+	return Spec{Entry: Worker, Enabled: true, Requires: needs, New: func() Unit { return &job{bind: bind} }}
 }
 
 type job struct {

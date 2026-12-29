@@ -1,7 +1,7 @@
-// Package httprecord 提供 HTTP 访问记录采集与处理能力
+// Package ginrecord 提供 HTTP 访问记录采集与处理能力
 //
 // @author zwei
-package httprecord
+package ginrecord
 
 import (
 	"bytes"
@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
-	"github.com/hwwadmin/yomi-boot/component/common/token"
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
@@ -26,8 +26,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/utils/ginutil"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/utf8util"
-
-	"github.com/gin-gonic/gin"
 )
 
 // truncatedSuffix 是请求体或响应体超出采集限制时的截断标记
@@ -36,12 +34,16 @@ const truncatedSuffix = "...[truncated]"
 // requestBodyReadFailed 是采集请求体失败时写入记录的正文
 const requestBodyReadFailed = "读body失败"
 
+// Identity 在请求结束时读取用户和客户端信息。无鉴权的应用可以传 nil。
+type Identity func(context.Context) (userID int64, clientType string)
+
 // HttpRecordMiddleware 表示 HTTP 访问记录采集中间件实例
 type HttpRecordMiddleware struct {
-	svc  accesslog.Service
-	cfg  Config
-	app  appctx.AppCtx
-	mask *masking.Service
+	identity Identity
+	svc      accesslog.Service
+	cfg      httprecord.Config
+	app      appctx.AppCtx
+	mask     *masking.Service
 }
 
 // Handler 返回当前中间件实例对应的 gin 中间件处理器
@@ -156,9 +158,8 @@ func (m *HttpRecordMiddleware) buildRecord(
 
 	record.RequestHeaders = collectRequestHeaders(r, m.mask)
 
-	if session, ok := token.SessionFromContext(r.Context()); ok && session != nil {
-		record.UserID = session.UserID
-		record.ClientType = session.ClientType
+	if m.identity != nil {
+		record.UserID, record.ClientType = m.identity(r.Context())
 	}
 
 	// 截断残片不是合法 JSON，无法按字段脱敏；为避免敏感字段原文落盘，截断时不记正文。
@@ -366,7 +367,7 @@ func parseBizResponse(c *gin.Context, body string) (code, msg string) {
 // Middleware 返回基于 accesslog.Service 与配置注入的 gin 中间件（gin.HandlerFunc）
 // svc 为可选依赖（为 nil 时跳过记录处理），app 为必填依赖缺失时启动期 fail-fast，
 // mask 为注入的统一脱敏服务；是否调用脱敏由 cfg.MaskSensitive 在组件内聚判定
-func Middleware(svc accesslog.Service, cfg Config, app appctx.AppCtx, mask *masking.Service) gin.HandlerFunc {
+func Middleware(svc accesslog.Service, cfg httprecord.Config, app appctx.AppCtx, mask *masking.Service, identity Identity) gin.HandlerFunc {
 	if app == nil {
 		panic("httprecord: Middleware app 不能为 nil")
 	}
@@ -375,9 +376,10 @@ func Middleware(svc accesslog.Service, cfg Config, app appctx.AppCtx, mask *mask
 		mask = nil
 	}
 	return (&HttpRecordMiddleware{
-		svc:  svc,
-		cfg:  cfg,
-		app:  app,
-		mask: mask,
+		identity: identity,
+		svc:      svc,
+		cfg:      cfg,
+		app:      app,
+		mask:     mask,
 	}).Handler()
 }

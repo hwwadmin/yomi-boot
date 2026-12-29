@@ -1,20 +1,21 @@
-// Package httprecord 提供 HTTP 访问记录采集与处理能力
+// Package kafkaadapter 提供 HTTP 访问记录采集与处理能力
 //
 // @author zwei
-package httprecord
+package kafkaadapter
 
 import (
 	"context"
 	"encoding/json"
 	"strings"
 
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/internal/recordwire"
+	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
-	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
+
+const defaultKafkaRecordMaxRetries = 3
 
 // KafkaConsumerID 是 HTTP 访问记录 Kafka 消费者在 ConsumerManager 中的标识
 const KafkaConsumerID = "httprecord"
@@ -69,7 +70,7 @@ func StartKafkaRecordConsumer(
 // KafkaHandler 复用消息解码和结果映射。
 func KafkaHandler(handler accesslog.Handler) yomikafka.ConsumeHandler {
 	return func(ctx context.Context, msg yomikafka.Message) yomikafka.ConsumeResult {
-		var wire wireRecord
+		var wire recordwire.Record
 		if err := json.Unmarshal(msg.Value, &wire); err != nil {
 			logger.Warn(ctx, "HTTP 访问记录消息反序列化失败，已丢弃",
 				"error", err,
@@ -80,7 +81,7 @@ func KafkaHandler(handler accesslog.Handler) yomikafka.ConsumeHandler {
 			return yomikafka.AckDrop()
 		}
 
-		record := fromWireRecord(wire)
+		record := recordwire.ToRecord(wire)
 		if record == nil {
 			logger.Warn(ctx, "HTTP 访问记录消息内容无效，已丢弃",
 				"topic", msg.Topic,

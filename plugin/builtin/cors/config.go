@@ -44,7 +44,9 @@ func (c BootConfig) Validate() error {
 	return c.ToConfig().Validate()
 }
 
-// ConfigSection 返回 cors 配置段
-func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled"})
+// ConfigSection 将 CORS 开关绑定到 HTTP 预设的中间件集合。
+func ConfigSection[T any](layers plugin.Group[T]) func() config.Section {
+	return func() config.Section {
+		return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Provides: []plugin.Port{layers.Port()}})
+	}
 }

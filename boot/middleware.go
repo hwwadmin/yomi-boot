@@ -3,7 +3,7 @@ package boot
 import (
 	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot/server"
-	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/ginrecord"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/cors"
@@ -33,14 +33,14 @@ func standardMiddleware() []plugin.Definition {
 		}).ActivatedBy(corsplugin.SectionKey + ".enabled"),
 		plugin.Fixed("http.trace", server.Middleware(200, nil, func(plugin.Scope) gin.HandlerFunc { return gintrace.Middleware() })),
 		sectionMiddleware("http.record", httprecordplugin.SectionKey, func(c *httprecordplugin.BootConfig) plugin.Spec {
-			if !c.EnabledOrDefault() {
-				return plugin.Disabled("http_record.enabled=false")
+			if !c.CollectHTTP() {
+				return plugin.Disabled("http_record.middleware_enabled=false")
 			}
 			needs := []plugin.Port{records.Service.Port(), base.App.Port(), base.Masking.Port()}
 			return server.Middleware(300, needs, func(s plugin.Scope) gin.HandlerFunc {
-				return httprecord.Middleware(plugin.MustGet(s, records.Service), c.ToConfig(), plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking))
+				return ginrecord.Middleware(plugin.MustGet(s, records.Service), c.ToConfig(), plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking), token.SessionIdentity)
 			})
-		}),
+		}).ActivatedBy(httprecordplugin.SectionKey + ".middleware_enabled"),
 		sectionMiddleware("http.access", loggerplugin.SectionKey, func(c *loggerplugin.BootConfig) plugin.Spec {
 			if !c.ToConfig().Access.EnabledOrDefault() {
 				return plugin.Disabled("log.access.enabled=false")

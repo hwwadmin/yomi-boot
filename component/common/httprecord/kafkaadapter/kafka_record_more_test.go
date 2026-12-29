@@ -1,7 +1,7 @@
 // HTTP 访问记录 Kafka 发布服务与消费者的单元/端到端测试
 //
 // @author zwei
-package httprecord
+package kafkaadapter
 
 import (
 	"context"
@@ -10,11 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/internal/recordwire"
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
-
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 	kafkago "github.com/segmentio/kafka-go"
 )
 
@@ -111,7 +110,7 @@ func TestKafkaHttpRecordServiceHandle(t *testing.T) {
 		if reqs[0].Topic != "http.record" || string(reqs[0].Key) != "tr-1" {
 			t.Fatalf("发布请求不符: %+v", reqs[0])
 		}
-		var wire wireRecord
+		var wire recordwire.Record
 		if err := json.Unmarshal(reqs[0].Value, &wire); err != nil {
 			t.Fatalf("消息体应为合法 wire JSON: %v", err)
 		}
@@ -174,8 +173,8 @@ func TestKafkaRecordConsumerMaxRetries(t *testing.T) {
 		want       int
 	}{
 		{name: "未配置使用默认值", want: defaultKafkaRecordMaxRetries},
-		{name: "显式 0 不重试", configured: intPtr(0), want: 0},
-		{name: "显式 5", configured: intPtr(5), want: 5},
+		{name: "显式 0 不重试", configured: new(0), want: 0},
+		{name: "显式 5", configured: new(5), want: 5},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,7 +193,7 @@ func TestKafkaRecordConsumerMaxRetries(t *testing.T) {
 	}
 
 	if err := StartKafkaRecordConsumer(context.Background(), &stubConsumerManager{}, "id",
-		KafkaRecordConsumerConfig{Topics: []string{"t"}, GroupID: "g", MaxRetries: intPtr(-1)}, handler); err == nil {
+		KafkaRecordConsumerConfig{Topics: []string{"t"}, GroupID: "g", MaxRetries: new(-1)}, handler); err == nil {
 		t.Fatal("负最大重试次数应返回错误")
 	}
 }
@@ -327,10 +326,10 @@ func TestKafkaRecordHandleBudget(t *testing.T) {
 	svc.Handle(ctx, &accesslog.Record{TraceParent: "budget", Method: "GET", Path: "/x"})
 	elapsed := time.Since(start)
 
-	if elapsed < recordPublishBudget/2 {
+	if elapsed < recordwire.PublishBudget/2 {
 		t.Fatalf("调用方 ctx 已取消不应缩短投递预算，实际耗时 %v", elapsed)
 	}
-	if elapsed > recordPublishBudget+2*time.Second {
+	if elapsed > recordwire.PublishBudget+2*time.Second {
 		t.Fatalf("投递阻塞超出预算: %v", elapsed)
 	}
 }

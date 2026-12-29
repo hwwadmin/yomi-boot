@@ -29,24 +29,45 @@ func (p *plainSender) PublishJSON(_ context.Context, _, key string, _ any) error
 	return nil
 }
 
+type confirmingSender struct{ *plainSender }
+
+func (confirmingSender) WaitsForAck() bool { return true }
+
 func TestKafkaAdapterDemandAndAcknowledgement(t *testing.T) {
 	for _, tc := range []struct {
 		name, acks string
 		port       plugin.Port
+		confirmed  bool
+		remove     bool
 		want       error
 	}{
-		{"ordinary", "", broker.Publish.Port(), nil},
-		{"unconfirmed", ", required_acks: 0", events.Transport.Port(), nil},
-		{"confirmed unavailable", ", required_acks: 0", events.Confirmed.Port(), app.ErrMissing},
-		{"confirmed invalid sender", "", events.Confirmed.Port(), wire.ErrAckRequired},
+		{name: "ordinary", port: broker.Publish.Port()},
+		{name: "ordinary without adapter", port: broker.Publish.Port(), remove: true},
+		{name: "unconfirmed", acks: ", required_acks: 0", port: events.Transport.Port()},
+		{name: "confirmed unavailable", acks: ", required_acks: 0", port: events.Confirmed.Port(), want: app.ErrMissing},
+		{name: "confirmed invalid sender", port: events.Confirmed.Port(), want: wire.ErrAckRequired},
+		{name: "default checks all declared outputs", port: events.Transport.Port(), want: wire.ErrAckRequired},
+		{name: "acks one checks all declared outputs", acks: ", required_acks: 1", port: events.Transport.Port(), want: wire.ErrAckRequired},
+		{name: "default confirmed", port: events.Confirmed.Port(), confirmed: true},
+		{name: "acks all", acks: ", required_acks: -1", port: events.Transport.Port(), confirmed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := standard(t, 8082, "snowflake: {worker_id: 1}\nkafka: {publisher_enabled: true, dial_timeout_seconds: 3, brokers: [\"localhost:9092\"]"+tc.acks+"}\n")
 			if err := b.Remove("http.listen"); err != nil {
 				t.Fatal(err)
 			}
+			if tc.remove {
+				if err := b.Remove(kafkaplugin.EventTransportName); err != nil {
+					t.Fatal(err)
+				}
+			}
 			sender := &plainSender{}
-			publisher := plugin.Value(broker.Publish, nil, func(context.Context, plugin.Scope) (kafka.Sender, error) { return sender, nil }, nil)
+			publisher := plugin.Value(broker.Publish, nil, func(context.Context, plugin.Scope) (kafka.Sender, error) {
+				if tc.confirmed {
+					return confirmingSender{sender}, nil
+				}
+				return sender, nil
+			}, nil)
 			if err := b.Replace(kafkaplugin.PublisherName, plugin.Fixed(kafkaplugin.PublisherName, publisher)); err != nil {
 				t.Fatal(err)
 			}
@@ -57,17 +78,22 @@ func TestKafkaAdapterDemandAndAcknowledgement(t *testing.T) {
 				case broker.Publish.Port():
 					p := plugin.MustGet(s, broker.Publish)
 					send = func(ctx context.Context) error { return p.PublishJSON(ctx, "orders", "id", nil) }
-				case events.Transport.Port():
-					tr := plugin.MustGet(s, events.Transport)
+				case events.Transport.Port(), events.Confirmed.Port():
+					key := events.Transport
+					if tc.port == events.Confirmed.Port() {
+						key = events.Confirmed
+					}
+					tr := plugin.MustGet(s, key)
 					send = func(ctx context.Context) error {
 						e := wire.Event{Topic: "orders", EventID: "id"}
+						if tc.confirmed {
+							return wire.SendConfirmed(ctx, tr, e)
+						}
 						if !errors.Is(wire.SendConfirmed(ctx, tr, e), wire.ErrAckRequired) {
 							return errors.New("unconfirmed transport accepted")
 						}
 						return tr.Send(ctx, e)
 					}
-				default:
-					panic("invalid confirmed sender should fail before Init")
 				}
 				return func(_ context.Context, g plugin.Tasks) error {
 					return g.Loop("send", func(w plugin.Work) error { err := send(w.Active); r.RequestStop(nil); return err })
@@ -98,6 +124,12 @@ func TestKafkaAdapterDemandAndAcknowledgement(t *testing.T) {
 			defer cancel()
 			if err = r.Run(ctx); !errors.Is(err, tc.want) {
 				t.Fatal(err)
+			}
+			if tc.want == wire.ErrAckRequired {
+				phase, ok := errors.AsType[*app.LifecycleError](err)
+				if !ok || phase.PluginID != kafkaplugin.EventTransportName || phase.Phase != "init" {
+					t.Fatalf("expected adapter Init to reject the sender, got %v", err)
+				}
 			}
 			if tc.want == nil && (sender.calls != 1 || sender.key != "id") {
 				t.Fatal(sender.calls, sender.key)

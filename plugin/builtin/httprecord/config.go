@@ -27,7 +27,8 @@ type MemoryBootConfig struct {
 
 // BootConfig 表示 http_record 配置段的 YAML 绑定
 type BootConfig struct {
-	Enabled             *bool              `mapstructure:"enabled"`                // Enabled 是否启用 HTTP 访问记录，未配置默认 false
+	Enabled             bool               `mapstructure:"enabled"`                // 当前进程提供记录服务
+	MiddlewareEnabled   *bool              `mapstructure:"middleware_enabled"`     // 标准 HTTP 预设默认跟随 enabled
 	Provider            string             `mapstructure:"provider"`               // Provider 是实现提供商：kafka、memory 或 redis_stream
 	KafkaTopic          string             `mapstructure:"kafka_topic"`            // KafkaTopic 是 Kafka 发布/订阅主题
 	Stream              string             `mapstructure:"stream"`                 // Stream 是 Redis Stream 逻辑名（provider=redis_stream）
@@ -41,9 +42,9 @@ type BootConfig struct {
 	Consumer            ConsumerBootConfig `mapstructure:"consumer"`               // Consumer 是消费者配置（kafka / redis_stream 生效）
 }
 
-// EnabledOrDefault 返回是否启用 HTTP 访问记录，未配置默认 false
-func (c BootConfig) EnabledOrDefault() bool {
-	return c.Enabled != nil && *c.Enabled
+// CollectHTTP 只在 HTTP 预设中使用，纯发布和消费进程不注册采集层。
+func (c BootConfig) CollectHTTP() bool {
+	return config.BoolOr(c.MiddlewareEnabled, c.Enabled)
 }
 
 // MaskSensitiveOrDefault 返回记录内容是否脱敏，未配置默认 true
@@ -57,7 +58,7 @@ func (c BootConfig) MaskSensitiveOrDefault() bool {
 // ToConfig 转换为运行时配置
 func (c BootConfig) ToConfig() httprecord.Config {
 	return httprecord.Config{
-		MiddlewareEnabled:   c.EnabledOrDefault(),
+		MiddlewareEnabled:   c.CollectHTTP(),
 		Provider:            c.Provider,
 		KafkaTopic:          c.KafkaTopic,
 		Stream:              c.Stream,
@@ -80,18 +81,46 @@ func (c BootConfig) ToConfig() httprecord.Config {
 	}
 }
 
-// Validate 校验 http_record 配置段语义（仅 enabled=true 时校验）
+// Validate 远端订阅可独立启用。内存队列和消费协程共享同一生命周期。
 func (c BootConfig) Validate() error {
-	if !c.EnabledOrDefault() {
+	if c.CollectHTTP() && !c.Enabled {
+		return errors.New("http_record.middleware_enabled 需要 enabled=true")
+	}
+	cfg := c.ToConfig()
+	if !c.Enabled && !cfg.Consumer.EnabledOrDefault() {
 		return nil
 	}
-	if err := c.ToConfig().Validate(); err != nil {
+	if !c.Enabled && cfg.ProviderOrDefault() == httprecord.ProviderMemory {
+		return errors.New("http_record.consumer.enabled 使用 memory 时需要 enabled=true")
+	}
+	if err := cfg.Validate(); err != nil {
 		return errors.Wrap(err, "%s", SectionKey)
 	}
 	return nil
 }
 
-// ConfigSection 返回 http_record 配置段
+// ConfigSection 用于不装配 HTTP 采集的进程。
 func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Provides: []plugin.Port{records.Service.Port()}})
+	return section(plugin.Port{})
+}
+
+// HTTPConfigSection 用标准预设提供的分组校验采集层。
+func HTTPConfigSection[T any](layers plugin.Group[T]) func() config.Section {
+	return func() config.Section { return section(layers.Port()) }
+}
+
+func section(layer plugin.Port) config.Section {
+	return plugin.SettingsFor(SectionKey, func(c BootConfig) []plugin.Role {
+		service := []plugin.Port{records.Service.Port()}
+		consumer := plugin.Role{Switch: "consumer.enabled", Entry: plugin.Worker}
+		if c.ToConfig().ProviderOrDefault() == httprecord.ProviderMemory {
+			consumer = plugin.Role{Switch: "consumer.enabled", Provides: service}
+		}
+		middleware := plugin.Role{Switch: "middleware_enabled"}
+		if layer.Valid() {
+			middleware.DefaultOn = c.Enabled
+			middleware.Provides = []plugin.Port{layer}
+		}
+		return []plugin.Role{{Switch: "enabled", Provides: service}, middleware, consumer}
+	})
 }

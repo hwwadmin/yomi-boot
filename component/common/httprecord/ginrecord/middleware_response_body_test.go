@@ -1,4 +1,4 @@
-package httprecord
+package ginrecord
 
 import (
 	"errors"
@@ -7,10 +7,11 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/hwwadmin/yomi-boot/component/core/logger/ginlog"
-
 	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/internal/recordwire"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
+	"github.com/hwwadmin/yomi-boot/component/core/logger/ginlog"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/utf8util"
 )
 
@@ -28,7 +29,7 @@ func (w shortResponse) WriteString(s string) (int, error) {
 func TestShortWriteDoesNotRecordBusinessSuccess(t *testing.T) {
 	for _, asString := range []bool{false, true} {
 		svc := &recorderService{}
-		g := newTestEngine(t, Config{MiddlewareEnabled: true, RecordResponseBody: true}, svc, newTestMaskService(t))
+		g := newTestEngine(t, httprecord.Config{MiddlewareEnabled: true, RecordResponseBody: true}, svc, newTestMaskService(t))
 		g.Use(ginlog.Middleware(logger.AccessConfig{RecordBody: true}))
 		g.GET("/", func(c *gin.Context) {
 			const body = `{"code":"OK","msg":"success"}`
@@ -49,7 +50,7 @@ func TestShortWriteDoesNotRecordBusinessSuccess(t *testing.T) {
 		if !got.ResponseWriteFailed || got.ResponseBodyTruncated || got.ResponseBody != "" || got.BizCode != "" || got.BizMsg != "" {
 			t.Errorf("短写不能算作完整响应或采集截断: %+v", got)
 		}
-		if replay := fromWireRecord(toWireRecord(got)); replay == nil || !replay.ResponseWriteFailed {
+		if replay := recordwire.ToRecord(recordwire.FromRecord(got)); replay == nil || !replay.ResponseWriteFailed {
 			t.Errorf("队列消息未保留写入失败状态: %+v", replay)
 		}
 	}

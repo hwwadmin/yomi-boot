@@ -15,6 +15,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
+	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	loggerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/logger"
@@ -173,23 +174,29 @@ func TestAccessRemovalUsesNestedActivationKey(t *testing.T) {
 		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		b := app.New(app.Options{ConfigPath: path})
-		if err := b.Section(loggerplugin.ConfigSection); err != nil {
-			t.Fatal(err)
-		}
-		for _, d := range standardMiddleware() {
-			if d.ID == "http.access" {
+		for _, section := range []func() config.Section{
+			loggerplugin.ConfigSection,
+			loggerplugin.HTTPConfigSection(server.Layers),
+		} {
+			b := app.New(app.Options{ConfigPath: path})
+			if err := b.Section(section); err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range standardMiddleware() {
+				if d.ID != "http.access" {
+					continue
+				}
 				if err := b.Use(d); err != nil {
 					t.Fatal(err)
 				}
 			}
-		}
-		if err := b.Remove("http.access"); err != nil {
-			t.Fatal(err)
-		}
-		_, err := b.Build(t.Context())
-		if enabled && (!errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "log.access.enabled")) || !enabled && err != nil {
-			t.Fatal(enabled, err)
+			if err := b.Remove("http.access"); err != nil {
+				t.Fatal(err)
+			}
+			_, err := b.Build(t.Context())
+			if enabled && (!errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), "log.access.enabled")) || !enabled && err != nil {
+				t.Fatal(enabled, err)
+			}
 		}
 	}
 }

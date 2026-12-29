@@ -16,7 +16,6 @@ const (
 	defaultHTTPRecordMaxResponseBodySize = 1 << 20
 	defaultHttpRecordKafkaTopic          = "yomi.http.record"
 	defaultHttpRecordStream              = "yomi.http.record"
-	defaultKafkaRecordMaxRetries         = 3
 	defaultHttpRecordProvider            = ProviderMemory
 	defaultMemoryQueueSize               = 1024
 	defaultMemoryWorkers                 = 2
@@ -50,7 +49,7 @@ type MemoryConfig struct {
 
 // Config 表示 HTTP 访问记录采集配置
 type Config struct {
-	MiddlewareEnabled   bool           // MiddlewareEnabled 控制采集中间件是否执行；由 BootConfig.enabled 映射
+	MiddlewareEnabled   bool           // MiddlewareEnabled 控制采集中间件是否执行；由 http_record.middleware_enabled 控制
 	Provider            string         // Provider 是实现提供商：kafka、memory 或 redis_stream
 	KafkaTopic          string         // KafkaTopic 是 Kafka 发布/订阅主题
 	Stream              string         // Stream 是 Redis Stream 逻辑名（provider=redis_stream）
@@ -102,7 +101,7 @@ func (c Config) Validate() error {
 		return errors.New("consumer.max_retry 不能小于 0")
 	}
 	if c.ProviderOrDefault() == ProviderRedisStream {
-		if _, err := recordStreamStart(c.Consumer.StreamStart); err != nil {
+		if _, err := StreamStart(c.Consumer.StreamStart); err != nil {
 			return err
 		}
 	}
@@ -163,4 +162,16 @@ func resolveBodySizeLimit(configured *int, defaultSize int) int {
 		return defaultSize
 	}
 	return *configured
+}
+
+// StreamStart 规范化 Redis Stream 新消费组的起始位置。
+func StreamStart(start string) (string, error) {
+	switch strings.TrimSpace(start) {
+	case "", "0":
+		return "0", nil
+	case "$":
+		return "$", nil
+	default:
+		return "", errors.New("consumer.stream_start 仅支持 0 或 $")
+	}
 }

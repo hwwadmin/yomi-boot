@@ -30,11 +30,23 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 
 ### 声明插件角色和入口
 
+从[三个可运行的插件模板](examples/plugins_test.go)开始。资源插件用 `plugin.Value` 创建计数器并在关闭时保存最终值，中间件用 `server.Middleware` 在请求结束后计数，Worker 用 `plugin.Job` 等待就绪和准入后发起一次本地请求。执行 `go test -count=1 -run TestPluginTemplates ./examples` 可验证关闭时计数为 1。按配置决定是否启动的 Worker 可以在 `plugin.Configured` 中返回 `plugin.JobSpec`。
+
 以 [Stream 配置](plugin/builtin/redisstream/config.go) 为例，`plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{stream.Publish.Port()}}` 要求启用发布开关时，至少一个承接该键的插件提供 `stream.Publish`。同一角色的所有输出必须由同一个启用且未降级的插件提供。端口名、类型和分组属性必须匹配，即使当前没有消费者也会在 `Build` 时检查。替换、移除后重新添加和精简清单使用相同规则。
 
 只借用依赖的 Worker 可使用 [plugin.Job](plugin/job.go)。绑定函数在 `Init` 中从 `Scope` 取出依赖，返回的启动函数在 `Start` 中登记任务。写法见[普通轮询](examples/worker/main.go)和[订阅任务](examples/stream-worker/main.go)。需要自行释放资源的插件应实现 `plugin.Unit`。标记 `Entry: plugin.Worker` 或 `Entry: plugin.Listener` 的实例必须实现 `Starter`，并在自己的 `Start` 内至少登记一个常驻任务。
 
-`OnDemand` 用于无入口、无启用键的派生适配器。装配器从已选节点的输入、条件约束和入口条件出发，递归保留需要的适配器。无输出的入口可以用 `RunIfAvailable` 声明运行条件，列出的能力至少有一个可用时才参与装配。运行条件不授予读取权限。`Plan.Skipped` 和 `Snapshot.Skipped` 都会给出跳过原因。
+`OnDemand` 用于无入口、无启用键的派生适配器。装配器从已选节点的输入、条件约束和入口条件出发，递归保留需要的适配器。无输出的入口可用 `RunIfAvailable` 声明运行条件。装配器先按名称查找已启用的提供者，逐项校验 Go 类型和分组属性，再决定是否跳过。
+
+| 条件检查结果 | `Build` 行为 |
+| --- | --- |
+| 所有候选能力均缺席 | 裁剪该入口，然后校验启用的角色。成功跳过的原因见 `Plan.Skipped` 和 `Snapshot.Skipped` |
+| 至少一项匹配，其余匹配或缺席 | 保留入口。读取能力仍须声明 `Requires` 或 `Optional` |
+| 任一同名提供者的类型或分组不符 | 返回 `app.ErrConflict`，即使另一项已匹配也会报告冲突 |
+
+`Build` 以裁剪后的清单校验角色。配置决定角色时使用 [plugin.SettingsFor](plugin/configured.go)。`DefaultOn` 在用户省略开关时生效，显式关闭优先。启用的角色默认必须有实际提供者，只有 `SkipIfMissing` 明确列出的候选能力全部缺席、且被裁剪入口的 `RunIfAvailable` 覆盖这些能力时才可跳过。被移除的插件、降级实现和无关的运行条件均不能满足角色。
+
+例如，仅启用自动 Inbox 重投时没有传输可用，可以跳过调度器。Outbox 投递、Inbox 清理或强制重投要求最终清单保留调度入口，另一个可运行的 Worker 无法代替。见[调度器回归测试](boot/replay_test.go)。
 
 ### 内置能力的替换边界
 
@@ -43,6 +55,7 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 | `app`、`timezone` | 分别提供应用信息与时区。内置日志依赖两者，可单独替换 `timezone` |
 | `redis`、`redis-service`、`redis-lock` | `redis` 创建并关闭连接池。服务和锁工厂独立借用客户端。更换锁实现时只需替换 `redis-lock` 并提供 `cache.Locks` |
 | `redisstream-publisher`、`redisstream-consumer` | 分别由 `redis_stream.publisher_enabled` 和 `redis_stream.consumer_enabled` 启用。[纯订阅示例](examples/stream-worker/main.go) 直接选择 `ConsumerDefinition` |
+| `httprecord`、`httprecord-consumer`、`http.record` | 分别负责提供记录服务、远端订阅与 Gin 采集，按各自 ID 替换。内存队列由记录服务统一排空并关闭 |
 | `event-publisher`、`event-receiver`、`event-scheduler` | 按进程选择发件箱写入、事务收件与后台调度。单独写入时不需要锁或消息代理，须另有进程负责投递 |
 | `db`、`tx` | 自带连接池时可分别替换两者，用 [dbplugin.LocalTx](plugin/builtin/db/tx_plugin.go) 从借入的根句柄构造执行器 |
 
@@ -80,9 +93,15 @@ redis_stream:
 
 发件箱投递、发件箱死信和收件箱重投只使用 [wire.Transport](component/common/event/wire/transport.go)。普通传输的 `Send(ctx, evt)` 按底层发送器的确认策略返回。可靠投递要求 `WaitsForAck()` 为真，`wire.SendConfirmed` 在实际发送前再次检查。内置事件调度插件可以独立编译，不依赖 Kafka 客户端。
 
-只请求 `broker.Publish` 时，标准清单跳过 `kafka-event-transport`，替换发送器只需要实现 `kafka.Sender`。请求事件传输时，适配器借用 `broker.Publish`，通过 [Kafka 适配器](component/common/event/kafkaadapter/transport.go) 将事件序列化为 JSON，使用 `EventID` 作为分区键。`required_acks` 为 0 时仅提供 `events.Transport`，允许普通事件发送。支持确认时还提供 `events.Confirmed`，实际发送器须实现 `WaitsForAck() bool` 并返回真。自动重投会拒绝只声明普通传输的实现。精简清单需要 Kafka 投递时，登记 `kafkaplugin.PublisherDefinition()` 和 `kafkaplugin.EventTransportDefinition()`。
+精简清单需要 Kafka 投递时，登记 `kafkaplugin.PublisherDefinition()` 和 `kafkaplugin.EventTransportDefinition()`。[Kafka 适配器](component/common/event/kafkaadapter/transport.go) 借用 `broker.Publish` 将事件序列化为 JSON，使用 `EventID` 作为分区键。按需装配以整个插件为单位，适配器一旦入选，就须在 `Init` 兑现配置声明的全部输出。
 
-自定义传输可用 `plugin.Value(events.Confirmed, ...)` 提供同步确认能力。标准清单先移除 `kafkaplugin.EventTransportName`，再注册自定义定义。普通 Kafka 发送与消费可继续工作，客户端仍由各自的资源插件关闭。
+| 请求的能力 | `kafka.required_acks` | 自定义发送器要求 |
+| --- | --- | --- |
+| 仅 `broker.Publish` | 任意合法值 | 实现 `kafka.Sender` 即可，事件适配器会被跳过，也可直接移除 |
+| `events.Transport` | `0` | 允许普通发送。适配器只提供普通传输，无法独自满足 `events.Confirmed` 依赖 |
+| `events.Transport` 或 `events.Confirmed` | 默认 `-1`、显式 `-1` 或 `1` | 同时发布两种能力。发送器须实现 `WaitsForAck() bool` 且返回真，否则 `Init` 返回 `wire.ErrAckRequired`，不会发送消息 |
+
+自动重投会拒绝只声明普通传输的实现。普通 Kafka 与可靠事件使用不同通道时，先移除 `kafkaplugin.EventTransportName`，再通过 `plugin.Value(events.Confirmed, ...)` 注册支持同步确认的传输。普通 Kafka 发送与消费可继续工作，客户端仍由各自的资源插件关闭。参见[发送器替换测试](boot/event_transport_test.go)和[独立传输示例](boot/replay_test.go)。
 
 独立调用 `Scheduler.Start` 时，调度器在全部轮询校验通过后统一启动。`Close` 和重启都会等待上一轮的轮询实际退出，随后再关闭发送池并汇总错误。轮询实现和锁调用必须响应取消。托管模式通过 `Prepare` 注册，退出等待由应用运行时负责。没有实际任务的 `Start` 或 `Prepare` 返回 `event.ErrNoTasks`。
 
@@ -104,7 +123,27 @@ if err := b.Use(plugin.Fixed("orders.header", layer)); err != nil {
 }
 ```
 
-移除 Token 时调用 `Remove("token")` 和 `RemoveSection("token")`，移除记录服务使用 `Remove("httprecord")` 和 `RemoveSection("http_record")`。删除对应 YAML 后，关联中间件会跳过。单独移除 `cors` 段也会跳过 CORS。`log.access.enabled=false` 会跳过 `http.access`。仅设置 `http.port` 时可独立移除 `http.guard` 或 `http.listen`。保留且显式启用的配置仍会触发一致性校验。
+显式打开 `cors.enabled` 或 `log.access.enabled` 时，承接相应开关的插件必须声明 `server.Layers.Port()`，并在 `Init` 贡献中间件。其他插件的贡献无法代替该角色。使用 `server.Middleware` 可同时完成声明和发布。`Replace` 默认继承原开关，移除后重新登记时用 `ActivatedBy` 明确指定开关。
+
+`boot.New` 已注册这些契约。手动装配时可用 `b.Section(builtin.DefaultConfigs(server.Layers)...)` 注册全部预设配置段，或用 `b.Section(corsplugin.ConfigSection(server.Layers), loggerplugin.HTTPConfigSection(server.Layers))` 只注册这两段。纯日志服务可使用 `loggerplugin.ConfigSection`，此时显式开启访问日志会得到配置错误。
+
+移除 Token 时调用 `Remove("token")` 和 `RemoveSection("token")`，删除对应 YAML 后，关联中间件会跳过。单独移除 `cors` 段也会跳过 CORS。`log.access.enabled=false` 会跳过 `http.access`。仅设置 `http.port` 时可独立移除 `http.guard` 或 `http.listen`。
+
+### 按进程装配 HTTP 记录
+
+标准预设的 `http_record.middleware_enabled` 默认跟随 `http_record.enabled`。需要采集时，`http.record` 必须贡献 `server.Layers`，删除它或替换为空实现会在构建时报错。只需记录服务时显式关闭采集。完全移除时可以删除 `http_record` 配置段及对应 YAML，三个定义会一起跳过。
+
+| 用途 | `http_record` 配置片段 | 需要另外提供的能力 |
+| --- | --- | --- |
+| HTTP 采集并在本进程处理 | `{enabled: true, provider: memory}` | `records.Handler`。内存消费者随服务启动，不能单独禁用或充当应用入口 |
+| HTTP 采集并投递 Kafka | `{enabled: true, provider: kafka}` | `broker.Publish` |
+| 仅向 Stream 发布 | `{enabled: true, middleware_enabled: false, provider: redis_stream}` | `stream.Publish` |
+| 独立 Kafka 消费进程 | `{provider: kafka, consumer: {enabled: true, group_id: audit}}` | `broker.Consumers`、`base.App`、`records.Handler` |
+| 独立 Stream 消费进程 | `{provider: redis_stream, consumer: {enabled: true, group_id: audit}}` | `stream.Consumers`、`base.App`、`records.Handler` |
+
+发布和订阅可同时开启。标准预设还需启用对应消息插件的 `publisher_enabled` 或 `consumer_enabled`。分进程时两端使用同一 `kafka_topic` 或 `stream`。首次创建 Stream 消费组默认读取已有记录，可设置 `consumer.stream_start: "$"` 只读新记录。
+
+精简进程通过 `b.Section(httprecordplugin.ConfigSection)` 登记配置，再用 `b.Use(httprecordplugin.Definitions(kafkarecord.Backend())...)` 选择 Kafka，使用 Stream 时改传 `streamrecord.Backend()`。只用内存队列时调用 `Definitions()` 即可。纯消费进程无需发布器、Gin 或另一种消息客户端，见[独立进程测试](plugin/builtin/httprecord/remote_test.go)。自建 HTTP 清单通过 `httprecordplugin.HTTPConfigSection(server.Layers)` 绑定采集角色。[Gin 采集层](component/common/httprecord/ginrecord/middleware.go) 通过回调读取身份信息，标准预设传入 `token.SessionIdentity`，匿名应用可传 `nil`。
 
 ## 实例隔离
 
@@ -173,6 +212,8 @@ opts := app.Options{
 
 `Snapshot.Ready` 表示就绪，`Admitting` 表示当前接受新业务。暂停期间 HTTP 返回 503，托管消费者和轮询任务等待恢复，已开始的工作继续执行。`Snapshot.Health` 记录检查时间、最近状态变化和上次成功时间。每个节点最多运行一个探针，超时后等待其实际退出再开始下一次探测。停机截止时仍未退出的探针会保护资源。任何策略下的 `plugin.ErrBusy` 都触发保护和停机。
 
+探针返回 `plugin.ErrBusy` 时，同步记录不健康状态和资源保护原因。即使探针超时后才报告占用，快照也会保留 `RESOURCE_BUSY` 和最近一次成功时间，`plugin_healthy` 为 0。
+
 ### Prometheus 指标
 
 通过 `metrics.WritePrometheus(w, r.Snapshot())` [导出单个应用的 Prometheus 文本](boot/metrics/prometheus.go)。接入方自行选择运维监听和访问控制。指标不包含消息 ID、原始错误或连接配置。
@@ -185,7 +226,7 @@ opts := app.Options{
 | `shutdown_duration_seconds`、`shutdown_remaining_seconds` | 停机总耗时和剩余预算 |
 | `shutdown_stage_duration_seconds`、`shutdown_stage_remaining_seconds` | 各停机阶段耗时和剩余预算 |
 | `app_inflight`、`app_tasks` | 每个插件尚未释放的准入数、尚未退出的任务数 |
-| `plugin_phase_duration_seconds`、`plugin_phase_failures_total`、`plugin_phase_recovered_total` | 每个插件钩子的耗时、原始失败次数和已解除占用次数 |
+| `plugin_phase_duration_seconds`、`plugin_phase_failures_total`、`plugin_phase_recovered_total` | 每个插件阶段的耗时、失败次数和已解除占用次数。阶段包含契约校验，入口未登记任务时 `start` 失败计 1 次，与快照历史和观察事件一致 |
 | `shutdown_unfinished_total`、`observer_dropped_total` | 无法确认安全退出的节点数、观察队列丢弃数 |
 | `outbox_oldest_pending_seconds` | 最近一次成功抓取时最老待发送记录已等待的秒数。空批次归零 |
 | `consumer_retries_total` | Kafka 已进入重试退避的次数、Stream 投递次数大于 1 的处理次数，按传输类型区分 |

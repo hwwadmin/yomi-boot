@@ -1,16 +1,17 @@
-// Package httprecord 提供 HTTP 访问记录采集与处理能力
+// Package streamadapter 提供 HTTP 访问记录采集与处理能力
 //
 // @author zwei
-package httprecord
+package streamadapter
 
 import (
 	"context"
 	"encoding/json"
 	"strings"
 
-	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/internal/recordwire"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 )
@@ -24,17 +25,6 @@ type RedisStreamRecordConsumerConfig struct {
 	Stream   string // Stream 是逻辑 stream 名
 	Group    string // Group 是消费组标识
 	Consumer string // Consumer 是本实例消费者名（同组内须唯一）
-}
-
-func recordStreamStart(start string) (string, error) {
-	switch strings.TrimSpace(start) {
-	case "", "0":
-		return "0", nil
-	case "$":
-		return "$", nil
-	default:
-		return "", errors.New("consumer.stream_start 仅支持 0 或 $")
-	}
 }
 
 // StartRedisStreamRecordConsumer 启动 HTTP 访问记录 Redis Stream 消费者
@@ -61,7 +51,7 @@ func StartRedisStreamRecordConsumer(
 		return errors.New("HTTP 访问记录消费者名不能为空")
 	}
 
-	start, err := recordStreamStart(cfg.Start)
+	start, err := httprecord.StreamStart(cfg.Start)
 	if err != nil {
 		return err
 	}
@@ -85,7 +75,7 @@ func RedisStreamHandler(handler accesslog.Handler) redisstream.Handler {
 			return redisstream.HandleDead
 		}
 
-		var wire wireRecord
+		var wire recordwire.Record
 		if err := json.Unmarshal(payload, &wire); err != nil {
 			logger.Warn(ctx, "HTTP 访问记录 Redis Stream 消息反序列化失败，已丢弃",
 				"error", err,
@@ -95,7 +85,7 @@ func RedisStreamHandler(handler accesslog.Handler) redisstream.Handler {
 			return redisstream.HandleDead
 		}
 
-		record := fromWireRecord(wire)
+		record := recordwire.ToRecord(wire)
 		if record == nil {
 			logger.Warn(ctx, "HTTP 访问记录 Redis Stream 消息内容无效，已丢弃",
 				"stream", entry.Stream,

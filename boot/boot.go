@@ -18,7 +18,7 @@ import (
 // New 返回尚未冻结的标准装配。应用须提供 server.Routes，其他节点按需替换或移除。
 func New(opts app.Options) (*app.Builder, error) {
 	b := app.New(opts)
-	if err := b.Section(builtin.DefaultConfigs()...); err != nil {
+	if err := b.Section(builtin.DefaultConfigs(server.Layers)...); err != nil {
 		return nil, err
 	}
 	if err := b.Use(builtin.Definitions()...); err != nil {

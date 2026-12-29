@@ -335,16 +335,9 @@ func (r *Runtime) start(ctx context.Context) error {
 	count := 0
 	for _, n := range r.nodes {
 		if starter, ok := n.unit.(plugin.Starter); ok {
-			group := &tasks{r: r, n: n, names: make(map[string]bool)}
-			err := r.startHook(ctx, n, "start", func() error {
-				return starter.Start(n.bind(ctx), group)
-			})
-			registered := group.seal()
+			registered, err := r.startTasks(ctx, n, starter)
 			if err != nil {
 				return err
-			}
-			if n.spec.Entry != "" && registered == 0 {
-				return &LifecycleError{ErrContract, "start", n.id, fmt.Errorf("%s entry registered no tasks", n.spec.Entry)}
 			}
 			count += registered
 		}

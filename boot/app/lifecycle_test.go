@@ -5,10 +5,42 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
+
+func TestInterruptedStartSealsTasksBeforeRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resume := make(chan struct{})
+		late := make(chan error, 1)
+		job := plugin.Job("slow", nil, func(plugin.Scope) plugin.StartFunc {
+			return func(ctx context.Context, g plugin.Tasks) error {
+				<-ctx.Done()
+				<-resume
+				late <- g.Loop("late", func(plugin.Work) error { return nil })
+				return nil
+			}
+		})
+		r := build(t, Options{StartupTimeout: time.Second}, job)
+		go func() { _ = r.Run(t.Context()) }()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		close(resume)
+		if err := <-late; !errors.Is(err, ErrState) {
+			t.Fatalf("late registration = %v", err)
+		}
+		if err := r.Wait(t.Context()); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrContract) {
+			t.Fatalf("timeout misclassified as missing task: %v", err)
+		}
+		s := r.Snapshot()
+		if len(s.TaskDetails) != 0 || s.Resources["slow"] != Released {
+			t.Fatal(s)
+		}
+	})
+}
 
 type onlyStop struct {
 	*plugin.Resource

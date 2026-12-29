@@ -77,8 +77,8 @@ func SchedulerDefinition() plugin.Definition {
 			spec.Requires = append(spec.Requires, events.Confirmed.Port())
 		} else if cfg.InboxReplay != event.ReplayOff {
 			spec.Optional = []plugin.Port{events.Confirmed.Port()}
-			if !cfg.InboxCleanupEnabled {
-				spec.RunIfAvailable = []plugin.Port{events.Confirmed.Port(), events.Transport.Port()}
+			spec.RunIfAvailable = c.replayGuard()
+			if len(spec.RunIfAvailable) != 0 {
 				spec.Reason = "inbox_replay=auto without transport or cleanup"
 			}
 			spec.Constraints = []plugin.Constraint{{IfPresent: events.Transport.Port(), Require: events.Confirmed.Port()}}

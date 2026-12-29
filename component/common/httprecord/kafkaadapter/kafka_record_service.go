@@ -1,17 +1,16 @@
-// Package httprecord 提供 HTTP 访问记录采集与处理能力
+// Package kafkaadapter 提供 HTTP 访问记录采集与处理能力
 //
 // @author zwei
-package httprecord
+package kafkaadapter
 
 import (
 	"context"
 	"encoding/json"
 
-	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
-	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/internal/recordwire"
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+	"github.com/hwwadmin/yomi-boot/component/core/logger"
 )
 
 // KafkaHttpRecordService 通过 Kafka 异步发布 HTTP 访问记录
@@ -50,7 +49,7 @@ func (s *KafkaHttpRecordService) Handle(ctx context.Context, record *accesslog.R
 		return
 	}
 
-	payload, err := json.Marshal(toWireRecord(record))
+	payload, err := json.Marshal(recordwire.FromRecord(record))
 	if err != nil {
 		logger.Warn(ctx, "HTTP 访问记录序列化失败", "error", err)
 		return
@@ -65,7 +64,7 @@ func (s *KafkaHttpRecordService) Handle(ctx context.Context, record *accesslog.R
 	}
 
 	// 投递使用独立短预算：发布队列满时超时丢弃，不阻塞业务请求
-	publishCtx, cancel := publishContext(ctx)
+	publishCtx, cancel := recordwire.PublishContext(ctx)
 	defer cancel()
 	if err := s.publisher.PublishAsync(publishCtx, req); err != nil {
 		logger.Warn(ctx, "HTTP 访问记录 Kafka 发布失败", "error", err, "topic", s.topic)

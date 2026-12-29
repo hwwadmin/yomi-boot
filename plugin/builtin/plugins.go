@@ -8,6 +8,8 @@ import (
 	dbplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/db"
 	eventplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/event"
 	httprecordplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/httprecord"
+	"github.com/hwwadmin/yomi-boot/plugin/builtin/httprecord/kafkarecord"
+	"github.com/hwwadmin/yomi-boot/plugin/builtin/httprecord/streamrecord"
 	idempotencyplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/idempotency"
 	kafkaplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/kafka"
 	loggerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/logger"
@@ -30,7 +32,7 @@ func Definitions() []plugin.Definition {
 		maskingplugin.Definition(),
 		loggerplugin.Definition(),
 	}
-	for _, d := range []plugin.Definition{
+	services := []plugin.Definition{
 		pprofplugin.Definition(),
 		dbplugin.Definition(),
 		redisplugin.ClientDefinition(),
@@ -47,11 +49,12 @@ func Definitions() []plugin.Definition {
 		dbplugin.TxDefinition(),
 		idempotencyplugin.Definition(),
 		tokenplugin.Definition(),
-		httprecordplugin.Definition(),
 		eventplugin.PublisherDefinition(),
 		eventplugin.ReceiverDefinition(),
 		eventplugin.SchedulerDefinition(),
-	} {
+	}
+	services = append(services, httprecordplugin.Definitions(kafkarecord.Backend(), streamrecord.Backend())...)
+	for _, d := range services {
 		d.Context = []plugin.Key[plugin.ContextBinder]{base.Log}
 		defs = append(defs, d)
 	}

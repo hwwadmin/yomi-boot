@@ -1,4 +1,4 @@
-package httprecord
+package streamadapter
 
 import (
 	"context"
@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/internal/recordwire"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 )
 
 // TestRedisStreamHttpRecordService_Handle 验证异步写入 Redis Stream
@@ -51,7 +52,7 @@ func TestRedisStreamHttpRecordService_Handle(t *testing.T) {
 		t.Fatal("timeout waiting for redis stream message")
 	}
 
-	var wire wireRecord
+	var wire recordwire.Record
 	if err := json.Unmarshal(payload, &wire); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestRecordConsumerStartsAtOldestUnlessExplicitlyLatest(t *testing.T) {
 	} {
 		send := func(path string) {
 			t.Helper()
-			_, err := components.Publisher.AddJSON(ctx, tc.stream, toWireRecord(&accesslog.Record{Method: "GET", Path: path}))
+			_, err := components.Publisher.AddJSON(ctx, tc.stream, recordwire.FromRecord(&accesslog.Record{Method: "GET", Path: path}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +102,7 @@ func TestRecordConsumerStartsAtOldestUnlessExplicitlyLatest(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	if err := (Config{Provider: ProviderRedisStream, Consumer: ConsumerConfig{StreamStart: "invalid"}}).Validate(); err == nil {
+	if err := (httprecord.Config{Provider: httprecord.ProviderRedisStream, Consumer: httprecord.ConsumerConfig{StreamStart: "invalid"}}).Validate(); err == nil {
 		t.Fatal("非法起点应在启动前拒绝")
 	}
 }
@@ -213,10 +214,10 @@ func TestRedisStreamRecordHandleBudget(t *testing.T) {
 	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "budget", Method: "GET", Path: "/x"})
 	elapsed := time.Since(start)
 
-	if elapsed < recordPublishBudget/2 {
+	if elapsed < recordwire.PublishBudget/2 {
 		t.Fatalf("投递应等待预算，实际耗时 %v", elapsed)
 	}
-	if elapsed > recordPublishBudget+2*time.Second {
+	if elapsed > recordwire.PublishBudget+2*time.Second {
 		t.Fatalf("投递阻塞超出预算: %v", elapsed)
 	}
 }

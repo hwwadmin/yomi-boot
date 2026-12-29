@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -74,6 +75,19 @@ type graph struct {
 	order        []*entry
 	releaseOrder []*entry
 	skipped      []Skip
+}
+
+type providerIndex map[string][]*entry
+
+// 先按名称找候选，再核对完整端口。只有没有同名提供者时才允许按缺席处理。
+func (idx providerIndex) resolve(consumer string, port plugin.Port) ([]*entry, error) {
+	sources := idx[port.Name()]
+	for _, source := range sources {
+		if !slices.Contains(source.spec.Provides, port) {
+			return nil, fmt.Errorf("%w: %s requires %v, incompatible provider %s", ErrConflict, consumer, port, source.id)
+		}
+	}
+	return sources, nil
 }
 
 func (g graph) plan(opts Options) Plan {
@@ -176,7 +190,7 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 	var g graph
 	var nodes []*entry
 	byID := make(map[string]*entry)
-	providers := make(map[string][]*entry)
+	providers := make(providerIndex)
 	for _, d := range b.defs {
 		if err := ctx.Err(); err != nil {
 			return graph{}, err
@@ -198,10 +212,14 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 		nodes = append(nodes, e)
 		byID[e.id] = e
 	}
-	if err := protect(func() error { return b.checkActivation(cfg, byID) }); err != nil {
+	candidates := maps.Clone(byID)
+	nodes, err := g.selectNodes(nodes, byID)
+	if err != nil {
 		return graph{}, err
 	}
-	nodes = g.selectNodes(nodes, byID)
+	if err := protect(func() error { return b.checkActivation(cfg, candidates, byID) }); err != nil {
+		return graph{}, err
+	}
 	for _, e := range nodes {
 		for _, p := range e.spec.Provides {
 			for _, other := range providers[p.Name()] {
@@ -249,7 +267,7 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 	return g, nil
 }
 
-func (e *entry) link(providers map[string][]*entry, byID map[string]*entry) error {
+func (e *entry) link(providers providerIndex, byID map[string]*entry) error {
 	add := func(d *entry, kind, capability string) {
 		if d != nil {
 			e.edges = append(e.edges, Edge{d.id, kind, capability})
@@ -267,21 +285,22 @@ func (e *entry) link(providers map[string][]*entry, byID map[string]*entry) erro
 			return fmt.Errorf("%w: %s invalid or repeated requirement %v", ErrDefinition, e.id, p)
 		}
 		seen[p.Name()] = true
-		sources := providers[p.Name()]
+		sources, err := providers.resolve(e.id, p)
+		if err != nil {
+			return err
+		}
+		optional := slices.Contains(e.spec.Optional, p)
 		if len(sources) == 0 {
-			if slices.Contains(e.spec.Optional, p) {
+			if optional {
 				continue
 			}
 			return fmt.Errorf("%w: %s requires %v", ErrMissing, e.id, p)
 		}
+		kind := "requires"
+		if optional {
+			kind = "optional"
+		}
 		for _, d := range sources {
-			if !slices.Contains(d.spec.Provides, p) {
-				return fmt.Errorf("%w: %s requires %v, incompatible provider %s", ErrConflict, e.id, p, d.id)
-			}
-			kind := "requires"
-			if slices.Contains(e.spec.Optional, p) {
-				kind = "optional"
-			}
 			add(d, kind, p.Name())
 		}
 	}
@@ -289,8 +308,12 @@ func (e *entry) link(providers map[string][]*entry, byID map[string]*entry) erro
 		if !rule.IfPresent.Valid() || !validName.MatchString(rule.IfPresent.Name()) || !slices.Contains(e.spec.Optional, rule.Require) && !slices.Contains(e.spec.Requires, rule.Require) {
 			return fmt.Errorf("%w: %s invalid constraint %v", ErrDefinition, e.id, rule)
 		}
-		for _, source := range providers[rule.IfPresent.Name()] {
-			if !slices.Contains(source.spec.Provides, rule.IfPresent) || !slices.Contains(source.spec.Provides, rule.Require) {
+		sources, err := providers.resolve(e.id, rule.IfPresent)
+		if err != nil {
+			return err
+		}
+		for _, source := range sources {
+			if !slices.Contains(source.spec.Provides, rule.Require) {
 				return fmt.Errorf("%w: %s requires %s to also provide %v", ErrConflict, e.id, source.id, rule.Require)
 			}
 		}
@@ -367,15 +390,11 @@ func sortEntries(nodes []*entry, closing bool) ([]*entry, error) {
 }
 
 // 条件入口没有输出，先按可用能力裁剪。再沿其余节点的输入找到实际需要的适配器。
-func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) []*entry {
-	available := make(map[plugin.Port]bool)
-	adapters := make(map[plugin.Port][]*entry)
+func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) ([]*entry, error) {
+	available := make(providerIndex)
 	for _, e := range nodes {
 		for _, p := range e.spec.Provides {
-			available[p] = true
-			if e.spec.OnDemand {
-				adapters[p] = append(adapters[p], e)
-			}
+			available[p.Name()] = append(available[p.Name()], e)
 		}
 	}
 	var queue []*entry
@@ -383,7 +402,16 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) []*entry {
 		if e.spec.OnDemand {
 			continue
 		}
-		if guard := e.spec.RunIfAvailable; len(guard) > 0 && !slices.ContainsFunc(guard, func(p plugin.Port) bool { return available[p] }) {
+		guard := e.spec.RunIfAvailable
+		active := len(guard) == 0
+		for _, p := range guard {
+			sources, err := available.resolve(e.id, p)
+			if err != nil {
+				return nil, err
+			}
+			active = active || len(sources) > 0
+		}
+		if !active {
 			reason := e.spec.Reason
 			if reason == "" {
 				reason = fmt.Sprintf("no provider for %v", guard)
@@ -402,8 +430,8 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) []*entry {
 			inputs = append(inputs, rule.IfPresent)
 		}
 		for _, p := range inputs {
-			for _, d := range adapters[p] {
-				if !needed[d] {
+			for _, d := range available[p.Name()] {
+				if d.spec.OnDemand && !needed[d] {
 					needed[d] = true
 					queue = append(queue, d)
 				}
@@ -416,5 +444,5 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) []*entry {
 			g.skipped = append(g.skipped, Skip{e.id, "no consumer requests this adapter"})
 		}
 		return byID[e.id] == nil
-	})
+	}), nil
 }

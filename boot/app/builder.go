@@ -188,10 +188,10 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 	return newRuntime(b.opts, g), nil
 }
 
-// 校验只依赖配置段和最终清单。精简入口没注册某个角色时，仍然检查该角色的开关。
-func (b *Builder) checkActivation(cfg *config.Config, selected map[string]*entry) error {
+// 以裁剪后的清单为准，保留候选节点仅用于判断配置明确允许的条件跳过。
+func (b *Builder) checkActivation(cfg *config.Config, candidates, selected map[string]*entry) error {
 	var roles []plugin.Role
-	owners := make(map[string][]plugin.Spec)
+	owners := make(map[string][]*entry)
 	for _, section := range b.sections {
 		if schema, ok := section.(interface{ Roles() []plugin.Role }); ok {
 			for _, role := range schema.Roles() {
@@ -204,21 +204,23 @@ func (b *Builder) checkActivation(cfg *config.Config, selected map[string]*entry
 	for _, d := range b.defs {
 		for _, key := range d.ActivationKeys {
 			key = strings.ToLower(strings.TrimSpace(key))
-			if !cfg.ExplicitlyEnabled(key) {
-				continue
-			}
 			if _, seen := owners[key]; !seen {
 				roles = append(roles, plugin.Role{Switch: key})
 				owners[key] = nil
 			}
-			if e := selected[d.ID]; e != nil {
-				owners[key] = append(owners[key], e.spec)
+			if e := candidates[d.ID]; e != nil {
+				owners[key] = append(owners[key], e)
 			}
 		}
 	}
 	for _, role := range roles {
 		key := strings.ToLower(role.Switch)
-		if cfg.ExplicitlyEnabled(key) && !slices.ContainsFunc(owners[key], role.SatisfiedBy) {
+		if !cfg.ExplicitlyEnabled(key) && (!role.DefaultOn || cfg.Supplied(key)) {
+			continue
+		}
+		if !slices.ContainsFunc(owners[key], func(e *entry) bool {
+			return role.SatisfiedBy(e.spec, selected[e.id] != nil)
+		}) {
 			return fmt.Errorf("%w: %s enabled without an active plugin (outputs=%v entry=%q)", ErrConfig, key, role.Provides, role.Entry)
 		}
 	}

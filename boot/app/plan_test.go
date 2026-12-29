@@ -394,3 +394,57 @@ func TestAdapterSelectionFollowsLiveConsumers(t *testing.T) {
 		}
 	}
 }
+
+func TestConditionalEntryChecksEveryCandidate(t *testing.T) {
+	guard := plugin.Define[string]("guard").Port()
+	other := plugin.Define[string]("other").Port()
+	wrong := plugin.Define[int]("guard").Port()
+	group := plugin.DefineGroup[string]("guard").Port()
+	for _, tc := range []struct {
+		name     string
+		provided []plugin.Port
+		onDemand bool
+		want     error
+	}{
+		{"absent", ports("unrelated"), true, nil},
+		{"matching adapter", []plugin.Port{guard}, true, nil},
+		{"different type", []plugin.Port{wrong}, false, ErrConflict},
+		{"different group", []plugin.Port{group}, true, ErrConflict},
+		{"match cannot mask conflict", []plugin.Port{other, wrong}, true, ErrConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := New(Options{})
+			factory := func() plugin.Unit { panic("dry run") }
+			worker := plugin.Fixed("job", plugin.Spec{
+				Enabled: true, Entry: plugin.Worker, New: factory,
+				RunIfAvailable: []plugin.Port{other, guard},
+			})
+			source := plugin.Fixed("source", plugin.Spec{
+				Enabled: true, OnDemand: tc.onDemand, Provides: tc.provided, New: factory,
+			})
+			if err := b.Use(worker, source); err != nil {
+				t.Fatal(err)
+			}
+			r, err := b.Build(t.Context())
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Build = %v, want %v", err, tc.want)
+			}
+			if err != nil {
+				for _, detail := range []string{"job", "guard", "source"} {
+					if !strings.Contains(err.Error(), detail) {
+						t.Fatalf("missing %q in %v", detail, err)
+					}
+				}
+				return
+			}
+			p := r.Plan()
+			if tc.provided[0] == guard {
+				if len(p.Steps) != 2 || len(p.Steps[0].Edges) != 0 || p.Providers["guard"] != "source" {
+					t.Fatal(p)
+				}
+			} else if len(p.Steps) != 0 || len(p.Skipped) != 2 {
+				t.Fatal(p)
+			}
+		})
+	}
+}

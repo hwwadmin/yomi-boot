@@ -9,9 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
-
 	"github.com/hwwadmin/yomi-boot/boot/app"
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/records"
@@ -27,7 +26,7 @@ func builder(t *testing.T, body string) *app.Builder {
 	if err := b.Section(ConfigSection); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Use(Definition()); err != nil {
+	if err := b.Use(Definitions()...); err != nil {
 		t.Fatal(err)
 	}
 	return b
@@ -96,22 +95,9 @@ func TestMemoryConsumerRoundTripAndDrain(t *testing.T) {
 }
 
 func TestProviderDependencies(t *testing.T) {
-	for _, tc := range []struct{ body, key string }{
-		{"  enabled: true\n  provider: memory\n", "record.handler"},
-		{"  enabled: true\n  provider: kafka\n  consumer: {enabled: false}\n", "kafka.publish"},
-		{"  enabled: true\n  provider: redis_stream\n  consumer: {enabled: false}\n", "stream.publish"},
-	} {
-		_, err := builder(t, tc.body).Build(t.Context())
-		if !errors.Is(err, app.ErrMissing) || !strings.Contains(err.Error(), tc.key) {
-			t.Errorf("%s: %v", tc.key, err)
-		}
-	}
-}
-
-func TestRedisConsumerName(t *testing.T) {
-	name := redisConsumerName("")
-	if !strings.HasPrefix(name, "httprecord-") {
-		t.Fatalf("消费者名 = %q，期望以 httprecord- 开头", name)
+	_, err := builder(t, "  enabled: true\n  provider: memory\n").Build(t.Context())
+	if !errors.Is(err, app.ErrMissing) || !strings.Contains(err.Error(), "record.handler") {
+		t.Fatal(err)
 	}
 }
 

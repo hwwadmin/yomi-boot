@@ -1,6 +1,7 @@
 package boot
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hwwadmin/yomi-boot/boot/app"
+	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	eventplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/event"
@@ -82,6 +84,68 @@ func TestRoleSwitchesIgnoreRegistrationHistory(t *testing.T) {
 				}
 				if !errors.Is(err, app.ErrConfig) || !strings.Contains(err.Error(), tc.key) {
 					t.Fatalf("Build = %v, want missing role for %s", err, tc.key)
+				}
+			})
+		}
+	}
+}
+
+func TestHTTPRolesRequireMiddlewareContribution(t *testing.T) {
+	const yaml = `app: {name: test, env: test, timezone: UTC}
+http: {port: 8082}
+snowflake: {worker_id: 1}
+cors: {enabled: true}
+log:
+  dir: logs
+  rotation: {max_size_mb: 1, retention_days: 1, max_backups: 1, max_total_mb: 1}
+  access: {enabled: true}
+`
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []struct{ id, key string }{
+		{"http.cors", "cors.enabled"},
+		{"http.access", "log.access.enabled"},
+	} {
+		for _, tc := range []struct {
+			mode    string
+			outputs []plugin.Port
+			readd   bool
+			want    error
+		}{
+			{"empty", nil, false, app.ErrConfig},
+			{"empty readded", nil, true, app.ErrConfig},
+			{"wrong type", []plugin.Port{plugin.DefineGroup[string](server.Layers.Port().Name()).Port()}, false, app.ErrConfig},
+			{"not a group", []plugin.Port{plugin.Define[server.Layer](server.Layers.Port().Name()).Port()}, false, app.ErrConfig},
+			{"replacement", []plugin.Port{server.Layers.Port()}, false, nil},
+			{"readded", []plugin.Port{server.Layers.Port()}, true, nil},
+		} {
+			t.Run(role.key+"/"+tc.mode, func(t *testing.T) {
+				b, err := New(app.Options{ConfigPath: path})
+				if err != nil {
+					t.Fatal(err)
+				}
+				impl := plugin.Fixed(role.id, plugin.Spec{Enabled: true, Provides: tc.outputs, New: func() plugin.Unit { panic("dry run") }})
+				if tc.readd {
+					if err := b.Remove(role.id); err != nil {
+						t.Fatal(err)
+					}
+					err = b.Use(impl.ActivatedBy(role.key))
+				} else {
+					err = b.Replace(role.id, impl)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Use(server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) {
+					return server.Routing{}, nil
+				})); err != nil {
+					t.Fatal(err)
+				}
+				_, err = b.Build(t.Context())
+				if !errors.Is(err, tc.want) || err != nil && !strings.Contains(err.Error(), role.key) {
+					t.Fatalf("Build = %v, want %v for %s", err, tc.want, role.key)
 				}
 			})
 		}

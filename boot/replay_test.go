@@ -3,7 +3,9 @@ package boot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hwwadmin/yomi-boot/boot/app"
@@ -129,5 +131,64 @@ func TestAutoSchedulerSkippedWithoutWork(t *testing.T) {
 		if !slices.ContainsFunc(skipped, func(s app.Skip) bool { return s.ID == "event-scheduler" && s.Reason != "" }) {
 			t.Fatal(skipped)
 		}
+	}
+}
+
+func TestAutoReplayRejectsIncompatibleTransport(t *testing.T) {
+	for _, cleanup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cleanup=%t", cleanup), func(t *testing.T) {
+			cfg := fmt.Sprintf("event: {inbox_scheduler_enabled: true, inbox_cleanup_enabled: %t}\n", cleanup)
+			b := standard(t, 8082, "snowflake: {worker_id: 1}\n"+eventResources+cfg)
+			wrong := plugin.Define[string](events.Confirmed.Port().Name())
+			source := plugin.Fixed("other", plugin.Value(wrong, nil, func(context.Context, plugin.Scope) (string, error) {
+				panic("dry run")
+			}, nil))
+			if err := b.Use(source, server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) {
+				return server.Routing{}, nil
+			})); err != nil {
+				t.Fatal(err)
+			}
+			_, err := b.Build(t.Context())
+			if !errors.Is(err, app.ErrConflict) || !strings.Contains(err.Error(), wrong.Port().Name()) || !strings.Contains(err.Error(), "event-scheduler") {
+				t.Fatalf("Build = %v, want scheduler transport conflict", err)
+			}
+		})
+	}
+}
+
+func TestSchedulerRoleSurvivesPruning(t *testing.T) {
+	absent := plugin.Define[string]("other").Port()
+	replay := []plugin.Port{events.Transport.Port(), events.Confirmed.Port()}
+	for _, tc := range []struct {
+		name, flags string
+		guard       []plugin.Port
+		want        error
+	}{
+		{"dispatch", "outbox_dispatch_enabled: true", []plugin.Port{absent}, app.ErrConfig},
+		{"required", "inbox_scheduler_enabled: true, inbox_replay: required", replay, app.ErrConfig},
+		{"cleanup", "inbox_scheduler_enabled: true, inbox_cleanup_enabled: true", replay, app.ErrConfig},
+		{"both", "outbox_dispatch_enabled: true, inbox_scheduler_enabled: true", replay, app.ErrConfig},
+		{"unrelated guard", "inbox_scheduler_enabled: true", []plugin.Port{absent}, app.ErrConfig},
+		{"partial guard", "inbox_scheduler_enabled: true", replay[:1], app.ErrConfig},
+		{"auto", "inbox_scheduler_enabled: true", replay, nil},
+		{"active", "outbox_dispatch_enabled: true", []plugin.Port{server.Routes.Port()}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := standard(t, 8082, "snowflake: {worker_id: 1}\nevent: {"+tc.flags+"}\n")
+			spec := plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: tc.guard, New: func() plugin.Unit { panic("dry run") }}
+			if err := b.Replace("event-scheduler", plugin.Fixed("event-scheduler", spec)); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Use(server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) { return server.Routing{}, nil })); err != nil {
+				t.Fatal(err)
+			}
+			r, err := b.Build(t.Context())
+			if !errors.Is(err, tc.want) || err != nil && !strings.Contains(err.Error(), "event.") {
+				t.Fatalf("Build = %v, want %v", err, tc.want)
+			}
+			if err == nil && slices.Contains(r.Plan().CloseOrder, "event-scheduler") != (tc.name == "active") {
+				t.Fatal(r.Plan())
+			}
+		})
 	}
 }
