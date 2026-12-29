@@ -155,12 +155,6 @@ func (r *Runtime) joinWork(ctx context.Context, n *node, confirmed bool) error {
 			return errors.Join(n.lifecycle.drainBusy, r.block(n, wait.phase, err))
 		}
 	}
-	r.mu.Lock()
-	busy := n.lifecycle.taskBusy
-	r.mu.Unlock()
-	if busy {
-		return errors.Join(n.lifecycle.drainBusy, r.block(n, "task", ErrBusy))
-	}
 	if err := n.lifecycle.drainBusy; err != nil {
 		if r.resource(n) == Protected {
 			return err
@@ -193,9 +187,14 @@ func (r *Runtime) release(ctx context.Context, n *node) error {
 
 // 每个阻塞源只记录一条到各依赖的最短路径。After 仅约束顺序。
 func (r *Runtime) block(n *node, phase string, cause error) error {
-	reason := errorCode(cause)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.blockLocked(n, phase, cause)
+}
+
+// 调用方持有 mu。任务和探针在通知停机前标记整条资源链，避免停机钩子抢先执行。
+func (r *Runtime) blockLocked(n *node, phase string, cause error) error {
+	reason := errorCode(cause)
 	paths := map[*entry][]string{n.entry: {n.id}}
 	queue := []*entry{n.entry}
 	var names []string

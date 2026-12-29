@@ -4,6 +4,8 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/stream"
 )
 
 // SectionKey YAML 根 key
@@ -78,7 +80,8 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 redis_stream 配置段
 func ConfigSection() config.Section {
-	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
-		return c.Validate()
-	}, "publisher_enabled", "consumer_enabled")
+	return plugin.Settings[BootConfig](SectionKey,
+		plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{stream.Publish.Port()}},
+		plugin.Role{Switch: "consumer_enabled", Provides: []plugin.Port{stream.Consumers.Port()}},
+	)
 }

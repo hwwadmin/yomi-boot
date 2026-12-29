@@ -219,7 +219,7 @@ func (p *Processor) publishClaimed(ctx context.Context, row model.SysEventOutbox
 		Payload: row.Payload,
 	}
 	sentTime := time.Now()
-	if err := p.transport.Send(ctx, evt); err != nil {
+	if err := wire.SendConfirmed(ctx, p.transport, evt); err != nil {
 		logger.Error(ctx, "[消息队列事件]推送失败",
 			"eventId", row.EventID, "topic", row.Topic, "error", err)
 		if txErr := p.txExecutor.Run(ctx, func(txCtx context.Context) error {

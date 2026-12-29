@@ -24,7 +24,7 @@ func EventTransportDefinition() plugin.Definition {
 			outputs = append(outputs, events.Confirmed.Port())
 		}
 		return plugin.Spec{
-			Enabled: true, Provides: outputs, Requires: []plugin.Port{broker.Publish.Port()},
+			Enabled: true, OnDemand: true, Provides: outputs, Requires: []plugin.Port{broker.Publish.Port()},
 			New: func() plugin.Unit { return eventTransport(confirmed) },
 		}
 	}).ActivatedBy()

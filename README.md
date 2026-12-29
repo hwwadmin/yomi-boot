@@ -22,11 +22,19 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 - 精简应用从 [app.New](boot/app/builder.go) 开始。用 `Section` 登记配置段工厂，`Use` 添加定义，`Replace` 按相同 ID 替换，`Remove` 移除。不要引入不需要的插件包。
 - [boot.New](boot/boot.go) 预装 [基础设施定义](plugin/builtin/plugins.go)、配置段、[独立的中间件定义](boot/middleware.go)、Gin 引擎和 HTTP 监听。业务用 `server.Wire` 声明依赖，返回路由、中间件和匿名路径，再调用 `boot.Serve(b)`。无需定制清单时可用 `boot.Run(defs...)`。
 - `app.Options.ConfigPath` 指定配置文件。注册了配置段且未指定路径时读取 `config/<YOMI_CONFIG>.yml`，环境名默认 `dev`。精简应用没有配置段和路径时不读文件。未知根段和结构体内的未知字段均报错。环境变量按标量展开，字符串列表可以用 YAML 数组，或使用逗号分隔的环境变量值。
-- `Remove` 只移除定义。配置段没有使用者后可调用 `RemoveSection` 并删除对应 YAML。`plugin.Configured` 默认以 `<段名>.enabled` 为启用键，用 `ActivatedBy("kafka.publisher_enabled")` 指定其他键，用 `ActivatedBy()` 表示只读取配置。`Replace` 默认继承原启用键，显式调用 `ActivatedBy()` 可清空。注册配置段时用 `config.NewSection("orders", &Settings{}, validate, "enabled", "jobs.enabled")` 声明需要插件负责的相对路径。`Build` 按配置段与最终清单检查显式打开的开关。每个开关都需要至少一个启用且未降级的插件承接，精简清单未注册该角色、移除后重新注册为禁用实现时也会拒绝启动。普通业务配置无需声明角色开关。
+- `Remove` 只移除定义。配置段没有使用者后可调用 `RemoveSection` 并删除对应 YAML。`plugin.Configured` 默认以 `<段名>.enabled` 为启用键，用 `ActivatedBy("kafka.publisher_enabled")` 指定其他键，用 `ActivatedBy()` 表示只读取配置。`Replace` 默认继承原启用键，显式调用 `ActivatedBy()` 可清空。带角色的配置段用 `plugin.Settings[T]` 注册，`T` 实现 `Validate() error`。普通业务配置可用 `config.NewSection("orders", &Settings{}, validate)`。
 - `Build(ctx)` 冻结清单，按配置决定启用项，检查缺失、冲突、类型和循环依赖，生成稳定顺序。此时不创建实例、不连接外部服务。`r.Plan()` 返回独立快照，列出单提供者、分组贡献者、条件约束、依赖类型、入口类型、跳过原因、降级实现和各阶段预算。`CloseOrder` 给出满足依赖关系的一种关闭顺序。修改配置后构建新的 Builder。
 - `plugin.Fixed` 不复制配置。`plugin.Configured` 只接收单段副本。跨段选择可设置 `Definition.Sections`，例如 `[]string{"app", "http"}`。空切片不注入配置，`nil` 允许读取整份独立副本。`Config.Supplied` 检查根段或叶子是否出现，`Config.ExplicitlyEnabled` 只在对应布尔开关由用户显式打开时返回真。验证器与决策函数发生 panic 时返回 `app.ErrConfig`。
 
 [能力契约](plugin/contract) 使用名称和 Go 类型共同标识。`Requires` 声明必需项，`Optional` 允许提供者缺席，有提供者时仍按依赖排序。`After` 只约束启动顺序，`CloseBefore` 只约束释放顺序。两者均不授予读取权限、不传递上下文、不保护资源。`Build` 分别检查启动图和关闭图中的环。使用其他插件的资源时必须声明能力依赖。`Constraint{IfPresent: a, Require: b}` 表示发布 `a` 的插件必须同时发布 `b`，`b` 要列入 `Requires` 或 `Optional`。每个 `Init` 只可读取已声明的能力，输出全部有效后才一起发布。不要将 `Scope` 保存到业务对象。简单的单输出资源可用 [plugin.Value](plugin/resource.go)，借用资源的 `closeFn` 传 `nil`。
+
+### 声明插件角色和入口
+
+以 [Stream 配置](plugin/builtin/redisstream/config.go) 为例，`plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{stream.Publish.Port()}}` 要求启用发布开关时，至少一个承接该键的插件提供 `stream.Publish`。同一角色的所有输出必须由同一个启用且未降级的插件提供。端口名、类型和分组属性必须匹配，即使当前没有消费者也会在 `Build` 时检查。替换、移除后重新添加和精简清单使用相同规则。
+
+只借用依赖的 Worker 可使用 [plugin.Job](plugin/job.go)。绑定函数在 `Init` 中从 `Scope` 取出依赖，返回的启动函数在 `Start` 中登记任务。写法见[普通轮询](examples/worker/main.go)和[订阅任务](examples/stream-worker/main.go)。需要自行释放资源的插件应实现 `plugin.Unit`。标记 `Entry: plugin.Worker` 或 `Entry: plugin.Listener` 的实例必须实现 `Starter`，并在自己的 `Start` 内至少登记一个常驻任务。
+
+`OnDemand` 用于无入口、无启用键的派生适配器。装配器从已选节点的输入、条件约束和入口条件出发，递归保留需要的适配器。无输出的入口可以用 `RunIfAvailable` 声明运行条件，列出的能力至少有一个可用时才参与装配。运行条件不授予读取权限。`Plan.Skipped` 和 `Snapshot.Skipped` 都会给出跳过原因。
 
 ### 内置能力的替换边界
 
@@ -56,7 +64,7 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 | `event.outbox_dispatch_enabled` | 启动发件箱投递与死信处理，按 `outbox_cleanup_enabled` 决定是否清理 |
 | `event.inbox_scheduler_enabled` | 按 `inbox_replay` 决定是否重投收件箱死信，按 `inbox_cleanup_enabled` 决定是否清理 |
 
-例如，API 进程写入发件箱并消费 Stream，可使用以下配置片段。发件箱投递进程单独启用 `event.outbox_dispatch_enabled` 并配置支持确认的发布者。只开启收件箱清理时，设置 `inbox_scheduler_enabled: true`、`inbox_cleanup_enabled: true` 和 `inbox_replay: off`。
+例如，API 进程写入发件箱并消费 Stream，可使用以下配置片段。发件箱投递进程单独启用 `event.outbox_dispatch_enabled` 并配置支持确认的发布者。若收件箱开启调度且重投为 `off`，必须同时启用清理。`auto` 模式下，没有可用传输且没有其他投递或清理任务时会跳过整个调度器，死信保留在库中。只开启收件箱清理时，设置 `inbox_scheduler_enabled: true`、`inbox_cleanup_enabled: true` 和 `inbox_replay: off`。
 
 ```yaml
 event:
@@ -70,11 +78,13 @@ redis_stream:
 
 ### 替换事件传输
 
-发件箱投递、发件箱死信和收件箱重投只使用 [wire.Transport](component/common/event/wire/transport.go)。`Send(ctx, evt)` 必须等目标代理确认接收后才返回成功，`WaitsForAck()` 声明这一能力。内置事件调度插件可以独立编译，不依赖 Kafka 客户端。
+发件箱投递、发件箱死信和收件箱重投只使用 [wire.Transport](component/common/event/wire/transport.go)。普通传输的 `Send(ctx, evt)` 按底层发送器的确认策略返回。可靠投递要求 `WaitsForAck()` 为真，`wire.SendConfirmed` 在实际发送前再次检查。内置事件调度插件可以独立编译，不依赖 Kafka 客户端。
 
-标准清单中的 `kafka-event-transport` 借用 `broker.Publish`，通过 [Kafka 适配器](component/common/event/kafkaadapter/transport.go) 将事件序列化为 JSON，使用 `EventID` 作为分区键。`required_acks` 为 0 时仅声明 `events.Transport`，支持确认时还提供 `events.Confirmed`。自动重投会拒绝只声明普通传输的实现。精简清单需要 Kafka 投递时，登记 `kafkaplugin.PublisherDefinition()` 和 `kafkaplugin.EventTransportDefinition()`。
+只请求 `broker.Publish` 时，标准清单跳过 `kafka-event-transport`，替换发送器只需要实现 `kafka.Sender`。请求事件传输时，适配器借用 `broker.Publish`，通过 [Kafka 适配器](component/common/event/kafkaadapter/transport.go) 将事件序列化为 JSON，使用 `EventID` 作为分区键。`required_acks` 为 0 时仅提供 `events.Transport`，允许普通事件发送。支持确认时还提供 `events.Confirmed`，实际发送器须实现 `WaitsForAck() bool` 并返回真。自动重投会拒绝只声明普通传输的实现。精简清单需要 Kafka 投递时，登记 `kafkaplugin.PublisherDefinition()` 和 `kafkaplugin.EventTransportDefinition()`。
 
 自定义传输可用 `plugin.Value(events.Confirmed, ...)` 提供同步确认能力。标准清单先移除 `kafkaplugin.EventTransportName`，再注册自定义定义。普通 Kafka 发送与消费可继续工作，客户端仍由各自的资源插件关闭。
+
+独立调用 `Scheduler.Start` 时，调度器在全部轮询校验通过后统一启动。`Close` 和重启都会等待上一轮的轮询实际退出，随后再关闭发送池并汇总错误。轮询实现和锁调用必须响应取消。托管模式通过 `Prepare` 注册，退出等待由应用运行时负责。没有实际任务的 `Start` 或 `Prepare` 返回 `event.ErrNoTasks`。
 
 ## 组合 HTTP 中间件
 
@@ -123,7 +133,7 @@ if err := b.Replace("logger", logDef); err != nil {
 3. 父上下文取消、`RequestStop` 或常驻任务异常退出都会关闭准入并取消 `Work.Intake`。等待在途工作并执行 `Drain`，之后取消 `Work.Active`，执行 `Stop`、等待任务退出，最后执行 `Close`。`Init` 成功且资源未受保护的插件只要实现了 `Stop` 就会调用，包括没有 `Start` 或启动中途回滚的插件。`Init` 部分失败的插件直接清理。每一阶段先处理下游，再处理上游，无关分支并行清理。HTTP 升级连接与自建子协程需由所属插件登记并等待退出。
 4. 默认启动限时 30 秒，停机共 20 秒，`StopReserve` 和 `CloseReserve` 默认各预留总预算的四分之一。`Wait(ctx)` 可重复等待，取消等待不会打断清理。失败时用 `errors.Is/As` 读取 [错误分类和节点](boot/app/errors.go)，`r.Snapshot()` 可查阶段、任务数、在途数和占用链。观察回调走有界队列，繁忙时可能丢弃事件。
 5. 进入停机后，只有所有分支都为 `context.Canceled` 的任务退出错误会被忽略。与取消合并的提交失败仍会使 `Run` 返回错误。确认已退出但冲刷失败时，`Stop` 和 `Close` 应返回普通错误，清理会继续。
-6. `Stop` 或 `Close` 主动报告 `plugin.ErrBusy`、发生 panic 或未在宿主期限内完成时，运行时保留该节点及其资源依赖，`Run` 返回 `app.ErrBusy`。已返回的内部请求超时作为普通错误上报。`Init`、`Start`、`Check`、健康探针和常驻任务报告的占用一直保留，包括宿主超时后才收到的占用。只有 `Drain` 单独返回的占用，才允许由显式 `Stop` 成功且所有任务和在途工作退出后解除。保护状态会跳过可能破坏资源的实例钩子，运行时仍在停止预算内等待已登记任务和在途业务退出，将收尾错误合并进 `Run` 和 `Wait` 的返回值。宿主应记录未释放资源并退出。Go 无法强制回收忽略取消的协程。
+6. `Stop` 或 `Close` 主动报告 `plugin.ErrBusy`、发生 panic 或未在宿主期限内完成时，运行时保留该节点及其资源依赖，`Run` 返回 `app.ErrBusy`。已返回的内部请求超时作为普通错误上报。`Init`、`Start`、`Check`、健康探针和常驻任务报告的占用一直保留，包括宿主超时后才收到的占用。常驻任务或探针报告占用时，运行时会先保护资源依赖链，再发出停机信号。只有 `Drain` 单独返回的占用，才允许由显式 `Stop` 成功且所有任务和在途工作退出后解除。保护状态会跳过可能破坏资源的实例钩子，运行时仍在停止预算内等待已登记任务和在途业务退出，将收尾错误合并进 `Run` 和 `Wait` 的返回值。宿主应记录未释放资源并退出。Go 无法强制回收忽略取消的协程。
 
 托管轮询在等待锁和重试时使用 `Work.Intake`。取得执行锁后才申请准入。停机时若准入失败则归还两把锁。已准入的任务使用 `Work.Active`，解锁后释放在途计数。
 
@@ -141,7 +151,7 @@ Outbox 采用至少一次投递。发送确认后若回写重试依然失败，�
 
 ### 健康检查和业务准入
 
-默认不开启探测。`HealthInterval` 为零时，仅显式指定策略的节点在启动时探测一次。设置正间隔后，所有实现 `plugin.HealthChecker` 的节点都在放行前并行探测，随后按间隔复查。内置 DB 与 Redis 客户端支持探测。策略按启用的插件 ID 设置。
+默认不开启探测。`HealthInterval` 为零时，只有显式指定策略的节点参与启动探测。`Degradable` 首次失败后，每秒复查一次，首次恢复即停止复查。其余情况只探测一次。设置正间隔后，所有实现 `plugin.HealthChecker` 的节点都在放行前并行探测，随后按间隔复查。内置 DB 与 Redis 客户端支持探测。策略按启用的插件 ID 设置。
 
 ```go
 opts := app.Options{

@@ -30,7 +30,6 @@ type lifecycle struct {
 	// 快照、任务和清理分支共享的状态由 Runtime.mu 保护。
 	resource ResourceState
 	blockers []Blocker
-	taskBusy bool
 }
 
 func (r *Runtime) setResource(n *node, state ResourceState) {

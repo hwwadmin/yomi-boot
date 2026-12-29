@@ -32,9 +32,9 @@ func Definition() plugin.Definition {
 			New:      func() plugin.Unit { return &unit{cfg: cfg, consume: consume} },
 		}
 		if consume {
-			spec.Entry = plugin.Worker
 			spec.Requires = append(spec.Requires, records.Handler.Port())
 		}
+		// 内存队列由服务自身排空和回收，不单独充当应用入口。
 		if cfg.ProviderOrDefault() == httprecord.ProviderMemory {
 			return spec
 		}
@@ -44,6 +44,7 @@ func Definition() plugin.Definition {
 		}
 		spec.Requires = append(spec.Requires, pub)
 		if consume {
+			spec.Entry = plugin.Worker
 			spec.Requires = append(spec.Requires, sub, base.App.Port())
 		}
 		return spec

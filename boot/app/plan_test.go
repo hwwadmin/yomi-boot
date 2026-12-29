@@ -188,10 +188,13 @@ func TestPlanExplainsDependenciesAndShutdown(t *testing.T) {
 	}
 }
 
+type switchSettings struct {
+	Enabled bool `mapstructure:"enabled"`
+}
+
+func (switchSettings) Validate() error { return nil }
+
 func TestRemovedPluginExplicitConfig(t *testing.T) {
-	type settings struct {
-		Enabled bool `mapstructure:"enabled"`
-	}
 	for _, tc := range []struct {
 		body     string
 		conflict bool
@@ -202,10 +205,10 @@ func TestRemovedPluginExplicitConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := New(Options{ConfigPath: path})
-			if err := b.Section(func() config.Section { return config.NewSection("demo", &settings{}, nil, "enabled") }); err != nil {
+			if err := b.Section(func() config.Section { return plugin.Settings[switchSettings]("demo", plugin.Role{Switch: "enabled"}) }); err != nil {
 				t.Fatal(err)
 			}
-			d := plugin.Configured("sample", "demo", func(s *settings) plugin.Spec { return plugin.Spec{Enabled: true, Fallback: !s.Enabled} })
+			d := plugin.Configured("sample", "demo", func(s *switchSettings) plugin.Spec { return plugin.Spec{Enabled: true, Fallback: !s.Enabled} })
 			if err := b.Use(d); err != nil {
 				t.Fatal(err)
 			}
@@ -300,9 +303,6 @@ func TestScopedConfigAndReplacementContext(t *testing.T) {
 }
 
 func TestSharedActivationRequiresEffectiveOwner(t *testing.T) {
-	type settings struct {
-		Enabled bool `mapstructure:"enabled"`
-	}
 	path := filepath.Join(t.TempDir(), "config.yml")
 	if err := os.WriteFile(path, []byte("demo: {enabled: true}"), 0o600); err != nil {
 		t.Fatal(err)
@@ -320,7 +320,7 @@ func TestSharedActivationRequiresEffectiveOwner(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := New(Options{ConfigPath: path})
-			if err := b.Section(func() config.Section { return config.NewSection("demo", &settings{}, nil, "enabled") }); err != nil {
+			if err := b.Section(func() config.Section { return plugin.Settings[switchSettings]("demo", plugin.Role{Switch: "enabled"}) }); err != nil {
 				t.Fatal(err)
 			}
 			if err := b.Use(def("first", nil, nil).ActivatedBy("demo.enabled"), def("other", nil, nil).ActivatedBy("demo.enabled")); err != nil {
@@ -336,5 +336,61 @@ func TestSharedActivationRequiresEffectiveOwner(t *testing.T) {
 				t.Fatalf("Build = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestEntryRegistrationIsPerPlugin(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		worker plugin.Definition
+	}{
+		{"no-start", plugin.Fixed("empty", plugin.Spec{Enabled: true, Entry: plugin.Worker, New: func() plugin.Unit { return &plugin.Resource{} }})},
+		{"no-task", plugin.Job("empty", nil, func(plugin.Scope) plugin.StartFunc {
+			return func(context.Context, plugin.Tasks) error { return nil }
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r *Runtime
+			good := plugin.Job("good", nil, func(plugin.Scope) plugin.StartFunc {
+				return func(_ context.Context, g plugin.Tasks) error {
+					return g.Loop("ok", func(plugin.Work) error { r.RequestStop(nil); return nil })
+				}
+			})
+			r = build(t, Options{}, good, tc.worker)
+			if err := r.Run(t.Context()); !errors.Is(err, ErrContract) || !strings.Contains(err.Error(), "empty") {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestAdapterSelectionFollowsLiveConsumers(t *testing.T) {
+	out, mid, guard := plugin.Define[string]("out").Port(), plugin.Define[string]("mid").Port(), plugin.Define[string]("guard").Port()
+	makeAdapter := func(id string, p plugin.Port, requires ...plugin.Port) plugin.Definition {
+		return plugin.Fixed(id, plugin.Spec{Enabled: true, OnDemand: true, Provides: []plugin.Port{p}, Requires: requires, New: func() plugin.Unit { panic("dry run") }})
+	}
+	for _, present := range []bool{true, false} {
+		b := New(Options{})
+		job := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: []plugin.Port{guard}, Requires: []plugin.Port{out}, New: func() plugin.Unit { panic("dry run") }})
+		if err := b.Use(makeAdapter("outer", out, mid), makeAdapter("inner", mid), job); err != nil {
+			t.Fatal(err)
+		}
+		if present {
+			if err := b.Use(def("guard", []plugin.Port{guard}, nil)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, err := b.Build(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := r.Plan()
+		if present {
+			if p.Providers["out"] != "outer" || p.Providers["mid"] != "inner" || len(p.Skipped) != 0 {
+				t.Fatal(p)
+			}
+		} else if len(p.Steps) != 0 || len(p.Skipped) != 3 {
+			t.Fatal(p)
+		}
 	}
 }

@@ -62,6 +62,7 @@ type Scheduler struct {
 	mu      sync.Mutex
 	runCtx  context.Context
 	cancel  context.CancelFunc
+	wait    func() error
 	started bool
 	closed  bool
 }
@@ -238,6 +239,9 @@ func (c *Scheduler) Start(parentCtx context.Context) error {
 		return err
 	}
 	if c.started {
+		if c.wait == nil {
+			return errors.New("event: 调度任务已经由宿主管理")
+		}
 		if c.runCtx.Err() == nil {
 			return nil
 		}
@@ -245,24 +249,12 @@ func (c *Scheduler) Start(parentCtx context.Context) error {
 			return err
 		}
 	}
-	if c.lockFactory == nil {
-		return errors.New("event: 分布式锁工厂未初始化")
+	// 与托管模式共用同一套校验和轮询。所有任务登记成功后才放行。
+	var loops localLoops
+	if err := c.prepareLocked(parentCtx, roundrobin.Managed(&loops)); err != nil {
+		return err
 	}
-	c.runCtx, c.cancel = context.WithCancel(parentCtx)
-	if err := c.scheduleTasks(c.runCtx, roundrobin.Background(c.runCtx)); err != nil {
-		return errors.Join(err, c.stopLocked())
-	}
-	if err := c.runCtx.Err(); err != nil {
-		return errors.Join(err, c.stopLocked())
-	}
-	c.started = true
-	logger.Info(c.runCtx, "[消息队列事件]后台任务已启动",
-		"serviceName", c.cfg.ServiceName,
-		"outboxEnabled", c.cfg.OutboxEnabled,
-		"inboxEnabled", c.cfg.InboxEnabled,
-		"outboxCleanupEnabled", c.cfg.OutboxCleanup.Enabled,
-		"inboxCleanupEnabled", c.cfg.InboxCleanup.Enabled,
-	)
+	c.wait = loops.start(c.runCtx, c.cancel)
 	return nil
 }
 
@@ -270,14 +262,33 @@ func (c *Scheduler) Start(parentCtx context.Context) error {
 func (c *Scheduler) Prepare(active context.Context, schedule roundrobin.Schedule) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if schedule == nil {
+		return errors.New("event: 未提供调度器")
+	}
+	return c.prepareLocked(active, schedule)
+}
+
+// ErrNoTasks 表示未启用投递、重投或清理任务。
+var ErrNoTasks = errors.New("event: 未启用可执行的投递、重投或清理任务")
+
+func (c *Scheduler) prepareLocked(parent context.Context, schedule roundrobin.Schedule) error {
 	if c.started || c.closed {
 		return errors.New("event: 已启动或已关闭")
+	}
+	if err := parent.Err(); err != nil {
+		return err
 	}
 	if c.lockFactory == nil {
 		return errors.New("event: 分布式锁工厂未初始化")
 	}
-	c.runCtx, c.cancel = context.WithCancel(active)
+	if !c.cfg.OutboxEnabled && !c.replaysInbox() && c.retentionCleaner == nil {
+		return ErrNoTasks
+	}
+	c.runCtx, c.cancel = context.WithCancel(parent)
 	if err := c.scheduleTasks(c.runCtx, schedule); err != nil {
+		return errors.Join(err, c.stopLocked())
+	}
+	if err := c.runCtx.Err(); err != nil {
 		return errors.Join(err, c.stopLocked())
 	}
 	c.started = true
@@ -292,6 +303,10 @@ func (c *Scheduler) Drain(ctx context.Context) error {
 		return c.processor.Drain(ctx)
 	}
 	return nil
+}
+
+func (c *Scheduler) replaysInbox() bool {
+	return c.cfg.InboxEnabled && !c.skipInboxReplay
 }
 
 func (c *Scheduler) scheduleTasks(runCtx context.Context, schedule roundrobin.Schedule) error {
@@ -323,7 +338,7 @@ func (c *Scheduler) scheduleTasks(runCtx context.Context, schedule roundrobin.Sc
 		logger.Info(runCtx, "[消息队列事件]发布侧未启用，跳过发件箱后台任务")
 	}
 
-	if c.cfg.InboxEnabled && !c.skipInboxReplay {
+	if c.replaysInbox() {
 		if c.inboxDlqHandler == nil {
 			return errors.New("event: 收件箱死信处理器未初始化")
 		}
@@ -349,7 +364,7 @@ func (c *Scheduler) ResetDlqRetryCountInTimeRange(ctx context.Context, from, to 
 	return c.dlqHandler.ResetRetryCountInTimeRange(ctx, from, to)
 }
 
-// Close 停止事件后台任务并释放资源
+// Close 等待独立启动的轮询退出后再关闭发送池。托管模式由宿主先等待轮询退出。
 func (c *Scheduler) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -363,8 +378,12 @@ func (c *Scheduler) stopLocked() error {
 		c.cancel()
 		c.cancel = nil
 	}
+	if c.wait != nil {
+		err = c.wait()
+		c.wait = nil
+	}
 	if c.processor != nil {
-		err = c.processor.Close()
+		err = errors.Join(err, c.processor.Close())
 		c.processor = nil
 	}
 	c.runCtx = nil

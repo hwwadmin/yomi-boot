@@ -4,6 +4,8 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/events"
 )
 
 // SectionKey YAML 根 key
@@ -98,6 +100,9 @@ func (c BootConfig) ToConfig() event.Config {
 
 // Validate 校验 event 配置段语义（发布侧或消费侧启用时校验）
 func (c BootConfig) Validate() error {
+	if c.InboxSchedulerEnabled && !c.InboxCleanupEnabled && c.InboxReplay == event.ReplayOff {
+		return errors.New("event.inbox_scheduler_enabled 需要启用清理或重投")
+	}
 	if !c.InboxSchedulerEnabled && c.InboxReplay == event.ReplayRequired {
 		return errors.New("event.inbox_replay=required 需要 inbox_scheduler_enabled=true")
 	}
@@ -115,7 +120,10 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 event 配置段
 func ConfigSection() config.Section {
-	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
-		return c.Validate()
-	}, "publisher_enabled", "receiver_enabled", "outbox_dispatch_enabled", "inbox_scheduler_enabled")
+	return plugin.Settings[BootConfig](SectionKey,
+		plugin.Role{Switch: "publisher_enabled", Provides: []plugin.Port{events.Publisher.Port()}},
+		plugin.Role{Switch: "receiver_enabled", Provides: []plugin.Port{events.Receiver.Port()}},
+		plugin.Role{Switch: "outbox_dispatch_enabled", Entry: plugin.Worker},
+		plugin.Role{Switch: "inbox_scheduler_enabled", Entry: plugin.Worker},
+	)
 }

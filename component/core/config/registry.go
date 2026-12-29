@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 
@@ -143,42 +142,37 @@ func MustSection[T any](c *Config, key string) *T {
 	return typed
 }
 
-// typedSection 泛型配置段实现
-type typedSection[T any] struct {
-	switches []string
+// TypedSection 泛型配置段实现
+type TypedSection[T any] struct {
 	key      string
 	target   *T
 	validate func(*T, *Config) error
 }
 
-// NewSection 创建配置段。switches 为本段中需要插件承接的布尔开关相对路径。
-func NewSection[T any](key string, target *T, validate func(*T, *Config) error, switches ...string) Section {
+// NewSection 创建可被插件配置复用的强类型配置段。
+func NewSection[T any](key string, target *T, validate func(*T, *Config) error) *TypedSection[T] {
 	if target == nil {
 		panic(errors.Newf("配置段 target 不能为空: %s", key))
 	}
-	return &typedSection[T]{
-		switches: slices.Clone(switches),
+	return &TypedSection[T]{
 		key:      strings.TrimSpace(key),
 		target:   target,
 		validate: validate,
 	}
 }
 
-// Switches 即使没有任何插件注册也能列出当前配置段的角色开关。
-func (s *typedSection[T]) Switches() []string { return slices.Clone(s.switches) }
-
 // Key 返回配置段根 key
-func (s *typedSection[T]) Key() string {
+func (s *TypedSection[T]) Key() string {
 	return s.key
 }
 
 // Target 返回供 UnmarshalKey 写入的指针
-func (s *typedSection[T]) Target() any {
+func (s *TypedSection[T]) Target() any {
 	return s.target
 }
 
 // Validate 校验本段语义
-func (s *typedSection[T]) Validate(cfg *Config) error {
+func (s *TypedSection[T]) Validate(cfg *Config) error {
 	if s.validate == nil {
 		return nil
 	}
@@ -186,7 +180,7 @@ func (s *typedSection[T]) Validate(cfg *Config) error {
 }
 
 // validateCandidate 使用本轮配置段，校验函数可以通过 cfg 读取其他段的候选值。
-func (s *typedSection[T]) validateCandidate(cfg *Config) error {
+func (s *TypedSection[T]) validateCandidate(cfg *Config) error {
 	candidate := *s
 	candidate.target = MustSection[T](cfg, s.key)
 	return candidate.Validate(cfg)

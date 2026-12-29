@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/plugin"
@@ -265,4 +266,31 @@ func TestHealthContractBeforeInit(t *testing.T) {
 	if err := r.Run(t.Context()); !errors.Is(err, ErrContract) || r.Snapshot().Resources["storage"] != NotAcquired {
 		t.Fatal(err, r.Snapshot())
 	}
+}
+
+func TestStartupDegradationRetriesUntilRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		u := newHealthUnit(func(context.Context) error {
+			if calls.Add(1) < 3 {
+				return errors.New("offline")
+			}
+			return nil
+		})
+		r := build(t, Options{HealthPolicies: map[string]HealthPolicy{"storage": Degradable}}, unit("storage", u))
+		go func() { _ = r.Run(t.Context()) }()
+		synctest.Wait()
+		if s := r.Snapshot(); s.Ready || !s.Admitting || !s.Degraded || calls.Load() != 1 {
+			t.Fatal(s)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if s := r.Snapshot(); !s.Ready || !s.Admitting || s.Degraded || calls.Load() != 3 {
+			t.Fatal(s, calls.Load())
+		}
+		r.RequestStop(nil)
+		if err := r.Wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

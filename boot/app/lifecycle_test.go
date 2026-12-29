@@ -117,3 +117,31 @@ func TestProtectedNodeJoinsTasks(t *testing.T) {
 type busyOnStop struct{ *testUnit }
 
 func (*busyOnStop) Stop(context.Context) error { return ErrBusy }
+
+type busyWorker struct{ *onlyStop }
+
+func (*busyWorker) Start(_ context.Context, g plugin.Tasks) error {
+	return g.Loop("job", func(plugin.Work) error { return ErrBusy })
+}
+
+func TestTaskBusyProtectsBeforeDrain(t *testing.T) {
+	key := plugin.Define[int]("pool")
+	pool := &onlyStop{Resource: &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error { return plugin.Provide(s, key, 1) }}}
+	job := &onlyStop{Resource: &plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}}
+	for _, u := range []*onlyStop{pool, job} {
+		u.Release = func(context.Context) error { u.closed.Store(true); return nil }
+	}
+	r := build(t, Options{},
+		plugin.Fixed("pool", plugin.Spec{Enabled: true, Provides: []plugin.Port{key.Port()}, New: func() plugin.Unit { return pool }}),
+		plugin.Fixed("worker", plugin.Spec{Enabled: true, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit { return &busyWorker{job} }}))
+	err := r.Run(t.Context())
+	s := r.Snapshot()
+	if !errors.Is(err, ErrBusy) || !errors.Is(err, ErrTaskExited) || len(s.Blockers) != 2 || s.Tasks["worker"] != 0 {
+		t.Fatal(err, s)
+	}
+	for id, u := range map[string]*onlyStop{"worker": job, "pool": pool} {
+		if s.Resources[id] != Protected || u.drained.Load() || u.stopped.Load() || u.closed.Load() {
+			t.Fatalf("unsafe cleanup of %s: %+v", id, s)
+		}
+	}
+}

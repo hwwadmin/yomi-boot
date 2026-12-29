@@ -4,6 +4,8 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/records"
 )
 
 // SectionKey YAML 根 key
@@ -91,7 +93,5 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 http_record 配置段
 func ConfigSection() config.Section {
-	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
-		return c.Validate()
-	}, "enabled")
+	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Provides: []plugin.Port{records.Service.Port()}})
 }

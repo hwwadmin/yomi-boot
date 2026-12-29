@@ -13,8 +13,5 @@ type Transport struct{ Sender kafka.Sender }
 func (t Transport) WaitsForAck() bool { return kafka.RequireBrokerAck(t.Sender) == nil }
 
 func (t Transport) Send(ctx context.Context, evt wire.Event) error {
-	if err := wire.RequireAck(t); err != nil {
-		return err
-	}
 	return t.Sender.PublishJSON(ctx, evt.Topic, evt.EventID, evt)
 }

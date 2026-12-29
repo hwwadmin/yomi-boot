@@ -17,37 +17,22 @@ import (
 	"github.com/hwwadmin/yomi-boot/plugin/contract/stream"
 )
 
-type worker struct {
-	consumers redisstream.Subscriptions
-	handler   redisstream.Handler
-}
-
-func (w *worker) Init(_ context.Context, s plugin.Scope) error {
-	w.consumers = plugin.MustGet(s, stream.Consumers)
-	return nil
-}
-
-func (w *worker) Start(ctx context.Context, tasks plugin.Tasks) error {
-	host, err := os.Hostname()
-	if err != nil {
-		return err
-	}
-	return w.consumers.Subscribe(ctx, tasks, "orders", redisstream.GroupConfig{
-		Stream: "orders", Group: "order-workers", Consumer: fmt.Sprintf("%s-%d", host, os.Getpid()), Start: "0",
-	}, w.handler)
-}
-
-func (*worker) Close(context.Context) error { return nil }
-
 func build(ctx context.Context, path string, handler redisstream.Handler) (*app.Runtime, error) {
 	b := app.New(app.Options{ConfigPath: path})
 	if err := b.Section(redisplugin.ConfigSection, redisstreamplugin.ConfigSection); err != nil {
 		return nil, err
 	}
-	orders := plugin.Fixed("orders", plugin.Spec{
-		Enabled: true, Entry: plugin.Worker,
-		Requires: []plugin.Port{stream.Consumers.Port()},
-		New:      func() plugin.Unit { return &worker{handler: handler} },
+	orders := plugin.Job("orders", []plugin.Port{stream.Consumers.Port()}, func(s plugin.Scope) plugin.StartFunc {
+		consumers := plugin.MustGet(s, stream.Consumers)
+		return func(ctx context.Context, tasks plugin.Tasks) error {
+			host, err := os.Hostname()
+			if err != nil {
+				return err
+			}
+			return consumers.Subscribe(ctx, tasks, "orders", redisstream.GroupConfig{
+				Stream: "orders", Group: "order-workers", Consumer: fmt.Sprintf("%s-%d", host, os.Getpid()), Start: "0",
+			}, handler)
+		}
 	})
 	if err := b.Use(orders, redisstreamplugin.ConsumerDefinition(), redisplugin.ClientDefinition()); err != nil {
 		return nil, err

@@ -13,12 +13,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-type worker struct{}
-
-func (worker) Init(context.Context, plugin.Scope) error { return nil }
-func (worker) Close(context.Context) error              { return nil }
-
-func (worker) Start(_ context.Context, tasks plugin.Tasks) error {
+func start(_ context.Context, tasks plugin.Tasks) error {
 	return tasks.Loop("tick", func(w plugin.Work) error {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -48,10 +43,7 @@ func process(ctx context.Context) {
 
 func run(ctx context.Context) error {
 	b := app.New(app.Options{})
-	if err := b.Use(plugin.Fixed("worker", plugin.Spec{
-		Entry:   plugin.Worker,
-		Enabled: true, New: func() plugin.Unit { return worker{} },
-	})); err != nil {
+	if err := b.Use(plugin.Job("worker", nil, func(plugin.Scope) plugin.StartFunc { return start })); err != nil {
 		return err
 	}
 	r, err := b.Build(ctx)

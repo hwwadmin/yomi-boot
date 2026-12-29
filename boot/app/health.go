@@ -104,8 +104,13 @@ func (r *Runtime) monitor(n *node, probe plugin.HealthChecker, policy HealthPoli
 				return
 			}
 		}
-		if r.opts.HealthInterval == 0 {
-			return
+		interval := r.opts.HealthInterval
+		if interval == 0 {
+			// 单次检查只有降级失败会持续影响就绪状态，复查到首次恢复即结束。
+			if policy != Degradable || err == nil {
+				return
+			}
+			interval = time.Second
 		}
 		select {
 		case <-n.intake.Done():
@@ -115,14 +120,16 @@ func (r *Runtime) monitor(n *node, probe plugin.HealthChecker, policy HealthPoli
 		select {
 		case <-n.intake.Done():
 			return
-		case <-time.After(r.opts.HealthInterval):
+		case <-time.After(interval):
 		}
 	}
 }
 
 func (r *Runtime) reportHealth(n *node, policy HealthPolicy, err error) {
 	if errors.Is(err, ErrBusy) {
-		r.RequestStop(r.block(n, "health", err))
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.requestStop(r.blockLocked(n, "health", err))
 		return
 	}
 	now := time.Now()

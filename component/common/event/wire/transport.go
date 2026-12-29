@@ -19,3 +19,11 @@ func RequireAck(t Transport) error {
 	}
 	return nil
 }
+
+// SendConfirmed 在可靠投递边界再次核对确认能力，普通发送无需此约束。
+func SendConfirmed(ctx context.Context, t Transport, evt Event) error {
+	if err := RequireAck(t); err != nil {
+		return err
+	}
+	return t.Send(ctx, evt)
+}

@@ -32,6 +32,7 @@ func TestReplayPolicyAtBuild(t *testing.T) {
 		{"auto unconfirmed", noAck, "inbox_scheduler_enabled: true", app.ErrConflict},
 		{"auto confirmed", confirmed, "inbox_scheduler_enabled: true", nil},
 		{"off", noAck, "receiver_enabled: true, inbox_replay: off", nil},
+		{"empty explicit scheduler", "", "inbox_scheduler_enabled: true, inbox_replay: off", app.ErrConfig},
 		{"off cleanup only", noAck, "inbox_scheduler_enabled: true, inbox_cleanup_enabled: true, inbox_replay: off", nil},
 		{"required without scheduler", confirmed, "receiver_enabled: true, inbox_replay: required", app.ErrConfig},
 		{"cleanup without scheduler", "", "publisher_enabled: true, outbox_cleanup_enabled: true", app.ErrConfig},
@@ -109,4 +110,24 @@ event: {outbox_dispatch_enabled: true, inbox_scheduler_enabled: true, inbox_repl
 		}
 	}
 	t.Fatal("missing scheduler")
+}
+
+func TestAutoSchedulerSkippedWithoutWork(t *testing.T) {
+	b := standard(t, 8082, "snowflake: {worker_id: 1}\nevent: {inbox_scheduler_enabled: true}\n")
+	if err := b.Use(server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) { return server.Routing{}, nil })); err != nil {
+		t.Fatal(err)
+	}
+	r, err := b.Build(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.Plan()
+	if slices.Contains(p.CloseOrder, "event-scheduler") {
+		t.Fatal(p.CloseOrder)
+	}
+	for _, skipped := range [][]app.Skip{p.Skipped, r.Snapshot().Skipped} {
+		if !slices.ContainsFunc(skipped, func(s app.Skip) bool { return s.ID == "event-scheduler" && s.Reason != "" }) {
+			t.Fatal(skipped)
+		}
+	}
 }

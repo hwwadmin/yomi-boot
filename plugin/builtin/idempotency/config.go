@@ -4,6 +4,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/idempotency"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
 // SectionKey YAML 根 key
@@ -53,7 +54,5 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 idempotency 配置段
 func ConfigSection() config.Section {
-	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
-		return c.Validate()
-	}, "stale_cleaner_enabled")
+	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "stale_cleaner_enabled", Entry: plugin.Worker})
 }

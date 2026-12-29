@@ -126,6 +126,51 @@ func decide(d plugin.Definition, cfg *config.Config) (plugin.Spec, error) {
 	return spec, nil
 }
 
+func normalizeSpec(d plugin.Definition, spec plugin.Spec, budget Budget) (plugin.Spec, error) {
+	if spec.IntakeBlock < 0 || spec.IntakeBlock >= budget.ShutdownTimeout-budget.CloseReserve {
+		return plugin.Spec{}, fmt.Errorf("%w: %s intake block %s must be shorter than stop deadline %s", ErrConfig, d.ID, spec.IntakeBlock, budget.ShutdownTimeout-budget.CloseReserve)
+	}
+	if spec.New == nil {
+		return plugin.Spec{}, fmt.Errorf("%w: %s has no factory", ErrDefinition, d.ID)
+	}
+	if spec.Entry != "" && spec.Entry != plugin.Worker && spec.Entry != plugin.Listener {
+		return plugin.Spec{}, fmt.Errorf("%w: %s invalid entry %q", ErrDefinition, d.ID, spec.Entry)
+	}
+	for _, p := range spec.Provides {
+		if !p.Valid() || !validName.MatchString(p.Name()) {
+			return plugin.Spec{}, fmt.Errorf("%w: %s provides %v", ErrDefinition, d.ID, p)
+		}
+	}
+	if spec.OnDemand && (len(spec.Provides) == 0 || spec.Entry != "" || len(d.ActivationKeys) != 0) {
+		return plugin.Spec{}, fmt.Errorf("%w: %s on-demand adapter must only provide capabilities", ErrDefinition, d.ID)
+	}
+	if len(spec.RunIfAvailable) > 0 {
+		if spec.Entry == "" || len(spec.Provides) > 0 {
+			return plugin.Spec{}, fmt.Errorf("%w: %s conditional entry cannot provide outputs", ErrDefinition, d.ID)
+		}
+		for _, p := range spec.RunIfAvailable {
+			if !p.Valid() || !validName.MatchString(p.Name()) {
+				return plugin.Spec{}, fmt.Errorf("%w: %s invalid activation port %v", ErrDefinition, d.ID, p)
+			}
+		}
+	}
+	spec.RunIfAvailable = slices.Clone(spec.RunIfAvailable)
+	spec.Provides = slices.Clone(spec.Provides)
+	spec.Requires = slices.Clone(spec.Requires)
+	spec.Optional = slices.Clone(spec.Optional)
+	spec.After = slices.Clone(spec.After)
+	spec.CloseBefore = slices.Clone(spec.CloseBefore)
+	spec.Constraints = slices.Clone(spec.Constraints)
+	for _, key := range d.Context {
+		port := key.Port()
+		if !slices.Contains(spec.Requires, port) && !slices.Contains(spec.Optional, port) {
+			spec.Optional = append(spec.Optional, port)
+		}
+	}
+
+	return spec, nil
+}
+
 func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error) {
 	budget := b.opts.budget()
 	var g graph
@@ -145,31 +190,20 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 			g.skipped = append(g.skipped, Skip{d.ID, spec.Reason})
 			continue
 		}
-		if spec.IntakeBlock < 0 || spec.IntakeBlock >= budget.ShutdownTimeout-budget.CloseReserve {
-			return graph{}, fmt.Errorf("%w: %s intake block %s must be shorter than stop deadline %s", ErrConfig, d.ID, spec.IntakeBlock, budget.ShutdownTimeout-budget.CloseReserve)
-		}
-		if spec.New == nil {
-			return graph{}, fmt.Errorf("%w: %s has no factory", ErrDefinition, d.ID)
-		}
-		spec.Provides = slices.Clone(spec.Provides)
-		spec.Requires = slices.Clone(spec.Requires)
-		spec.Optional = slices.Clone(spec.Optional)
-		spec.After = slices.Clone(spec.After)
-		spec.CloseBefore = slices.Clone(spec.CloseBefore)
-		spec.Constraints = slices.Clone(spec.Constraints)
-		for _, key := range d.Context {
-			port := key.Port()
-			if !slices.Contains(spec.Requires, port) && !slices.Contains(spec.Optional, port) {
-				spec.Optional = append(spec.Optional, port)
-			}
+		spec, err = normalizeSpec(d, spec, budget)
+		if err != nil {
+			return graph{}, err
 		}
 		e := &entry{id: d.ID, spec: spec}
 		nodes = append(nodes, e)
 		byID[e.id] = e
-		for _, p := range spec.Provides {
-			if !p.Valid() || !validName.MatchString(p.Name()) {
-				return graph{}, fmt.Errorf("%w: %s provides %v", ErrDefinition, e.id, p)
-			}
+	}
+	if err := protect(func() error { return b.checkActivation(cfg, byID) }); err != nil {
+		return graph{}, err
+	}
+	nodes = g.selectNodes(nodes, byID)
+	for _, e := range nodes {
+		for _, p := range e.spec.Provides {
 			for _, other := range providers[p.Name()] {
 				if other == e || !p.Grouped() || !slices.Contains(other.spec.Provides, p) {
 					return graph{}, fmt.Errorf("%w: %s and %s provide %s", ErrConflict, other.id, e.id, p.Name())
@@ -178,10 +212,8 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 			providers[p.Name()] = append(providers[p.Name()], e)
 		}
 	}
+
 	if err := b.validateHealth(byID); err != nil {
-		return graph{}, err
-	}
-	if err := protect(func() error { return b.checkActivation(cfg, byID) }); err != nil {
 		return graph{}, err
 	}
 	for _, e := range nodes {
@@ -332,4 +364,57 @@ func sortEntries(nodes []*entry, closing bool) ([]*entry, error) {
 		}
 	}
 	return order, nil
+}
+
+// 条件入口没有输出，先按可用能力裁剪。再沿其余节点的输入找到实际需要的适配器。
+func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) []*entry {
+	available := make(map[plugin.Port]bool)
+	adapters := make(map[plugin.Port][]*entry)
+	for _, e := range nodes {
+		for _, p := range e.spec.Provides {
+			available[p] = true
+			if e.spec.OnDemand {
+				adapters[p] = append(adapters[p], e)
+			}
+		}
+	}
+	var queue []*entry
+	for _, e := range nodes {
+		if e.spec.OnDemand {
+			continue
+		}
+		if guard := e.spec.RunIfAvailable; len(guard) > 0 && !slices.ContainsFunc(guard, func(p plugin.Port) bool { return available[p] }) {
+			reason := e.spec.Reason
+			if reason == "" {
+				reason = fmt.Sprintf("no provider for %v", guard)
+			}
+			g.skipped = append(g.skipped, Skip{e.id, reason})
+			byID[e.id] = nil
+			continue
+		}
+		queue = append(queue, e)
+	}
+	needed := make(map[*entry]bool)
+	for i := 0; i < len(queue); i++ {
+		spec := queue[i].spec
+		inputs := slices.Concat(spec.Requires, spec.Optional, spec.RunIfAvailable)
+		for _, rule := range spec.Constraints {
+			inputs = append(inputs, rule.IfPresent)
+		}
+		for _, p := range inputs {
+			for _, d := range adapters[p] {
+				if !needed[d] {
+					needed[d] = true
+					queue = append(queue, d)
+				}
+			}
+		}
+	}
+	return slices.DeleteFunc(nodes, func(e *entry) bool {
+		if e.spec.OnDemand && !needed[e] {
+			byID[e.id] = nil
+			g.skipped = append(g.skipped, Skip{e.id, "no consumer requests this adapter"})
+		}
+		return byID[e.id] == nil
+	})
 }

@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/storage"
+
 	"github.com/hwwadmin/yomi-boot/component/common/oss"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
@@ -167,7 +170,5 @@ func (c BootConfig) ToConfig() oss.Config {
 
 // ConfigSection 返回 oss 配置段
 func ConfigSection() config.Section {
-	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
-		return c.Validate()
-	}, "enabled")
+	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled", Provides: []plugin.Port{storage.Primary.Port()}})
 }

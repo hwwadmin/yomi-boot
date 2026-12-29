@@ -100,7 +100,7 @@ func (d *InboxDlqHandler) processOne(ctx context.Context, row *model.SysEventInb
 		Topic:   row.Topic,
 		Payload: row.Payload,
 	}
-	if err := d.transport.Send(ctx, evt); err != nil {
+	if err := wire.SendConfirmed(ctx, d.transport, evt); err != nil {
 		now := time.Now()
 		retryCount := row.RetryCount + 1
 		afterTime := now.Add(d.cfg.InboxDlqFrequency)

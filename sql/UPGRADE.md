@@ -53,7 +53,7 @@
 - 仅当相同服务和事件 ID 的有效记录已存在时，发件箱才返回重复发布错误。内部主键冲突和已软删除的记录会返回写入错误，请排查 ID 生成器或核对历史记录后再处理。
 - 自行重投收件箱死信时，将读取的快照传给 `InboxDlqRepo.UpdateRetryIfCurrent`。返回 `false, nil` 表示已无匹配记录，放弃本次回写。旧接口 `UpdateRetry` 仅能递增初始版本的重试次数，遇到更新版本时跳过写入。
 - Kafka 管理器的 `Close` 和 `CloseContext` 从开始关闭起拒绝新的 `Start`，返回 `kafka.ErrConsumerManagerClosed`。需保留管理器时使用 `StopAll`。每次调用处理器都提供独立的消息键、正文和消息头副本，重试使用原始内容。
-- 事件组件的 `Start` 拒绝已取消的上下文。父上下文结束后可以用有效上下文重新启动。显式调用 `Close` 后若需要重新运行，请创建新组件。
+- 事件组件的 `Start` 拒绝已取消的上下文。父上下文结束后可以用有效上下文重新启动，独立模式会等待上一次的轮询退出。显式调用 `Close` 后若需要重新运行，请创建新组件。开启 `event.inbox_scheduler_enabled` 且 `inbox_replay: off` 时须一并开启收件箱清理。`auto` 模式下没有实际任务的调度插件会列入 `Plan.Skipped`。
 
 ## 事务、持锁与服务生命周期
 

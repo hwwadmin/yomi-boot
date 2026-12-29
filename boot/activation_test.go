@@ -13,6 +13,8 @@ import (
 	eventplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/event"
 	kafkaplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/kafka"
 	redisstreamplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/redisstream"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/broker"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/stream"
 )
 
 func TestRoleSwitchesIgnoreRegistrationHistory(t *testing.T) {
@@ -20,16 +22,18 @@ func TestRoleSwitchesIgnoreRegistrationHistory(t *testing.T) {
 		section   func() config.Section
 		def       plugin.Definition
 		yaml, key string
+		outputs   []plugin.Port
+		entry     plugin.EntryKind
 	}{
-		{eventplugin.ConfigSection, eventplugin.SchedulerDefinition(), "event: {inbox_scheduler_enabled: true, inbox_replay: required}", "event.inbox_scheduler_enabled"},
-		{redisstreamplugin.ConfigSection, redisstreamplugin.PublisherDefinition(), "redis_stream: {publisher_enabled: true}", "redis_stream.publisher_enabled"},
-		{kafkaplugin.ConfigSection, kafkaplugin.ConsumerDefinition(), `kafka: {consumer_enabled: true, brokers: ["127.0.0.1:9092"], dial_timeout_seconds: 3}`, "kafka.consumer_enabled"},
+		{eventplugin.ConfigSection, eventplugin.SchedulerDefinition(), "event: {inbox_scheduler_enabled: true, inbox_replay: required}", "event.inbox_scheduler_enabled", nil, plugin.Worker},
+		{redisstreamplugin.ConfigSection, redisstreamplugin.PublisherDefinition(), "redis_stream: {publisher_enabled: true}", "redis_stream.publisher_enabled", []plugin.Port{stream.Publish.Port()}, ""},
+		{kafkaplugin.ConfigSection, kafkaplugin.ConsumerDefinition(), `kafka: {consumer_enabled: true, brokers: ["127.0.0.1:9092"], dial_timeout_seconds: 3}`, "kafka.consumer_enabled", []plugin.Port{broker.Consumers.Port()}, ""},
 	} {
 		path := filepath.Join(t.TempDir(), "config.yml")
 		if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		for _, mode := range []string{"absent", "remove", "replace", "readd", "active"} {
+		for _, mode := range []string{"absent", "remove", "replace", "readd", "blank", "blank-readded", "wrong-type", "active"} {
 			t.Run(tc.key+"/"+mode, func(t *testing.T) {
 				b := app.New(app.Options{ConfigPath: path})
 				must := func(err error) {
@@ -52,8 +56,24 @@ func TestRoleSwitchesIgnoreRegistrationHistory(t *testing.T) {
 				case "readd":
 					must(b.Remove(id))
 					must(b.Use(off))
-				case "active":
-					must(b.Replace(id, plugin.Fixed(id, plugin.Spec{Enabled: true, New: func() plugin.Unit { panic("dry run") }})))
+				case "active", "blank", "blank-readded", "wrong-type":
+					spec := plugin.Spec{Enabled: true, New: func() plugin.Unit { panic("dry run") }}
+					if mode == "active" {
+						spec.Provides, spec.Entry = tc.outputs, tc.entry
+					}
+					if mode == "wrong-type" {
+						spec.Entry = plugin.Listener
+						if len(tc.outputs) > 0 {
+							spec.Provides = []plugin.Port{plugin.Define[int](tc.outputs[0].Name()).Port()}
+						}
+					}
+					d := plugin.Fixed(id, spec)
+					if mode == "blank-readded" {
+						must(b.Remove(id))
+						must(b.Use(d.ActivatedBy(tc.key)))
+					} else {
+						must(b.Replace(id, d))
+					}
 				}
 				_, err := b.Build(t.Context())
 				if mode == "active" {

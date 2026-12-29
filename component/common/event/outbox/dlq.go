@@ -159,7 +159,7 @@ func (d *DlqHandler) processOne(ctx context.Context, dlq model.SysEventOutboxDlq
 		Topic:   outbox.Topic,
 		Payload: outbox.Payload,
 	}
-	if err := d.transport.Send(ctx, evt); err != nil {
+	if err := wire.SendConfirmed(ctx, d.transport, evt); err != nil {
 		logger.Error(ctx, "[消息队列事件]DLQ 消息推送失败",
 			"eventId", outbox.EventID, "eventOutboxId", dlq.EventOutboxID, "topic", outbox.Topic, "error", err)
 		dlq.RetryCount++

@@ -116,8 +116,11 @@ func (r *Runtime) runTask(n *node, detail *TaskStatus, fn func(plugin.Work) erro
 		}
 		detail.State = TaskFailed
 		detail.Err = err
-		n.lifecycle.taskBusy = n.lifecycle.taskBusy || busy
-		r.requestStop(&LifecycleError{ErrTaskExited, detail.Name, n.id, err})
+		var cause error = &LifecycleError{ErrTaskExited, detail.Name, n.id, err}
+		if busy {
+			cause = r.blockLocked(n, "task", cause)
+		}
+		r.requestStop(cause)
 	}
 	n.tasks--
 	if n.tasks == 0 {

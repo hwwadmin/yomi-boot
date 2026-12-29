@@ -3,6 +3,7 @@ package corsplugin
 import (
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/cors"
+	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
 // SectionKey YAML 根 key
@@ -45,7 +46,5 @@ func (c BootConfig) Validate() error {
 
 // ConfigSection 返回 cors 配置段
 func ConfigSection() config.Section {
-	return config.NewSection(SectionKey, &BootConfig{}, func(c *BootConfig, _ *config.Config) error {
-		return c.Validate()
-	}, "enabled")
+	return plugin.Settings[BootConfig](SectionKey, plugin.Role{Switch: "enabled"})
 }

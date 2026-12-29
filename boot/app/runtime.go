@@ -67,6 +67,7 @@ const (
 )
 
 type Snapshot struct {
+	Skipped       []Skip
 	Resources     map[string]ResourceState
 	Shutdown      ShutdownStatus
 	Admitting     bool
@@ -156,6 +157,7 @@ func (r *Runtime) Snapshot() Snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := Snapshot{
+		Skipped:       slices.Clone(r.graph.skipped),
 		Components:    stats,
 		Resources:     make(map[string]ResourceState, len(r.nodes)),
 		Shutdown:      r.shutdownStatus(time.Now()),
@@ -307,6 +309,11 @@ func (r *Runtime) start(ctx context.Context) error {
 					return fmt.Errorf("%w: %s has no health probe", ErrContract, n.id)
 				}
 			}
+			if n.spec.Entry != "" {
+				if _, ok := n.unit.(plugin.Starter); !ok {
+					return fmt.Errorf("%w: %s entry has no Start", ErrContract, n.id)
+				}
+			}
 			r.setResource(n, Acquiring)
 			if err := n.unit.Init(ctx, s); err != nil {
 				return err
@@ -332,10 +339,14 @@ func (r *Runtime) start(ctx context.Context) error {
 			err := r.startHook(ctx, n, "start", func() error {
 				return starter.Start(n.bind(ctx), group)
 			})
-			count += group.seal()
+			registered := group.seal()
 			if err != nil {
 				return err
 			}
+			if n.spec.Entry != "" && registered == 0 {
+				return &LifecycleError{ErrContract, "start", n.id, fmt.Errorf("%s entry registered no tasks", n.spec.Entry)}
+			}
+			count += registered
 		}
 	}
 	if err := r.advance(ctx, Checking); err != nil {

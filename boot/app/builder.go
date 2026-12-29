@@ -18,7 +18,7 @@ type Options struct {
 	ConfigPath             string
 	HealthPolicies         map[string]HealthPolicy // 按插件 ID 配置，未指定的周期检查允许降级。
 	PauseOnCriticalFailure bool
-	HealthInterval         time.Duration // 0 关闭周期检查
+	HealthInterval         time.Duration // 0 仅做显式启动检查，降级失败时复查至恢复
 	HealthTimeout          time.Duration // 单次检查时限，默认 3s
 	StartupTimeout         time.Duration
 	ShutdownTimeout        time.Duration
@@ -190,27 +190,36 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 
 // 校验只依赖配置段和最终清单。精简入口没注册某个角色时，仍然检查该角色的开关。
 func (b *Builder) checkActivation(cfg *config.Config, selected map[string]*entry) error {
-	var keys []string
+	var roles []plugin.Role
+	owners := make(map[string][]plugin.Spec)
 	for _, section := range b.sections {
-		if schema, ok := section.(interface{ Switches() []string }); ok {
-			for _, key := range schema.Switches() {
-				keys = append(keys, section.Key()+"."+key)
+		if schema, ok := section.(interface{ Roles() []plugin.Role }); ok {
+			for _, role := range schema.Roles() {
+				role.Switch = strings.TrimSpace(section.Key()) + "." + strings.TrimSpace(role.Switch)
+				roles = append(roles, role)
+				owners[strings.ToLower(role.Switch)] = nil
 			}
 		}
 	}
-	owners := make(map[string]bool)
 	for _, d := range b.defs {
-		active := selected[d.ID]
 		for _, key := range d.ActivationKeys {
-			keys = append(keys, key)
-			if active != nil && !active.spec.Fallback {
-				owners[strings.ToLower(strings.TrimSpace(key))] = true
+			key = strings.ToLower(strings.TrimSpace(key))
+			if !cfg.ExplicitlyEnabled(key) {
+				continue
+			}
+			if _, seen := owners[key]; !seen {
+				roles = append(roles, plugin.Role{Switch: key})
+				owners[key] = nil
+			}
+			if e := selected[d.ID]; e != nil {
+				owners[key] = append(owners[key], e.spec)
 			}
 		}
 	}
-	for _, key := range keys {
-		if cfg.ExplicitlyEnabled(key) && !owners[strings.ToLower(strings.TrimSpace(key))] {
-			return fmt.Errorf("%w: %s enabled without an active plugin", ErrConfig, key)
+	for _, role := range roles {
+		key := strings.ToLower(role.Switch)
+		if cfg.ExplicitlyEnabled(key) && !slices.ContainsFunc(owners[key], role.SatisfiedBy) {
+			return fmt.Errorf("%w: %s enabled without an active plugin (outputs=%v entry=%q)", ErrConfig, key, role.Provides, role.Entry)
 		}
 	}
 	return nil

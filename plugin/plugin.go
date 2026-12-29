@@ -95,7 +95,7 @@ func (d Definition) Select(c *config.Config) (Spec, error) {
 	}
 }
 
-// EntryKind 仅用于计划预览，实际常驻任务仍须在 Start 阶段登记。
+// EntryKind 标识启动入口。每个入口都须在自己的 Start 阶段登记常驻任务。
 type EntryKind string
 
 const (
@@ -107,18 +107,20 @@ const (
 type Constraint struct{ IfPresent, Require Port }
 
 type Spec struct {
-	IntakeBlock time.Duration // 显式配置的阻塞领取时长，0 使用适配器默认值。
-	Constraints []Constraint
-	Fallback    bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。
-	Entry       EntryKind
-	Enabled     bool
-	Reason      string
-	Provides    []Port
-	Requires    []Port
-	Optional    []Port
-	After       []string // 只影响启动顺序
-	CloseBefore []string // 仅约束 Close，不传播占用和上下文
-	New         func() Unit
+	OnDemand       bool          // 仅在装配清单需要其输出时启用的适配器。
+	RunIfAvailable []Port        // 无输出入口只在存在任一指定能力时运行。
+	IntakeBlock    time.Duration // 显式配置的阻塞领取时长，0 使用适配器默认值。
+	Constraints    []Constraint
+	Fallback       bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。
+	Entry          EntryKind
+	Enabled        bool
+	Reason         string
+	Provides       []Port
+	Requires       []Port
+	Optional       []Port
+	After          []string // 只影响启动顺序
+	CloseBefore    []string // 仅约束 Close，不传播占用和上下文
+	New            func() Unit
 }
 
 func Fixed(id string, spec Spec) Definition {
