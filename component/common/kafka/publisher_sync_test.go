@@ -12,6 +12,18 @@ import (
 	kafkago "github.com/segmentio/kafka-go"
 )
 
+func TestRequireBrokerAckThroughAsyncPublisher(t *testing.T) {
+	for _, acks := range []kafkago.RequiredAcks{kafkago.RequireNone, kafkago.RequireAll, kafkago.RequireOne} {
+		syncer := newSyncPublisher(&kafkago.Writer{RequiredAcks: acks})
+		for _, pub := range []PublisherService{syncer, newAsyncPublisher(syncer, nil, time.Second)} {
+			err := RequireBrokerAck(pub)
+			if acks == kafkago.RequireNone && !errors.Is(err, ErrBrokerAckRequired) || acks != kafkago.RequireNone && err != nil {
+				t.Fatalf("acks=%v publisher=%T err=%v", acks, pub, err)
+			}
+		}
+	}
+}
+
 // TestNewSyncPublisherNilWriterPanics 验证缺失 writer 时 Fail Fast
 func TestNewSyncPublisherNilWriterPanics(t *testing.T) {
 	defer func() {

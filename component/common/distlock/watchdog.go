@@ -34,7 +34,42 @@ func (l *redsyncLock) onHoldAcquiredLocked() {
 	l.heldCtx, l.heldCancel = appctx.BackgroundWithCancel()
 	l.watchdogStop = make(chan struct{})
 	l.watchdogDone = make(chan struct{})
+	l.armExpiryLocked()
 	go l.runWatchdog()
+}
+
+// armExpiryLocked 仅在加锁或续期成功后调用。redsync.Until 已扣除请求耗时和时钟漂移。
+// 首次持锁的时间上限不会被续期推迟。所有截止时间的读写都由 l.mu 保护。
+func (l *redsyncLock) armExpiryLocked() {
+	l.heldUntil = l.mutex.Until()
+	if maxHold := l.opts.MaxHoldDuration; maxHold > 0 {
+		if limit := l.holdStartedAt.Add(maxHold); limit.Before(l.heldUntil) {
+			l.heldUntil = limit
+		}
+	}
+	if l.checkExpiryLocked() {
+		return
+	}
+	if l.expiryTimer != nil {
+		l.expiryTimer.Reset(time.Until(l.heldUntil))
+		return
+	}
+	owner := l.mutex
+	l.expiryTimer = time.AfterFunc(time.Until(l.heldUntil), func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		// Stop/Reset 时旧回调可能已开始，须核对本轮持有者和最新截止时间。
+		if l.mutex == owner {
+			l.checkExpiryLocked()
+		}
+	})
+}
+
+func (l *redsyncLock) checkExpiryLocked() bool {
+	if !l.heldUntil.IsZero() && !time.Now().Before(l.heldUntil) {
+		l.markLostLocked()
+	}
+	return l.lost
 }
 
 // stopWatchdogLocked 通知看门狗退出并等待其结束，然后清理 HeldContext 相关字段。
@@ -62,6 +97,12 @@ func (l *redsyncLock) stopWatchdogLocked() {
 	l.mu.Unlock()
 	<-done
 	l.mu.Lock()
+	l.checkExpiryLocked()
+	if l.expiryTimer != nil {
+		l.expiryTimer.Stop()
+		l.expiryTimer = nil
+	}
+	l.heldUntil = time.Time{}
 	l.watchdogStop = nil
 	l.watchdogDone = nil
 
@@ -115,6 +156,8 @@ func (l *redsyncLock) runWatchdog() {
 		select {
 		case <-l.watchdogStop:
 			return
+		case <-l.heldCtx.Done():
+			return
 		case <-ticker.C:
 			stop, next := l.tryWatchdogExtend(consecutiveFailures)
 			consecutiveFailures = next
@@ -136,7 +179,13 @@ func (l *redsyncLock) tryWatchdogExtend(consecutiveFailures int) (stop bool, nex
 	cancel()
 
 	if ok && err == nil {
-		return false, 0
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		// 已越过旧租期时，迟到的成功响应不能恢复中断过的互斥保证。
+		if !l.checkExpiryLocked() {
+			l.armExpiryLocked()
+		}
+		return l.lost, 0
 	}
 
 	consecutiveFailures++
@@ -156,14 +205,7 @@ func (l *redsyncLock) shouldStopWatchdogTick() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.mutex == nil || l.lost {
-		return true
-	}
-	if l.opts.MaxHoldDuration > 0 && time.Since(l.holdStartedAt) >= l.opts.MaxHoldDuration {
-		l.markLostLocked()
-		return true
-	}
-	return false
+	return l.mutex == nil || l.checkExpiryLocked()
 }
 
 // extendHeldMutex 在持锁状态下执行一次续期；调用方不应持有 l.mu
@@ -195,6 +237,7 @@ func extendContext(ttl time.Duration) (context.Context, context.CancelFunc) {
 func (l *redsyncLock) HeldContext() context.Context {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.checkExpiryLocked()
 	return l.heldCtx
 }
 

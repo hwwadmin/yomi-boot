@@ -28,7 +28,7 @@ import (
 type Deps struct {
 	DB              *gorm.DB
 	TxExecutor      tx.Executor
-	KafkaPublisher  yomikafka.PublisherService
+	KafkaPublisher  yomikafka.PublisherService // 事件投递要求同步发布等待确认，自定义实现须提供 WaitsForAck() bool
 	DistLockFactory distlock.DistLockFactory
 	Redis           yomiredis.RedisService
 	IDGenerator     snowflake.Generator
@@ -74,6 +74,11 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 	}
 	if deps.IDGenerator == nil {
 		return nil, errors.New("event: ID 生成器未初始化")
+	}
+	if deps.KafkaPublisher != nil {
+		if err := yomikafka.RequireBrokerAck(deps.KafkaPublisher); err != nil {
+			return nil, err
+		}
 	}
 
 	runtime := runtimeFrom(eventCfg, deps.AppName)

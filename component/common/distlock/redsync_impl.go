@@ -41,6 +41,8 @@ type redsyncLock struct {
 	heldCtx       context.Context    // heldCtx 在锁丢失时 cancel
 	heldCancel    context.CancelFunc // heldCancel 取消 heldCtx
 	holdStartedAt time.Time          // holdStartedAt 记录持锁起始时间
+	heldUntil     time.Time          // 本轮已确认的安全截止时间，受最长持锁时间限制
+	expiryTimer   *time.Timer        // 独立于续期协程，在续期阻塞或失败时也能取消业务
 	lost          bool               // lost 表示续期失败或达到 MaxHoldDuration
 }
 

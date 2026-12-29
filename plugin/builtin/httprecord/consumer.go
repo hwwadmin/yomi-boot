@@ -68,6 +68,7 @@ func (p *HttpRecord) OnReady(context.Context) error {
 	case httprecord.ProviderRedisStream:
 		err = httprecord.StartRedisStreamRecordConsumer(p.runtimeCtx, p.streamConsumer, httprecord.RedisStreamConsumerID,
 			httprecord.RedisStreamRecordConsumerConfig{
+				Start:    p.cfg.Consumer.StreamStart,
 				Stream:   p.cfg.StreamOrDefault(),
 				Group:    p.consumerGroup,
 				Consumer: p.consumerName,

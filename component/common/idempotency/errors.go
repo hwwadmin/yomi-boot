@@ -12,6 +12,8 @@ var (
 	ErrProcessing = errors.NewNoStack("sysbiz: request processing")
 	// ErrGuardNotReady 守卫未就绪
 	ErrGuardNotReady = errors.NewNoStack("sysbiz: guard not ready")
+	// ErrTransactionMismatch 守卫仓储未绑定到本次业务事务。
+	ErrTransactionMismatch = errors.NewNoStack("sysbiz: repository and runner must share the same transaction root")
 	// ErrDuplicateWithoutRecord 唯一键冲突但查不到记录
 	ErrDuplicateWithoutRecord = errors.NewNoStack("sysbiz: duplicate key without record")
 	// ErrNestedTx 调用方 ctx 已绑定同源事务；Execute 须为写路径最外层事务边界，嵌套场景改用 ExecuteInTx

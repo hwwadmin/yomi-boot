@@ -18,9 +18,21 @@ const RedisStreamConsumerID = "httprecord"
 
 // RedisStreamRecordConsumerConfig 表示 HTTP 访问记录 Redis Stream 消费者参数
 type RedisStreamRecordConsumerConfig struct {
+	Start    string // 仅新建组生效，默认 "0"，可显式指定 "$"。
 	Stream   string // Stream 是逻辑 stream 名
 	Group    string // Group 是消费组标识
 	Consumer string // Consumer 是本实例消费者名（同组内须唯一）
+}
+
+func recordStreamStart(start string) (string, error) {
+	switch strings.TrimSpace(start) {
+	case "", "0":
+		return "0", nil
+	case "$":
+		return "$", nil
+	default:
+		return "", errors.New("consumer.stream_start 仅支持 0 或 $")
+	}
 }
 
 // StartRedisStreamRecordConsumer 启动 HTTP 访问记录 Redis Stream 消费者
@@ -47,7 +59,12 @@ func StartRedisStreamRecordConsumer(
 		return errors.New("HTTP 访问记录消费者名不能为空")
 	}
 
+	start, err := recordStreamStart(cfg.Start)
+	if err != nil {
+		return err
+	}
 	return consumer.Start(parentCtx, id, redisstream.GroupConfig{
+		Start:    start,
 		Stream:   cfg.Stream,
 		Group:    cfg.Group,
 		Consumer: cfg.Consumer,

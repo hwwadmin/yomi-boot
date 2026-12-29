@@ -6,7 +6,6 @@ package event
 import (
 	"context"
 
-	"github.com/hwwadmin/yomi-boot/component/common/db"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
@@ -60,11 +59,12 @@ func (p *Publisher) Publish(ctx context.Context, evt Event) error {
 		Payload:     evt.Payload,
 		Status:      model.OutboxStatusPending,
 	}
-	if err := p.repo.Insert(ctx, row); err != nil {
-		if db.IsDuplicateKey(err, p.dbType) {
-			return errors.Wrap(ErrDuplicatePublish, "serviceName=%s eventId=%s", p.cfg.ServiceName, evt.EventID)
-		}
+	duplicate, err := p.repo.InsertForPublish(ctx, row, p.dbType)
+	if err != nil {
 		return err
+	}
+	if duplicate {
+		return errors.Wrap(ErrDuplicatePublish, "serviceName=%s eventId=%s", p.cfg.ServiceName, evt.EventID)
 	}
 
 	logger.Info(ctx, "[消息队列事件]发布持久化成功", "eventId", evt.EventID, "topic", evt.Topic)

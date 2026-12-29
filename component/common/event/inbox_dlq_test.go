@@ -20,6 +20,43 @@ import (
 // errTestPublish 是测试用发布失败错误
 var errTestPublish = errors.New("publish failed")
 
+func TestInboxDlqStaleFailureCannotRescheduleNewerDelivery(t *testing.T) {
+	conn, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	ctx := context.Background()
+	r := repo.NewInboxDlqRepo(conn)
+	seed := model.SysEventInboxDlq{ID: 11, ServiceName: "s", EventID: "evt", Topic: "t", RetryCount: 1}
+	if err := r.Insert(ctx, &seed); err != nil {
+		t.Fatal(err)
+	}
+	old := seed
+	if err := conn.Delete(&seed).Error; err != nil {
+		t.Fatal(err)
+	}
+	restore := old
+	restore.ID, restore.RetryCount = 12, 8
+	if err := r.Insert(ctx, &restore); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewInboxDlqHandler(cfg.Runtime{ServiceName: "s", InboxDlqFrequency: time.Minute}, r,
+		repo.NewInboxRepo(conn), &stubPublisher{err: errTestPublish})
+	handler.processOne(ctx, &old)
+	var current model.SysEventInboxDlq
+	if err := conn.First(&current, old.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if current.Revision != 1 || current.RetryCount != 8 || current.RetryAfterTime != nil {
+		t.Fatalf("旧版本覆盖了恢复后的死信: %+v", current)
+	}
+	now := time.Now()
+	if updated, err := r.UpdateRetryIfCurrent(ctx, &current, now, now.Add(time.Minute)); err != nil || !updated {
+		t.Fatalf("当前快照更新失败: updated=%v err=%v", updated, err)
+	}
+	if updated, err := r.UpdateRetryIfCurrent(ctx, &current, now, now.Add(time.Hour)); err != nil || updated {
+		t.Fatalf("同版本旧计数重复回写: updated=%v err=%v", updated, err)
+	}
+}
+
 // stubPublisher 仅记录 PublishJSON 调用的 Kafka 发布者桩
 type stubPublisher struct {
 	err       error
@@ -28,6 +65,8 @@ type stubPublisher struct {
 	key       string
 	published model.WireEvent
 }
+
+func (*stubPublisher) WaitsForAck() bool { return true }
 
 // Publish 空实现
 func (s *stubPublisher) Publish(context.Context, yomikafka.PublishRequest) error { return nil }

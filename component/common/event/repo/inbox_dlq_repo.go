@@ -96,7 +96,14 @@ func (r *InboxDlqRepo) Fetch(ctx context.Context, serviceName string, size int, 
 	return rows, nil
 }
 
-// UpdateRetry 更新收件箱死信的重投次数与下次可重投时间
+// UpdateRetryIfCurrent 仅在重投期间未重新入队、也未被其他重试更新时写回。
+func (r *InboxDlqRepo) UpdateRetryIfCurrent(ctx context.Context, row *model.SysEventInboxDlq, lastTime, afterTime time.Time) (bool, error) {
+	query := tx.Exec(ctx, r.DB).Where("revision = ? AND retry_count = ?", row.Revision, row.RetryCount)
+	return updateInboxRetry(query, row.ID, row.RetryCount+1, lastTime, afterTime)
+}
+
+// UpdateRetry 保留旧接口。无快照时只能递增首版记录的计数，不能覆盖重新入队的版本。
+// Deprecated: 后台重投使用 UpdateRetryIfCurrent 并检查是否实际更新。
 func (r *InboxDlqRepo) UpdateRetry(
 	ctx context.Context,
 	id int64,
@@ -104,18 +111,24 @@ func (r *InboxDlqRepo) UpdateRetry(
 	lastTime time.Time,
 	afterTime time.Time,
 ) error {
-	err := tx.Exec(ctx, r.DB).
+	query := tx.Exec(ctx, r.DB).Where("revision = 0 AND retry_count < ?", retryCount)
+	_, err := updateInboxRetry(query, id, retryCount, lastTime, afterTime)
+	return err
+}
+
+func updateInboxRetry(query *gorm.DB, id int64, retryCount int, lastTime, afterTime time.Time) (bool, error) {
+	result := query.
 		Model(&model.SysEventInboxDlq{}).
 		Where("id = ?", id).
 		Updates(map[string]any{
 			"retry_count":      retryCount,
 			"retry_last_time":  lastTime,
 			"retry_after_time": afterTime,
-		}).Error
-	if err != nil {
-		return errors.Wrap(err, "更新收件箱死信重投记录失败")
+		})
+	if result.Error != nil {
+		return false, errors.Wrap(result.Error, "更新收件箱死信重投记录失败")
 	}
-	return nil
+	return result.RowsAffected == 1, nil
 }
 
 // Delete 硬删除收件箱死信记录

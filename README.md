@@ -21,7 +21,7 @@ Go 基础设施库（能力库 + 插件生命周期），不含业务规则。
 
 > 分布式能力见 [yomi-boot-cloud](https://github.com/hwwadmin/yomi-boot-cloud)。
 
-已有幂等表或事件表的项目升级前，请查看[数据库迁移与调用方变更](sql/UPGRADE.md)。
+升级前请查看[数据库迁移与调用方变更](sql/UPGRADE.md)，特别留意 Redis Stream 的保留策略、Kafka 事件发布确认和 HTTP 就绪行为。
 
 ## 快速启动
 

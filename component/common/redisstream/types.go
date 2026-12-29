@@ -37,7 +37,7 @@ func (e Entry) Payload() []byte {
 type HandleResult int
 
 // 消费处理结果：框架对每条投递只调用一次 Handler，是否当场重试/阻塞由业务在 Handler 内决定。
-// 整体为至少一次投递，重复消费时业务须幂等。
+// 至少一次投递依赖正文保留到确认，重复消费时业务须幂等。
 const (
 	HandleAck   HandleResult = iota // 处理成功，XACK
 	HandleRetry                     // 不 XACK，留在 PEL，继续拉取后续消息；再投递依赖 XAUTOCLAIM（可能被其它实例并发处理）

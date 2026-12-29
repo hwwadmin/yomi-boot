@@ -30,13 +30,18 @@ func TestConfigValidate_RejectsNegative(t *testing.T) {
 func TestConfigDefaults(t *testing.T) {
 	t.Parallel()
 	cfg := Config{}
-	if got := cfg.DefaultMaxLenOrDefault(); got != defaultMaxLen {
-		t.Fatalf("DefaultMaxLenOrDefault=%d want %d", got, defaultMaxLen)
+	if got := cfg.DefaultMaxLenOrDefault(); got != 0 {
+		t.Fatalf("DefaultMaxLenOrDefault=%d want 0 (no trim)", got)
 	}
 	zero := int64(0)
 	cfg.DefaultMaxLen = &zero
 	if got := cfg.DefaultMaxLenOrDefault(); got != 0 {
 		t.Fatalf("explicit 0 DefaultMaxLen should stay 0, got %d", got)
+	}
+	limit := int64(100_000)
+	cfg.DefaultMaxLen = &limit
+	if got := cfg.DefaultMaxLenOrDefault(); got != limit {
+		t.Fatalf("explicit DefaultMaxLen=%d want %d", got, limit)
 	}
 	if cfg.CountOrDefault() != defaultCount {
 		t.Fatalf("CountOrDefault=%d want %d", cfg.CountOrDefault(), defaultCount)

@@ -160,6 +160,10 @@ func execute[T any](
 	if txRunner == nil {
 		return zero, errors.Sentinel(ErrGuardNotReady)
 	}
+	// 在缓存和 DB 回放前拒绝错误接线。Session 派生句柄即使共享连接池也使用不同的事务键。
+	if local, ok := txRunner.(*tx.LocalRunner); ok && !local.UsesRoot(g.repo.DB) {
+		return zero, errors.Sentinel(ErrTransactionMismatch)
+	}
 	// 两个入口按事务形态 fail-fast，防误用：Execute 拒绝嵌套（没有提交点），
 	// ExecuteInTx 拒绝裸 ctx（没有外层事务可跟随）
 	if !nested && txRunner.InTx(ctx) {
@@ -167,6 +171,9 @@ func execute[T any](
 	}
 	if nested && !txRunner.InTx(ctx) {
 		return zero, errors.Sentinel(ErrNotInTx)
+	}
+	if bound, ok := tx.FromContext(ctx, g.repo.DB); ok != nested || (ok && bound == nil) {
+		return zero, errors.Sentinel(ErrTransactionMismatch)
 	}
 	// biz_id、biz_sub_id 先做格式校验，再拼 Redis 键。含冒号的两段会合成同一条缓存。
 	if key.OperationType == "" || !validBizPart(key.BizID) || !validBizPart(key.BizSubID) {
@@ -218,6 +225,10 @@ func execute[T any](
 		// Step 5: 事务内抢占处理权、执行业务并标记完成，任一环节失败回滚事务
 		// （嵌套形态复用外层事务，回滚由最外层执行）
 		if err := txRunner.Run(runCtx, func(txCtx context.Context) error {
+			// 自定义 Runner 也必须绑定仓储的根句柄，避免 tx.Exec 回退到事务外。
+			if bound, ok := tx.FromContext(txCtx, g.repo.DB); !ok || bound == nil {
+				return errors.Sentinel(ErrTransactionMismatch)
+			}
 			var innerErr error
 			snap, innerErr = runBusinessOnce[T](g, txCtx, key, fn)
 			return innerErr

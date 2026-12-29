@@ -40,6 +40,82 @@ func (h *countEvalHook) ProcessPipelineHook(next redisv9.ProcessPipelineHook) re
 	return next
 }
 
+// 首次续期成功后让下一次脚本调用失败一次。脚本缓存未命中不计为成功。
+type failOneRenewal struct {
+	countEvalHook
+	failed atomic.Bool
+}
+
+func (h *failOneRenewal) ProcessHook(next redisv9.ProcessHook) redisv9.ProcessHook {
+	counted := h.countEvalHook.ProcessHook(next)
+	return func(ctx context.Context, cmd redisv9.Cmder) error {
+		if (cmd.Name() == "eval" || cmd.Name() == "evalsha") && h.n.Load() == 1 && h.failed.CompareAndSwap(false, true) {
+			return errors.New("temporary Redis failure")
+		}
+		return counted(ctx, cmd)
+	}
+}
+
+func TestWatchdogCancelsBeforeNextOwnerAfterMissedRenewal(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	hook := &failOneRenewal{countEvalHook: countEvalHook{n: new(atomic.Int32)}}
+	client.AddHook(hook)
+	factory, err := NewFactory(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	const key = "test:watchdog-missed-renewal"
+	a := factory.GetLock(key, WithTTL(time.Second), WithWatchdog(true), WithWatchdogInterval(800*time.Millisecond))
+	b := factory.GetLock(key, WithTTL(time.Second))
+	err = RunWithLock(ctx, a, func(run context.Context) error {
+		// 等第一次续期后的租期结束，第二次重试还未到时，旧回调应已收到取消。
+		select {
+		case <-run.Done():
+		case <-time.After(1350 * time.Millisecond):
+			t.Error("旧业务上下文在已确认租期外仍有效")
+		}
+		if !hook.failed.Load() || hook.n.Load() != 1 || ctx.Err() != nil {
+			t.Fatalf("故障注入不符合预期: injected=%v renewed=%d parent=%v", hook.failed.Load(), hook.n.Load(), ctx.Err())
+		}
+		acquired, err := b.TryLockWithTimeout(ctx, time.Second)
+		if err != nil || !acquired {
+			t.Fatalf("新实例未能获得锁: acquired=%v err=%v", acquired, err)
+		}
+		defer func() { _ = b.Unlock(ctx) }()
+		if run.Err() == nil || a.HeldContext().Err() == nil {
+			t.Error("新实例持锁时旧回调仍有效")
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrLockLost) {
+		t.Fatalf("旧实例应报告失锁: %v", err)
+	}
+}
+
+func TestMaxHoldShorterThanDefaultWatchdogTick(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	factory, err := NewFactory(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := factory.GetLock("test:watchdog-short-max", WithWatchdog(true), WithMaxHoldDuration(100*time.Millisecond))
+	err = RunWithLock(context.Background(), lock, func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Error("最长持锁时间不应等到默认的 10 秒续期 tick 才生效")
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrLockLost) {
+		t.Fatalf("超时应返回失锁错误: %v", err)
+	}
+}
+
 // TestWatchdog_KeepsLockBeyondTTL 验证看门狗续期使锁在 TTL 外仍被持有。
 // 每次确认出现一次新的续期后再等待不到一个 TTL，累计等待超过 TTL。不续期时 Key 会被删掉。
 func TestWatchdog_KeepsLockBeyondTTL(t *testing.T) {

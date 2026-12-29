@@ -21,7 +21,7 @@ type PublishWorkerBootConfig struct {
 type BootConfig struct {
 	Enabled         *bool                   `mapstructure:"enabled"`           // Enabled 是否启用，未配置默认 false
 	KeyPrefix       string                  `mapstructure:"key_prefix"`        // KeyPrefix 拼在逻辑 stream 名之前（直接拼接）；非空时建议以 ':' 结尾，如 "rs:" → "rs:orders"
-	DefaultMaxLen   *int64                  `mapstructure:"default_maxlen"`    // DefaultMaxLen 发布时默认近似裁剪长度；nil 用默认，0 表示不裁剪
+	DefaultMaxLen   *int64                  `mapstructure:"default_maxlen"`    // 默认不裁剪。显式正数会淘汰未读及待确认消息。
 	BlockMS         int                     `mapstructure:"block_ms"`          // BlockMS 是 XREADGROUP 阻塞毫秒，0 表示使用默认值
 	Count           int64                   `mapstructure:"count"`             // Count 是单次拉取条数，0 表示使用默认值
 	ClaimMinIdleMS  int                     `mapstructure:"claim_min_idle_ms"` // ClaimMinIdleMS 是 PEL 认领最小空闲毫秒，0 表示使用默认值；过小会加大多实例重复投递概率

@@ -32,6 +32,21 @@ type PublisherService interface {
 	Close() error
 }
 
+// RequireBrokerAck 校验同步发布返回成功时是否已得到 broker 确认。
+// 事件组件的自定义发布者也必须显式声明此能力，普通 Kafka 发布不受限制。
+func RequireBrokerAck(p PublisherService) error {
+	provider, ok := p.(interface{ WaitsForAck() bool })
+	if !ok || !provider.WaitsForAck() {
+		return errors.Sentinel(ErrBrokerAckRequired)
+	}
+	return nil
+}
+
+func (p *syncPublisher) WaitsForAck() bool {
+	return p != nil && p.writer != nil && !p.writer.Async &&
+		(p.writer.RequiredAcks == kafkago.RequireAll || p.writer.RequiredAcks == kafkago.RequireOne)
+}
+
 // NewPublisher 根据生产者配置创建 Kafka 生产者；ctx 约束连接验证，发布工作池随生产者创建并启动
 func NewPublisher(ctx context.Context, cfg PublisherConfig) (PublisherService, error) {
 	if err := cfg.Validate(); err != nil {

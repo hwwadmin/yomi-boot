@@ -87,6 +87,9 @@ func (d *DlqHandler) ResetRetryCountInTimeRange(ctx context.Context, from, to ti
 
 // Start 启动 DLQ 重试轮询；启动失败时返回错误
 func (d *DlqHandler) Start(ctx context.Context, factory distlock.DistLockFactory) error {
+	if err := yomikafka.RequireBrokerAck(d.kafkaPublisher); err != nil {
+		return err
+	}
 	name := d.cfg.RoundRobinName("MqEventPublisherDlq")
 	if err := roundrobin.Start(ctx, roundrobin.Simple(name, d.cfg.OutboxDlqFrequency), d.processDlq, factory); err != nil {
 		return errors.Wrap(err, "event: 启动发件箱死信队列处理器失败(%s)", name)

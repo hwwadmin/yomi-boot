@@ -16,6 +16,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/outbox"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
+	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
@@ -87,6 +88,41 @@ func newTestRedisService(t *testing.T) yomiredis.RedisService {
 	return yomiredis.NewRedisHelper(client)
 }
 
+func TestEventRejectsKafkaWithoutBrokerAcknowledgements(t *testing.T) {
+	ctx := context.Background()
+	broker := kafkatest.NewMockBroker(t)
+	cfgPub := broker.PublisherConfig()
+	zero := 0
+	cfgPub.RequiredAcks = &zero
+	pub, err := yomikafka.NewPublisher(ctx, cfgPub)
+	if err != nil {
+		t.Fatalf("普通发布应允许零确认: %v", err)
+	}
+	defer func() { _ = pub.Close() }()
+	conn := newDeadDB(t) // 任何 SQL 或后台任务开始之前应完成校验
+	deps := Deps{DB: conn, TxExecutor: passthroughExecutor{}, KafkaPublisher: pub, IDGenerator: snowflaketest.NewTestGenerator()}
+	for _, c := range []Config{{OutboxEnabled: true}, {InboxEnabled: true}} {
+		if _, err := NewComponents(deps, c); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+			t.Fatalf("事件组件不能使用零确认: %v", err)
+		}
+	}
+	runtime := cfg.Runtime{ServiceName: "test"}
+	r := repo.NewOutboxRepo(conn)
+	dlq := outbox.NewDlqHandler(runtime, r, repo.NewOutboxDlqRepo(conn), pub, deps.TxExecutor, deps.IDGenerator)
+	if p, err := outbox.NewProcessor(runtime, r, dlq, pub, deps.TxExecutor, ctx); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+		if p != nil {
+			p.Close()
+		}
+		t.Fatalf("直接创建 Processor 应拒绝零确认: %v", err)
+	}
+	in := NewInboxDlqHandler(runtime, repo.NewInboxDlqRepo(conn), repo.NewInboxRepo(conn), pub)
+	for _, start := range []func(context.Context, distlock.DistLockFactory) error{dlq.Start, in.Start} {
+		if err := start(ctx, nil); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+			t.Fatalf("死信重投应拒绝零确认: %v", err)
+		}
+	}
+}
+
 // TestNewComponentsValidation 覆盖装配阶段的依赖校验分支
 func TestNewComponentsValidation(t *testing.T) {
 	gormDB, cleanup := dbtest.New(t,
@@ -129,6 +165,12 @@ func TestNewComponentsValidation(t *testing.T) {
 	}
 	if _, err := NewComponents(buildDeps(func(d *Deps) { d.KafkaPublisher = nil }), Config{OutboxEnabled: true}); err == nil {
 		t.Fatal("发布侧启用但 Kafka 发布者缺失应返回错误")
+	}
+	for _, cfg := range []Config{{OutboxEnabled: true}, {InboxEnabled: true}} {
+		unknown := buildDeps(func(d *Deps) { d.KafkaPublisher = edgePublisher{} })
+		if _, err := NewComponents(unknown, cfg); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
+			t.Fatalf("不能确认投递保证时应拒绝启动: %v", err)
+		}
 	}
 	if _, err := NewComponents(buildDeps(func(d *Deps) { d.DistLockFactory = nil }), Config{InboxEnabled: true}); err == nil {
 		t.Fatal("消费侧启用但分布式锁工厂缺失应返回错误")
@@ -446,7 +488,7 @@ func TestComponents_StartGuards(t *testing.T) {
 		inboxDlqHandler: &InboxDlqHandler{
 			dlqRepo:        &repo.InboxDlqRepo{},
 			inboxRepo:      &repo.InboxRepo{},
-			kafkaPublisher: edgePublisher{},
+			kafkaPublisher: &stubPublisher{},
 			cfg:            cfg.Runtime{InboxDlqFrequency: time.Millisecond},
 		},
 	}

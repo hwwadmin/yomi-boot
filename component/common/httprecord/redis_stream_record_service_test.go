@@ -58,6 +58,52 @@ func TestRedisStreamHttpRecordService_Handle(t *testing.T) {
 	}
 }
 
+func TestRecordConsumerStartsAtOldestUnlessExplicitlyLatest(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	components, err := redisstream.NewComponents(redisstream.Config{BlockMS: 100}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = components.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, tc := range []struct{ stream, start, want string }{
+		{"all", "", "before"}, {"latest", "$", "after"},
+	} {
+		send := func(path string) {
+			t.Helper()
+			_, err := components.Publisher.AddJSON(ctx, tc.stream, toWireRecord(&HttpRecord{Method: "GET", Path: path}))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		send("before")
+		got := make(chan string, 2)
+		err := StartRedisStreamRecordConsumer(ctx, components.Consumer, tc.stream, RedisStreamRecordConsumerConfig{
+			Stream: tc.stream, Group: "records", Consumer: "worker", Start: tc.start,
+		}, func(_ context.Context, r *HttpRecord) RecordHandleResult {
+			got <- r.Path
+			return HandleOK()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		send("after")
+		select {
+		case first := <-got:
+			if first != tc.want {
+				t.Fatalf("start=%q got=%s want=%s", tc.start, first, tc.want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if err := (Config{Provider: ProviderRedisStream, Consumer: ConsumerConfig{StreamStart: "invalid"}}).Validate(); err == nil {
+		t.Fatal("非法起点应在启动前拒绝")
+	}
+}
+
 // TestStartRedisStreamRecordConsumer 验证消费端点反序列化并委托 handler
 func TestStartRedisStreamRecordConsumer(t *testing.T) {
 	t.Parallel()

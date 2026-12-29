@@ -61,6 +61,9 @@ func NewProcessor(
 	if kafkaPublisher == nil {
 		return nil, errors.New("event: kafkaPublisher 不能为 nil")
 	}
+	if err := yomikafka.RequireBrokerAck(kafkaPublisher); err != nil {
+		return nil, err
+	}
 	if txExecutor == nil {
 		return nil, errors.New("event: txExecutor 不能为 nil")
 	}

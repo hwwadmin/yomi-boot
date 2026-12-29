@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
@@ -69,6 +70,20 @@ func RunContext(ctx context.Context, factory func(context.Context) *App) (runErr
 	}
 	logger.InfoWithoutCtx(name+" HTTP 已监听", "addr", listener.Addr().String())
 
+	// 监听成功后就绪钩子可以使用本机 HTTP 端口，但在所有钩子成功前禁止进入业务链。
+	var ready atomic.Bool
+	handler := app.HTTPServer.Handler
+	if handler == nil {
+		handler = http.DefaultServeMux
+	}
+	app.HTTPServer.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- normalizeServeError(app.HTTPServer.Serve(listener))
@@ -79,7 +94,10 @@ func RunContext(ctx context.Context, factory func(context.Context) *App) (runErr
 			logger.ErrorWithoutCtx(name+" 就绪钩子失败", "error", err)
 			return errors.Join(err, shutdown(name, app, stopTimeout))
 		}
-		logger.InfoWithoutCtx(name+" 服务就绪", "addr", listener.Addr().String())
+		if ctx.Err() == nil {
+			ready.Store(true)
+			logger.InfoWithoutCtx(name+" 服务就绪", "addr", listener.Addr().String())
+		}
 	}
 
 	select {
@@ -138,6 +156,7 @@ func shutdown(name string, app *App, timeout time.Duration) error {
 		}
 		if err := runHook(hook, ctx); err != nil {
 			logger.ErrorWithoutCtx(name+" 排空钩子失败", "error", err)
+			errs = append(errs, errors.Wrap(err, "排空钩子失败[%d]", i))
 		}
 	}
 

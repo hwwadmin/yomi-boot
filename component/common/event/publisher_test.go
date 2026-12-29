@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db"
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
@@ -16,6 +17,28 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
 )
+
+func TestPublisherDistinguishesPrimaryConflictAndDeletedEvent(t *testing.T) {
+	conn, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	ctx := context.Background()
+	ids := sequentialIDs(100)
+	p := NewPublisher(repo.NewOutboxRepo(conn), cfg.Runtime{ServiceName: "svc"}, &ids, enums.MySQL)
+	a := Event{EventID: "A", Topic: "orders"}
+	if err := p.Publish(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	ids = 100
+	if err := p.Publish(ctx, Event{EventID: "B", Topic: "orders"}); !db.IsDuplicateKey(err, enums.MySQL) || errors.Is(err, ErrDuplicatePublish) {
+		t.Fatalf("事件 B 的内部主键冲突应保留原始数据库错误: %v", err)
+	}
+	if err := conn.Delete(&model.SysEventOutbox{}, 101).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(ctx, a); err == nil || errors.Is(err, ErrDuplicatePublish) {
+		t.Fatalf("软删除记录不能证明事件已发布: %v", err)
+	}
+}
 
 // TestPublisherPublish 验证事件写入发件箱与参数校验
 func TestPublisherPublish(t *testing.T) {

@@ -3,7 +3,9 @@
 // 本包独立于 kafka 与 RedisService：仅依赖 go-redis 的 *redis.Client，
 // 由业务按需启用，不作为统一消息门面。
 //
-// 投递语义为至少一次（at-least-once），不保证恰好一次：HandleRetry 未 XACK 的消息
+// 默认不按长度裁剪，需监控积压并按所有消费组进度清理。显式设置正数 default_maxlen
+// 会连同未读、待确认消息一起淘汰，不能保证至少一次投递。
+// 消息保留期间，HandleRetry 未 XACK 的消息
 // 会留在 PEL，空闲超过 claim_min_idle 后可被同组其它实例 XAUTOCLAIM 再次投递，
 // 从而出现并发或重复处理。业务 Handler 必须自行保证幂等。
 //
@@ -27,7 +29,7 @@ const (
 	defaultCount              = 16
 	defaultClaimMinIdleMS     = 60000
 	defaultClaimIntervalMS    = 30000
-	defaultMaxLen             = 100000
+	defaultMaxLen             = 0
 	defaultStopTimeoutMS      = 30000
 	defaultPublishWorkerNum   = 4
 	defaultPublishWorkerSize  = 256
@@ -45,7 +47,7 @@ type PublishWorkerConfig struct {
 // Config 表示 Redis Stream 能力配置
 type Config struct {
 	KeyPrefix       string              // KeyPrefix 拼在逻辑 stream 名之前（直接拼接）；非空时建议以 ':' 结尾，如 "rs:" → "rs:orders"。生产环境应配置以满足《Redis设计规范》§3.2 的分层命名（如 "yomi:rs:"），未配置时 key 为裸逻辑名
-	DefaultMaxLen   *int64              // DefaultMaxLen 发布时默认近似裁剪长度；nil 用默认，0 表示不裁剪
+	DefaultMaxLen   *int64              // nil 或 0 不裁剪。正数允许按长度淘汰未读及待重试消息。
 	BlockMS         int                 // BlockMS 是 XREADGROUP 阻塞毫秒，0 表示使用默认值
 	Count           int64               // Count 是单次拉取条数，0 表示使用默认值
 	ClaimMinIdleMS  int                 // ClaimMinIdleMS 是 PEL 认领最小空闲毫秒，0 表示使用默认值；过小会加大多实例重复投递概率
@@ -117,7 +119,7 @@ func (c Config) KeyPrefixOrDefault() string {
 	return strings.TrimSpace(c.KeyPrefix)
 }
 
-// DefaultMaxLenOrDefault 返回发布默认裁剪长度；nil 用包默认，显式 0 表示不裁剪
+// DefaultMaxLenOrDefault 返回发布和死信流的近似裁剪长度，默认不裁剪。
 func (c Config) DefaultMaxLenOrDefault() int64 {
 	if c.DefaultMaxLen == nil {
 		return defaultMaxLen

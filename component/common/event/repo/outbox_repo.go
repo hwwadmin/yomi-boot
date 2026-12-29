@@ -7,6 +7,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // outboxUpdateBatchSize 是批量全量更新的单批行数，避免单条 SQL 超过 max_allowed_packet
@@ -81,6 +83,41 @@ func (r *OutboxRepo) Insert(ctx context.Context, row *model.SysEventOutbox) erro
 		return errors.Wrap(err, "插入发件箱记录失败")
 	}
 	return nil
+}
+
+// InsertForPublish 仅当同一服务的事件确实存在时返回 duplicate=true。
+// PG 定向忽略业务键冲突，避免异常使外层事务中止。MySQL 冲突后用当前读确认业务键。
+func (r *OutboxRepo) InsertForPublish(ctx context.Context, row *model.SysEventOutbox, dbType enums.DbType) (duplicate bool, err error) {
+	if dbType == enums.Postgres {
+		result := tx.Exec(ctx, r.DB).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "service_name"}, {Name: "event_id"}},
+			DoNothing: true,
+		}).Create(row)
+		if result.Error != nil {
+			return false, errors.Wrap(result.Error, "插入发件箱记录失败")
+		}
+		if result.RowsAffected == 1 {
+			return false, nil
+		}
+		err = errors.New("发件箱业务键冲突但没有可见记录")
+	} else {
+		err = r.Insert(ctx, row)
+		if err == nil || !db.IsDuplicateKey(err, dbType) {
+			return false, err
+		}
+	}
+	var stored model.SysEventOutbox
+	result := tx.Exec(ctx, r.DB).Clauses(clause.Locking{Strength: "SHARE"}).
+		Select("service_name", "event_id").
+		Where("service_name = ? AND event_id = ?", row.ServiceName, row.EventID).
+		Limit(1).Find(&stored)
+	if result.Error != nil {
+		return false, errors.Join(err, result.Error)
+	}
+	if result.RowsAffected != 1 || stored.ServiceName != row.ServiceName || stored.EventID != row.EventID {
+		return false, err
+	}
+	return true, nil
 }
 
 // FetchPending 获取待处理事件

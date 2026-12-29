@@ -248,10 +248,11 @@ func TestKafkaConsumerLifecycle(t *testing.T) {
 // TestRedisStreamConsumerLifecycle 验证 redis_stream provider 在 OnReady 启动、Close 停止
 func TestRedisStreamConsumerLifecycle(t *testing.T) {
 	consumer := &fakeRedisStreamConsumer{}
+	cfg := BootConfig{Stream: "stream-1", Consumer: ConsumerBootConfig{Enabled: boolPtr(true), StreamStart: "$"}}
 	p := &HttpRecord{
 		Base:           plugin.NewBase(Name),
 		service:        fakeRecordService{},
-		cfg:            httprecord.Config{Stream: "stream-1", Consumer: httprecord.ConsumerConfig{Enabled: boolPtr(true)}},
+		cfg:            cfg.ToConfig(),
 		provider:       httprecord.ProviderRedisStream,
 		runtimeCtx:     context.Background(),
 		streamConsumer: consumer,
@@ -271,7 +272,7 @@ func TestRedisStreamConsumerLifecycle(t *testing.T) {
 	if consumer.id != httprecord.RedisStreamConsumerID {
 		t.Fatalf("消费者标识 = %q，期望 %q", consumer.id, httprecord.RedisStreamConsumerID)
 	}
-	if consumer.cfg.Stream != "stream-1" || consumer.cfg.Group != "svc-httprecord" || consumer.cfg.Consumer != "demo-1" {
+	if consumer.cfg.Stream != "stream-1" || consumer.cfg.Group != "svc-httprecord" || consumer.cfg.Consumer != "demo-1" || consumer.cfg.Start != "$" {
 		t.Fatalf("消费组参数 = %+v", consumer.cfg)
 	}
 

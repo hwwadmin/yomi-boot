@@ -6,11 +6,113 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 )
+
+func TestBusinessOnlyAfterAllReadyHooks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{{"success", false}, {"failure", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			addr := make(chan string, 1)
+			server := &http.Server{
+				Addr: "127.0.0.1:0",
+				BaseContext: func(l net.Listener) context.Context {
+					addr <- l.Addr().String()
+					return context.Background()
+				},
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				}),
+			}
+			release := make(chan struct{})
+			readyErr := errors.New("ready failed")
+			app := &App{HTTPServer: server, OnReady: []Hook{
+				func(context.Context) error { return nil },
+				func(ctx context.Context) error {
+					select {
+					case <-release:
+						if tc.fail {
+							return readyErr
+						}
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}}
+			done := make(chan error, 1)
+			go func() { done <- RunContext(ctx, func(context.Context) *App { return app }) }()
+			var url string
+			select {
+			case host := <-addr:
+				url = "http://" + host + "/business"
+			case err := <-done:
+				t.Fatalf("服务提前退出: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+			status := func() int {
+				resp, err := client.Get(url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				return resp.StatusCode
+			}
+			if got := status(); got != http.StatusServiceUnavailable || calls.Load() != 0 {
+				t.Fatalf("就绪前状态=%d，业务调用=%d", got, calls.Load())
+			}
+			close(release)
+			if tc.fail {
+				if err := <-done; !errors.Is(err, readyErr) || calls.Load() != 0 {
+					t.Fatalf("启动失败: calls=%d err=%v", calls.Load(), err)
+				}
+				return
+			}
+			got := status()
+			for got == http.StatusServiceUnavailable {
+				if ctx.Err() != nil {
+					t.Fatal(ctx.Err())
+				}
+				time.Sleep(time.Millisecond)
+				got = status()
+			}
+			cancel()
+			if err := <-done; err != nil || got != http.StatusCreated || calls.Load() != 1 {
+				t.Fatalf("就绪后: status=%d calls=%d err=%v", got, calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestDrainErrorsSurviveShutdownAndRelease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first, second, release := errors.New("first"), errors.New("second"), errors.New("release")
+	app := &App{
+		HTTPServer: &http.Server{Addr: "127.0.0.1:0"},
+		OnReady:    []Hook{func(context.Context) error { cancel(); return nil }},
+		OnDraining: []Hook{func(context.Context) error { return first }, func(context.Context) error { return second }},
+		Release:    func(context.Context) error { return release },
+	}
+	err := RunContext(ctx, func(context.Context) *App { return app })
+	for _, want := range []error{first, second, release} {
+		if !errors.Is(err, want) {
+			t.Fatalf("返回错误缺少 %v: %v", want, err)
+		}
+	}
+}
 
 // TestRunContextPhases 验证 Start → Ready → Drain → Release 的阶段顺序
 func TestRunContextPhases(t *testing.T) {

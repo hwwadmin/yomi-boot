@@ -29,6 +29,11 @@ func newAsyncPublisher(sync PublisherService, publishWorker worker.WorkerService
 	}
 }
 
+// WaitsForAck 只描述同步方法，异步方法成功仍仅表示入队。
+func (p *asyncPublisher) WaitsForAck() bool {
+	return p != nil && RequireBrokerAck(p.sync) == nil
+}
+
 // Publish 向指定主题发布一条消息
 func (p *asyncPublisher) Publish(ctx context.Context, req PublishRequest) error {
 	return p.sync.Publish(ctx, req)

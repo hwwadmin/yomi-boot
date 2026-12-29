@@ -16,6 +16,66 @@ import (
 	redisv9 "github.com/redis/go-redis/v9"
 )
 
+func TestDefaultPublisherRetainsUnreadAndPendingAcrossBacklog(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	ctx := context.Background()
+	rt := toRuntimeConfig(Config{})
+	const stream = "backlog"
+	for _, group := range []string{"pending", "unread"} {
+		if err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pub := NewPublisher(client, rt)
+	first, err := pub.AddBytes(ctx, stream, []byte("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(group string) redisv9.XMessage {
+		t.Helper()
+		batch, err := client.XReadGroup(ctx, &redisv9.XReadGroupArgs{
+			Group: group, Consumer: "one", Streams: []string{stream, ">"}, Count: 1, Block: time.Second,
+		}).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return batch[0].Messages[0]
+	}
+	if msg := read("pending"); msg.ID != first {
+		t.Fatalf("首条=%s", msg.ID)
+	}
+	// 管线快速堆积超过旧默认 10 万条，再由真实发布器触发一次 XADD。
+	for range 101 {
+		pipe := client.Pipeline()
+		for range 1000 {
+			pipe.XAdd(ctx, &redisv9.XAddArgs{Stream: stream, Values: []string{"payload", "next"}})
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pub.AddBytes(ctx, stream, []byte("last")); err != nil {
+		t.Fatal(err)
+	}
+	if msg := read("unread"); msg.ID != first {
+		t.Errorf("未读消息被裁剪: got=%s want=%s", msg.ID, first)
+	}
+	cfg, err := NewConsumerManager(client, rt).resolveGroupConfig(GroupConfig{Stream: stream, Group: "pending", Consumer: "two", ClaimMinIdle: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &consumer{client: client, runtime: rt, cfg: cfg}
+	var replayed string
+	c.claimPending(ctx, func(_ context.Context, entry Entry) HandleResult {
+		replayed = entry.ID
+		return HandleAck
+	}, new(sync.Mutex))
+	if replayed != first {
+		t.Fatalf("待确认的消息未重投: got=%s want=%s", replayed, first)
+	}
+}
+
 func TestConsumer_AckFlow(t *testing.T) {
 	t.Parallel()
 	client, cleanup := redistest.NewClient(t)

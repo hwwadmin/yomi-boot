@@ -36,6 +36,8 @@ type stubPublisher struct {
 	err    error
 }
 
+func (*stubPublisher) WaitsForAck() bool { return true }
+
 // Publish 空实现
 func (s *stubPublisher) Publish(context.Context, yomikafka.PublishRequest) error { return nil }
 

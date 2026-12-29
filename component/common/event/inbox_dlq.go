@@ -50,6 +50,9 @@ func (d *InboxDlqHandler) Start(ctx context.Context, factory distlock.DistLockFa
 		logger.WarnWithoutCtx("[消息队列事件]收件箱死信重投未启动：Kafka 发布者未初始化")
 		return nil
 	}
+	if err := yomikafka.RequireBrokerAck(d.kafkaPublisher); err != nil {
+		return err
+	}
 	name := d.cfg.RoundRobinName("MqEventInboxDlqReplay")
 	if err := roundrobin.Start(ctx, roundrobin.Simple(name, d.cfg.InboxDlqFrequency), d.processDlq, factory); err != nil {
 		return errors.Wrap(err, "event: 启动收件箱死信重投失败(%s)", name)
@@ -98,9 +101,11 @@ func (d *InboxDlqHandler) processOne(ctx context.Context, row *model.SysEventInb
 		logger.Error(ctx, "[消息队列事件]收件箱死信重新投递失败",
 			"eventId", row.EventID, "topic", row.Topic,
 			"retryCount", retryCount, "error", err)
-		if updateErr := d.dlqRepo.UpdateRetry(ctx, row.ID, retryCount, now, afterTime); updateErr != nil {
+		if updated, updateErr := d.dlqRepo.UpdateRetryIfCurrent(ctx, row, now, afterTime); updateErr != nil {
 			logger.Error(ctx, "[消息队列事件]收件箱死信重投次数更新失败",
 				"eventId", row.EventID, "topic", row.Topic, "error", updateErr)
+		} else if !updated {
+			logger.Info(ctx, "[消息队列事件]死信已变化，跳过旧重投结果", "eventId", row.EventID, "revision", row.Revision)
 		}
 		return
 	}

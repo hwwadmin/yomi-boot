@@ -8,11 +8,40 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
+	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestPostgresPublishConflictTargetsOnlyBusinessKey(t *testing.T) {
+	conn := newPostgresEventDB(t)
+	r := repo.NewOutboxRepo(conn)
+	ctx := context.Background()
+	insert := func(ctx context.Context, id int64, event string) (bool, error) {
+		return r.InsertForPublish(ctx, &model.SysEventOutbox{
+			ID: id, ServiceName: "s", EventID: event, Topic: "orders", Status: model.OutboxStatusPending,
+		}, enums.Postgres)
+	}
+	if dup, err := insert(ctx, 1, "a"); err != nil || dup {
+		t.Fatalf("首次写入: duplicate=%v err=%v", dup, err)
+	}
+	if dup, err := insert(ctx, 1, "b"); err == nil || dup {
+		t.Fatalf("主键冲突: duplicate=%v err=%v", dup, err)
+	}
+	err := tx.NewLocalRunner(conn).Run(ctx, func(c context.Context) error {
+		if dup, err := insert(c, 2, "a"); err != nil || !dup {
+			return fmt.Errorf("业务键冲突: duplicate=%v err=%v", dup, err)
+		}
+		_, err := insert(c, 3, "b")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("业务键重复后事务应能继续: %v", err)
+	}
+}
 
 func TestOutboxClaimOwnership(t *testing.T) {
 	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
