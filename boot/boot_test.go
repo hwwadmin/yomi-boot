@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,8 +77,11 @@ func TestStandardReplacementAndBindFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Plan().Skipped) != 12 {
-		t.Fatalf("plan=%+v", r.Plan())
+	plan := r.Plan()
+	for _, id := range []string{"db", "token", "httprecord", "http.record", "http.token"} {
+		if !slices.ContainsFunc(plan.Skipped, func(s app.Skip) bool { return s.ID == id }) {
+			t.Fatalf("missing disabled plugin %s: %+v", id, plan)
+		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/token"
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
@@ -36,14 +38,14 @@ const requestBodyReadFailed = "读body失败"
 
 // HttpRecordMiddleware 表示 HTTP 访问记录采集中间件实例
 type HttpRecordMiddleware struct {
-	svc  HttpRecordService
+	svc  accesslog.Service
 	cfg  Config
 	app  appctx.AppCtx
 	mask *masking.Service
 }
 
 // Handler 返回当前中间件实例对应的 gin 中间件处理器
-// 在请求前后采集访问信息，并在请求结束后调用 HttpRecordService 处理
+// 在请求前后采集访问信息，并在请求结束后调用 accesslog.Service 处理
 func (m *HttpRecordMiddleware) Handler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !m.cfg.MiddlewareEnabled || m.shouldSkip(c.Request.URL.Path) {
@@ -103,8 +105,8 @@ func (m *HttpRecordMiddleware) shouldSkip(requestPath string) bool {
 	return false
 }
 
-// safeInvoke 安全调用 HttpRecordService，捕获 panic 防止影响 HTTP 主链路
-func (m *HttpRecordMiddleware) safeInvoke(ctx context.Context, record *HttpRecord) {
+// safeInvoke 安全调用 accesslog.Service，捕获 panic 防止影响 HTTP 主链路
+func (m *HttpRecordMiddleware) safeInvoke(ctx context.Context, record *accesslog.Record) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Warn(ctx, "HTTP 访问记录处理 panic", "panic", r)
@@ -126,11 +128,11 @@ func (m *HttpRecordMiddleware) buildRecord(
 	requestBody string,
 	requestBodyTruncated bool,
 	blw *bodyRecordWriter,
-) *HttpRecord {
+) *accesslog.Record {
 	r := c.Request
 	skipResponseBody := blw == nil || blw.skipped || omitBodyByContentType(c.Writer.Header().Get("Content-Type"))
 	truncated := blw != nil && blw.truncated && !skipResponseBody
-	record := &HttpRecord{
+	record := &accesslog.Record{
 		ServiceType:           m.serviceType(),
 		ServiceVersion:        m.serviceVersion(),
 		TraceParent:           traceid.FromContext(c.Request.Context()),
@@ -361,10 +363,10 @@ func parseBizResponse(c *gin.Context, body string) (code, msg string) {
 	return parsed.Code, parsed.Msg
 }
 
-// Middleware 返回基于 HttpRecordService 与配置注入的 gin 中间件（gin.HandlerFunc）
+// Middleware 返回基于 accesslog.Service 与配置注入的 gin 中间件（gin.HandlerFunc）
 // svc 为可选依赖（为 nil 时跳过记录处理），app 为必填依赖缺失时启动期 fail-fast，
 // mask 为注入的统一脱敏服务；是否调用脱敏由 cfg.MaskSensitive 在组件内聚判定
-func Middleware(svc HttpRecordService, cfg Config, app appctx.AppCtx, mask *masking.Service) gin.HandlerFunc {
+func Middleware(svc accesslog.Service, cfg Config, app appctx.AppCtx, mask *masking.Service) gin.HandlerFunc {
 	if app == nil {
 		panic("httprecord: Middleware app 不能为 nil")
 	}

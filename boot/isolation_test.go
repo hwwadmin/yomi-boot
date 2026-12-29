@@ -42,7 +42,7 @@ type runningInstance struct {
 	url, dir, name string
 }
 
-func startInstance(t *testing.T, ctx context.Context, name, zone string) runningInstance {
+func startInstance(t *testing.T, ctx context.Context, name, zone string, customize ...func(*app.Builder)) runningInstance {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yml")
@@ -66,6 +66,9 @@ masking:
 	b, err := New(app.Options{ConfigPath: path})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, apply := range customize {
+		apply(b)
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

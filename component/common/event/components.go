@@ -49,6 +49,7 @@ type Components struct {
 	outboxRepo       *repo.OutboxRepo
 	dlqHandler       *outbox.DlqHandler
 	inboxDlqHandler  *InboxDlqHandler
+	skipInboxReplay  bool
 	retentionCleaner *RetentionCleaner
 	processor        *outbox.Processor
 	kafkaPublisher   yomikafka.Sender
@@ -84,7 +85,13 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 	if deps.IDGenerator == nil {
 		return nil, errors.New("event: ID 生成器未初始化")
 	}
-	if deps.KafkaPublisher != nil {
+	if err := eventCfg.InboxReplay.Validate(); err != nil {
+		return nil, err
+	}
+	if eventCfg.InboxEnabled && eventCfg.InboxReplay == ReplayRequired && deps.KafkaPublisher == nil {
+		return nil, errors.New("event: 收件箱死信重投需要支持确认的发布者")
+	}
+	if deps.KafkaPublisher != nil && (eventCfg.OutboxEnabled || eventCfg.InboxReplay != ReplayOff) {
 		if err := yomikafka.RequireBrokerAck(deps.KafkaPublisher); err != nil {
 			return nil, err
 		}
@@ -126,7 +133,10 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 		c.Receiver = NewReceiver(
 			inboxRepo, inboxDlqRepo, deps.TxExecutor, deps.DistLockFactory, deps.Redis, runtime, deps.IDGenerator,
 		)
-		c.inboxDlqHandler = NewInboxDlqHandler(runtime, inboxDlqRepo, inboxRepo, deps.KafkaPublisher)
+		c.skipInboxReplay = eventCfg.InboxReplay == ReplayOff || deps.KafkaPublisher == nil
+		if !c.skipInboxReplay {
+			c.inboxDlqHandler = NewInboxDlqHandler(runtime, inboxDlqRepo, inboxRepo, deps.KafkaPublisher)
+		}
 		c.NormalReceiver = NewNormalReceiver()
 	}
 
@@ -147,7 +157,7 @@ func NewAndStart(deps Deps, eventCfg Config) (c *Components, err error) {
 	// 若 defer 直接调 c.Close() 将对 nil 组件解引用 panic
 	defer func() {
 		if err != nil {
-			_ = comp.Close()
+			err = errors.Join(err, comp.Close())
 		}
 	}()
 	err = comp.Start(context.Background())
@@ -175,19 +185,19 @@ func (c *Components) Start(parentCtx context.Context) error {
 		if c.runCtx.Err() == nil {
 			return nil
 		}
-		c.stopLocked()
+		if err := c.stopLocked(); err != nil {
+			return err
+		}
 	}
 	if c.lockFactory == nil {
 		return errors.New("event: 分布式锁工厂未初始化")
 	}
 	c.runCtx, c.cancel = context.WithCancel(parentCtx)
 	if err := c.scheduleTasks(c.runCtx, roundrobin.Background(c.runCtx)); err != nil {
-		c.stopLocked()
-		return err
+		return errors.Join(err, c.stopLocked())
 	}
 	if err := c.runCtx.Err(); err != nil {
-		c.stopLocked()
-		return err
+		return errors.Join(err, c.stopLocked())
 	}
 	c.started = true
 	logger.Info(c.runCtx, "[消息队列事件]后台任务已启动",
@@ -212,20 +222,20 @@ func (c *Components) Prepare(active context.Context, schedule roundrobin.Schedul
 	}
 	c.runCtx, c.cancel = context.WithCancel(active)
 	if err := c.scheduleTasks(c.runCtx, schedule); err != nil {
-		c.stopLocked()
-		return err
+		return errors.Join(err, c.stopLocked())
 	}
 	c.started = true
 	return nil
 }
 
 // Drain 在停止轮询和完成在途抓取后等待发送与状态回写。
-func (c *Components) Drain() {
+func (c *Components) Drain(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.processor != nil {
-		c.processor.Close()
+		return c.processor.Drain(ctx)
 	}
+	return nil
 }
 
 func (c *Components) scheduleTasks(runCtx context.Context, schedule roundrobin.Schedule) error {
@@ -257,7 +267,7 @@ func (c *Components) scheduleTasks(runCtx context.Context, schedule roundrobin.S
 		logger.Info(runCtx, "[消息队列事件]发布侧未启用，跳过发件箱后台任务")
 	}
 
-	if c.cfg.InboxEnabled {
+	if c.cfg.InboxEnabled && !c.skipInboxReplay {
 		if c.inboxDlqHandler == nil {
 			return errors.New("event: 收件箱死信处理器未初始化")
 		}
@@ -288,19 +298,20 @@ func (c *Components) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	c.stopLocked()
-	return nil
+	return c.stopLocked()
 }
 
-func (c *Components) stopLocked() {
+func (c *Components) stopLocked() error {
+	var err error
 	if c.cancel != nil {
 		c.cancel()
 		c.cancel = nil
 	}
 	if c.processor != nil {
-		c.processor.Close()
+		err = c.processor.Close()
 		c.processor = nil
 	}
 	c.runCtx = nil
 	c.started = false
+	return err
 }

@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -64,7 +65,7 @@ type consumerManager struct {
 }
 
 type Subscriptions interface {
-	Subscribe(context.Context, task.Loops, string, ConsumerConfig, ConsumeHandler) error
+	Subscribe(context.Context, task.Gate, string, ConsumerConfig, ConsumeHandler) error
 }
 
 type Manager interface {
@@ -74,35 +75,30 @@ type Manager interface {
 }
 
 // Subscribe 在启动阶段校验参数，应用就绪后才创建 reader。任务返回即已关闭 reader。
-func (m *consumerManager) Subscribe(ctx context.Context, g task.Loops, id string, cfg ConsumerConfig, handler ConsumeHandler) error {
+func (m *consumerManager) Subscribe(ctx context.Context, g task.Gate, id string, cfg ConsumerConfig, handler ConsumeHandler) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if handler == nil || id == "" {
 		return errors.New("kafka: 缺少订阅标识或处理器")
 	}
-	if err := validateConsumerConfig(cfg); err != nil {
+	entry, err := m.reserve(g.Intake(), id, cfg)
+	if err != nil {
 		return err
 	}
-	if _, err := effectiveMaxHandlerRetries(cfg); err != nil {
-		return err
-	}
-	return g.Loop(id, func(w task.Work) (result error) {
-		instance, entry, err := m.register(w.Intake, id, cfg)
-		if err != nil {
+	err = g.Serve(id, func(w task.Work) (result error) {
+		defer func() { result = errors.Join(result, m.finish(id, entry)) }()
+		if err := task.WaitReady(entry.ctx, g.Ready()); err != nil {
 			return err
 		}
-		defer func() {
-			if err := m.finish(id, entry); err != nil {
-				if errors.Is(result, context.Canceled) {
-					result = nil
-				}
-				result = errors.Join(result, err)
-			}
-		}()
+		instance := entry.open()
 		instance.work = &w
 		return instance.run(entry.ctx, handler)
 	})
+	if err != nil {
+		return errors.Join(err, m.finish(id, entry))
+	}
+	return nil
 }
 
 // ConsumerService 表示 Kafka 消费者管理能力接口
@@ -121,10 +117,12 @@ var _ ConsumerService = (*consumerManager)(nil)
 
 // consumerEntry 表示一个受管消费者的运行态
 type consumerEntry struct {
-	consumer *consumer          // consumer 是消费者实例
-	cancel   context.CancelFunc // cancel 用于停止消费循环
-	done     chan struct{}      // done 在消费者退出后关闭
-	ctx      context.Context    // ctx 是消费者独立运行上下文
+	readerCfg kafkago.ReaderConfig
+	retries   int
+	consumer  *consumer          // consumer 是消费者实例
+	cancel    context.CancelFunc // cancel 用于停止消费循环
+	done      chan struct{}      // done 在消费者退出后关闭
+	ctx       context.Context    // ctx 是消费者独立运行上下文
 }
 
 // NewConsumerManager 根据消费者管理器配置创建消费者管理器；ctx 约束连接验证，消费者在 Start 时才建立连接
@@ -185,11 +183,11 @@ func (m *consumerManager) Start(
 		return errors.New("消费处理函数不能为空")
 	}
 
-	instance, entry, err := m.register(parentCtx, id, cfg)
+	entry, err := m.reserve(parentCtx, id, cfg)
 	if err != nil {
 		return err
 	}
-
+	instance := entry.open()
 	go func() {
 		defer func() {
 			if err := m.finish(id, entry); err != nil {
@@ -265,48 +263,59 @@ func (m *consumerManager) stopAll(ctx context.Context, permanent bool) error {
 	return nil
 }
 
-// register 创建并登记消费者实例，同一标识不可重复注册
-func (m *consumerManager) register(
+// reserve 在 Start 同步预留全局标识，不创建 reader 或启动消费。
+func (m *consumerManager) reserve(
 	parentCtx context.Context,
 	id string,
 	cfg ConsumerConfig,
-) (*consumer, *consumerEntry, error) {
+) (*consumerEntry, error) {
 	if id == "" {
-		return nil, nil, errors.New("kafka 消费者标识不能为空")
+		return nil, errors.New("kafka 消费者标识不能为空")
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.closed {
-		return nil, nil, errors.Sentinel(ErrConsumerManagerClosed)
+		return nil, errors.Sentinel(ErrConsumerManagerClosed)
 	}
 	if _, exists := m.entries[id]; exists {
-		return nil, nil, errors.Newf("kafka 消费者已存在: %s", id)
+		return nil, errors.Newf("kafka 消费者已存在: %s", id)
 	}
 
-	instance, err := newConsumer(m.runtimeCfg, cfg)
+	readerCfg, err := buildReaderConfig(m.runtimeCfg, cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if err = readerCfg.Validate(); err != nil {
+		return nil, err
+	}
+	retries, err := effectiveMaxHandlerRetries(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	ctx, cancel := appctx.WithCancel(parentCtx)
 	entry := &consumerEntry{
-		consumer: instance,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		ctx:      ctx,
+		readerCfg: readerCfg,
+		retries:   retries,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		ctx:       ctx,
 	}
 	m.entries[id] = entry
 
-	return instance, entry, nil
+	return entry, nil
 }
 
 // finish 在消费者协程退出时清理登记信息并关闭资源
 func (m *consumerManager) finish(id string, entry *consumerEntry) error {
 	// 连接释放期间仍保留登记，确保 Close 能等待它，且同名订阅不会提前启动。
 	entry.cancel()
-	err := entry.consumer.close()
+	var err error
+	if entry.consumer != nil {
+		err = entry.consumer.close()
+	}
 	m.mu.Lock()
 	if current, ok := m.entries[id]; ok && current == entry {
 		delete(m.entries, id)
@@ -316,22 +325,9 @@ func (m *consumerManager) finish(id string, entry *consumerEntry) error {
 	return err
 }
 
-// newConsumer 根据运行时配置与消费参数创建消费者实例
-func newConsumer(runtimeCfg consumerRuntime, cfg ConsumerConfig) (*consumer, error) {
-	readerCfg, err := buildReaderConfig(runtimeCfg, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	maxHandlerRetries, err := effectiveMaxHandlerRetries(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	return &consumer{
-		reader:            kafkago.NewReader(readerCfg),
-		maxHandlerRetries: maxHandlerRetries,
-	}, nil
+func (e *consumerEntry) open() *consumer {
+	e.consumer = &consumer{reader: kafkago.NewReader(e.readerCfg), maxHandlerRetries: e.retries}
+	return e.consumer
 }
 
 // run 阻塞消费消息。重试时在同一条消息上退避，成功或丢弃时提交偏移量
@@ -621,7 +617,7 @@ func buildReaderConfig(runtimeCfg consumerRuntime, cfg ConsumerConfig) (kafkago.
 	readerCfg := kafkago.ReaderConfig{
 		Brokers:     runtimeCfg.brokers,
 		GroupID:     cfg.GroupID,
-		GroupTopics: cfg.Topics,
+		GroupTopics: slices.Clone(cfg.Topics),
 		MinBytes:    firstPositive(cfg.MinBytes, runtimeCfg.minBytes, 1),
 		MaxBytes:    firstPositive(cfg.MaxBytes, runtimeCfg.maxBytes, 10e6),
 		MaxWait:     firstDuration(cfg.MaxWait, runtimeCfg.maxWait, time.Second),

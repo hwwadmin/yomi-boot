@@ -1,0 +1,205 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
+	"github.com/hwwadmin/yomi-boot/component/core/config"
+	"github.com/hwwadmin/yomi-boot/plugin"
+)
+
+func TestHungWorkerAndHTTP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	srv := &http.Server{}
+	defer func() { _ = srv.Close() }()
+	handler := plugin.Fixed("routes", plugin.Value(httpserver.Handler, nil, func(context.Context, plugin.Scope) (http.Handler, error) { return http.NotFoundHandler(), nil }, nil))
+	spec := httpserver.Spec(nil)
+	spec.New = func() plugin.Unit {
+		return &httpserver.Listener{Server: srv, Listen: func(context.Context, string, string) (net.Listener, error) { return ln, nil }}
+	}
+	var rt *Runtime
+	release := make(chan struct{})
+	defer close(release)
+	blocking := unit("independent-worker", &testUnit{start: func(g plugin.Tasks) error {
+		return g.Loop("blocked", func(w plugin.Work) error {
+			done, ok := w.Admit()
+			if !ok {
+				panic("not admitted")
+			}
+			defer done()
+			rt.RequestStop(nil)
+			<-release
+			return nil
+		})
+	}})
+	rt = build(t, Options{ShutdownTimeout: 240 * time.Millisecond}, handler, plugin.Fixed("listener", spec), blocking)
+
+	err = rt.Run(t.Context())
+
+	snapshot := rt.Snapshot()
+	if !errors.Is(err, ErrBusy) || !slices.Equal(snapshot.Busy, []string{"independent-worker"}) || snapshot.Tasks["listener"] != 0 {
+		t.Fatal(err, snapshot)
+	}
+	rebound, err := net.Listen("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("listener leaked: %v", err)
+	}
+	_ = rebound.Close()
+}
+
+func TestJoinedCancellation(t *testing.T) {
+	for _, join := range []bool{true, false} {
+		cause := errors.New("final commit failed")
+		var rt *Runtime
+		rt = build(t, Options{}, unit("consumer", &testUnit{start: func(g plugin.Tasks) error {
+			return g.Loop("read", func(w plugin.Work) error {
+				rt.RequestStop(nil)
+				if join {
+					return errors.Join(w.Intake.Err(), cause)
+				}
+				return cause
+			})
+		}}))
+		err := rt.Run(t.Context())
+		if rt.Snapshot().State != Failed || !errors.Is(err, cause) {
+			t.Fatal(join, err)
+		}
+	}
+}
+
+type failingStop struct {
+	*testUnit
+	fail error
+}
+
+func (u *failingStop) Stop(context.Context) error { return u.fail }
+
+func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
+	for _, mode := range []string{"stop-error", "close-busy", "close-panic"} {
+		var rt *Runtime
+		var closed atomic.Bool
+		var self atomic.Bool
+		rootKey := plugin.Define[int]("db")
+		db := plugin.Fixed("db", plugin.Value(rootKey, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed.Store(true); return nil }))
+		u := &failingStop{testUnit: &testUnit{start: func(g plugin.Tasks) error {
+			return g.Loop("task", func(plugin.Work) error { rt.RequestStop(nil); return nil })
+		}, close: func() error {
+			self.Store(true)
+			if mode == "close-busy" {
+				return ErrBusy
+			}
+			if mode == "close-panic" {
+				panic("cleanup interrupted")
+			}
+			return nil
+		}}}
+		if mode == "stop-error" {
+			u.fail = errors.New("flush failed after all tasks joined")
+		}
+		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Enabled: true, Requires: []plugin.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
+		err := rt.Run(t.Context())
+		snap := rt.Snapshot()
+		if mode == "stop-error" {
+			if !errors.Is(err, u.fail) || !closed.Load() || !self.Load() || len(snap.Busy) > 0 {
+				t.Fatal(mode, snap)
+			}
+		} else {
+			if !errors.Is(err, ErrBusy) || closed.Load() || !self.Load() || len(snap.Blockers) != 2 || !slices.Equal(snap.Blockers[0].Chain, []string{"worker", "db"}) {
+				t.Fatal(mode, snap)
+			}
+			snap.Blockers[0].Chain[0] = "modified"
+			if rt.Snapshot().Blockers[0].Chain[0] != "worker" {
+				t.Fatal("shared blocker chain")
+			}
+			if mode == "close-panic" {
+				pe, ok := errors.AsType[*PanicError](err)
+				if !ok || len(pe.Stack) == 0 || snap.History[len(snap.History)-1].ErrorCode != "PANIC" {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
+func TestValidationPanic(t *testing.T) {
+	type opts struct{ Enabled bool }
+	path := filepath.Join(t.TempDir(), "demo.yml")
+	if err := os.WriteFile(path, []byte("foo: {enabled: true}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := New(Options{ConfigPath: path})
+	if err := b.Section(func() config.Section {
+		return config.NewSection("foo", &opts{}, func(_ *opts, c *config.Config) error { _ = config.MustSection[opts](c, "dependency"); return nil })
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.Build(t.Context())
+	if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "foo") || !strings.Contains(err.Error(), "dependency") {
+		t.Fatal(err)
+	}
+}
+
+type (
+	contextSource struct{}
+	boundKey      struct{}
+)
+
+func (u *contextSource) BindContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, boundKey{}, "inherited")
+}
+
+func TestAfterDoesNotBindContext(t *testing.T) {
+	var rt *Runtime
+	key := plugin.Define[plugin.ContextBinder]("binder")
+	provider := plugin.Fixed("provider", plugin.Value(key, nil, func(context.Context, plugin.Scope) (plugin.ContextBinder, error) { return &contextSource{}, nil }, nil))
+	owner := unit("owner", &testUnit{start: func(g plugin.Tasks) error {
+		return g.Loop("loop", func(w plugin.Work) error {
+			if w.Active.Value(boundKey{}) != nil {
+				return errors.New("After inherited context")
+			}
+			rt.RequestStop(nil)
+			return nil
+		})
+	}}, "provider")
+	rt = build(t, Options{}, provider, owner)
+	if err := rt.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancellationWhileStartingRetainsFailure(t *testing.T) {
+	cause := errors.New("checkpoint failed")
+	for _, panicDuringCheck := range []bool{false, true} {
+		var r *Runtime
+		r = build(t, Options{}, unit("job", &testUnit{check: func(ctx context.Context) error {
+			r.RequestStop(nil)
+			<-ctx.Done()
+			if panicDuringCheck {
+				panic(ctx.Err())
+			}
+			return errors.Join(ctx.Err(), cause)
+		}}))
+		err := r.Run(t.Context())
+		if panicDuringCheck {
+			if _, ok := errors.AsType[*PanicError](err); !ok {
+				t.Fatal(err)
+			}
+		} else if !errors.Is(err, cause) {
+			t.Fatal(err)
+		}
+	}
+}

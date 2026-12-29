@@ -47,7 +47,8 @@ func (s *stubWorker) Pending() int { return s.pending }
 func (s *stubWorker) Close() error { return nil }
 
 // Wait 空实现
-func (s *stubWorker) Wait() {}
+func (s *stubWorker) Drain(context.Context) error { return s.Close() }
+func (s *stubWorker) Wait()                       {}
 
 // TestProcessorAvailableCapacity 验证发送队列可用容量的计算与下限保护
 func TestProcessorAvailableCapacity(t *testing.T) {
@@ -145,7 +146,9 @@ func TestProcessorKeepsFailureAndDeadLetterAtomic(t *testing.T) {
 		t.Helper()
 		p, err := NewProcessor(runtime, r, handler, pub, exec, ctx)
 		if p != nil {
-			p.Close()
+			if closeErr := p.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
 		}
 		if !errors.Is(err, ErrTransactionMismatch) {
 			t.Fatalf("未拦截错误事务根: %v", err)
@@ -174,7 +177,9 @@ func TestProcessorKeepsFailureAndDeadLetterAtomic(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = p.push(ctx, row)
-		p.Close()
+		if closeErr := p.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
 		if !errors.Is(err, tc.want) {
 			t.Fatalf("推送失败应返回 %v，实际 %v", tc.want, err)
 		}
@@ -236,8 +241,12 @@ func TestNewProcessorAndClose(t *testing.T) {
 	if p.Capacity() != 256 {
 		t.Fatalf("默认队列容量期望 256，实际 %d", p.Capacity())
 	}
-	p.Close()
-	p.Close()
+	if closeErr := p.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if closeErr := p.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
 }
 
 // TestProcessorPush 验证推送成功回写与失败写死信

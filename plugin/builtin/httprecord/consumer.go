@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
@@ -41,8 +43,8 @@ func (u *unit) Start(ctx context.Context, g plugin.Tasks) error {
 }
 
 // withTraceparent 把记录中的 TraceParent 注入消费上下文，便于业务日志串联链路
-func withTraceparent(handler httprecord.RecordHandler) httprecord.RecordHandler {
-	return func(ctx context.Context, record *httprecord.HttpRecord) httprecord.RecordHandleResult {
+func withTraceparent(handler accesslog.Handler) accesslog.Handler {
+	return func(ctx context.Context, record *accesslog.Record) accesslog.Result {
 		if record != nil && record.TraceParent != "" {
 			ctx = traceid.ContextWithTraceparent(ctx, record.TraceParent)
 		}

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
+
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
@@ -63,7 +65,7 @@ type stubPublisher struct {
 	calls     int
 	topic     string
 	key       string
-	published model.WireEvent
+	published wire.Event
 }
 
 func (*stubPublisher) WaitsForAck() bool { return true }
@@ -81,7 +83,7 @@ func (s *stubPublisher) PublishJSON(_ context.Context, topic string, key string,
 	s.calls++
 	s.topic = topic
 	s.key = key
-	if evt, ok := value.(model.WireEvent); ok {
+	if evt, ok := value.(wire.Event); ok {
 		s.published = evt
 	}
 	return s.err

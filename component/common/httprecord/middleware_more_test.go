@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/gin-gonic/gin"
 
 	"github.com/redis/go-redis/v9"
@@ -115,7 +117,7 @@ func TestMemoryServiceBoundaries(t *testing.T) {
 		svc := NewMemoryHttpRecordService(4)
 		svc.Handle(context.Background(), nil)
 		svc.Close()
-		svc.Handle(context.Background(), &HttpRecord{TraceParent: "closed"})
+		svc.Handle(context.Background(), &accesslog.Record{TraceParent: "closed"})
 	})
 }
 
@@ -181,12 +183,12 @@ func TestStartRedisStreamRecordConsumerDropsInvalid(t *testing.T) {
 	defer func() { _ = components.Close() }()
 
 	const stream = "httprecord.invalid"
-	collected := make(chan *HttpRecord, 4)
+	collected := make(chan *accesslog.Record, 4)
 	if err := StartRedisStreamRecordConsumer(context.Background(), components.Consumer, RedisStreamConsumerID,
 		RedisStreamRecordConsumerConfig{Stream: stream, Group: "invalid-group", Consumer: "c1"},
-		func(_ context.Context, record *HttpRecord) RecordHandleResult {
+		func(_ context.Context, record *accesslog.Record) accesslog.Result {
 			collected <- record
-			return HandleOK()
+			return accesslog.HandleOK()
 		}); err != nil {
 		t.Fatalf("启动消费者失败: %v", err)
 	}
@@ -207,7 +209,7 @@ func TestStartRedisStreamRecordConsumerDropsInvalid(t *testing.T) {
 
 	// 合法记录仍可正常消费
 	svc := NewRedisStreamHttpRecordService(components.Publisher, stream)
-	svc.Handle(ctx, &HttpRecord{TraceParent: "valid-1", Method: "GET", Path: "/ok"})
+	svc.Handle(ctx, &accesslog.Record{TraceParent: "valid-1", Method: "GET", Path: "/ok"})
 
 	select {
 	case record := <-collected:
@@ -220,8 +222,8 @@ func TestStartRedisStreamRecordConsumerDropsInvalid(t *testing.T) {
 }
 
 // retryMemoryHandler 返回 Retry 结果的内存消费 handler，用于触发 Retry 告警分支
-func retryMemoryHandler() RecordHandler {
-	return func(context.Context, *HttpRecord) RecordHandleResult { return HandleRetry() }
+func retryMemoryHandler() accesslog.Handler {
+	return func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleRetry() }
 }
 
 // TestMemoryConsumerRetryResultLogged 验证 handler 返回 Retry 时告警后丢弃且不 panic
@@ -232,14 +234,14 @@ func TestMemoryConsumerRetryResultLogged(t *testing.T) {
 	if err := StartMemoryRecordConsumer(context.Background(), svc, MemoryRecordConsumerConfig{Workers: 1}, retryMemoryHandler()); err != nil {
 		t.Fatalf("启动消费者失败: %v", err)
 	}
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "retry-1", Method: "GET", Path: "/retry"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "retry-1", Method: "GET", Path: "/retry"})
 	// Retry 分支只打日志并丢弃，无暴露行为可断言；等待确保消费循环执行完毕不 panic
 	time.Sleep(200 * time.Millisecond)
 }
 
 // panicMemoryHandler 触发 panic 的内存消费 handler
-func panicMemoryHandler() RecordHandler {
-	return func(context.Context, *HttpRecord) RecordHandleResult { panic("handler boom") }
+func panicMemoryHandler() accesslog.Handler {
+	return func(context.Context, *accesslog.Record) accesslog.Result { panic("handler boom") }
 }
 
 // TestMemoryConsumerPanicRecovered 验证 handler panic 被捕获且消费循环存活
@@ -250,11 +252,11 @@ func TestMemoryConsumerPanicRecovered(t *testing.T) {
 	if err := StartMemoryRecordConsumer(context.Background(), svc, MemoryRecordConsumerConfig{Workers: 1}, panicMemoryHandler()); err != nil {
 		t.Fatalf("启动消费者失败: %v", err)
 	}
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "panic-1", Method: "GET", Path: "/panic"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "panic-1", Method: "GET", Path: "/panic"})
 	time.Sleep(200 * time.Millisecond)
 
 	// panic 后消费循环仍应存活：后续消息仍会被处理（返回 Retry 也仅告警）
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "after-panic", Method: "GET", Path: "/after"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "after-panic", Method: "GET", Path: "/after"})
 	time.Sleep(200 * time.Millisecond)
 }
 
@@ -270,7 +272,7 @@ func TestRedisStreamServiceHandlePublishError(t *testing.T) {
 
 	svc := NewRedisStreamHttpRecordService(failingStreamPublisher{}, "httprecord.pub-err")
 	// 发布失败应仅告警
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "err-1", Method: "GET", Path: "/x"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "err-1", Method: "GET", Path: "/x"})
 }
 
 // failingStreamPublisher 始终发布失败的 Redis Stream 发布器桩

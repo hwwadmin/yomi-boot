@@ -12,6 +12,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/builtin"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/base"
 )
 
 // New 返回尚未冻结的标准装配。应用须提供 server.Routes，其他节点按需替换或移除。
@@ -23,7 +24,12 @@ func New(opts app.Options) (*app.Builder, error) {
 	if err := b.Use(builtin.Definitions()...); err != nil {
 		return nil, err
 	}
-	if err := b.Use(server.Engine(), server.Listener()); err != nil {
+	if err := b.Use(standardMiddleware()...); err != nil {
+		return nil, err
+	}
+	engine := server.Engine()
+	engine.Context = []plugin.Key[plugin.ContextBinder]{base.Log}
+	if err := b.Use(engine, server.Listener()); err != nil {
 		return nil, err
 	}
 	return b, nil

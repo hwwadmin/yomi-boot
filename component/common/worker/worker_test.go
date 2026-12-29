@@ -786,7 +786,7 @@ func TestShutdown_AlreadyClosed(t *testing.T) {
 		}
 	})
 	antsW.status = antsStatusClosed
-	antsW.shutdown()
+	_ = antsW.Close()
 
 	channelW, err := newChannelWorker(WorkConfig{Name: "ch-closed", WorkNum: 1, Size: 1}, context.Background())
 	if err != nil {
@@ -794,7 +794,7 @@ func TestShutdown_AlreadyClosed(t *testing.T) {
 	}
 	t.Cleanup(channelW.cancel)
 	channelW.status = channelStatusClosed
-	channelW.shutdown()
+	_ = channelW.Close()
 }
 
 func TestWatchParentCtx_RecoversPanic(t *testing.T) {

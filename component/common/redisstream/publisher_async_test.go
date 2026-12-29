@@ -36,7 +36,8 @@ func (w *stubWorker) Pending() int { return 0 }
 
 func (w *stubWorker) Close() error { return nil }
 
-func (w *stubWorker) Wait() {}
+func (w *stubWorker) Drain(context.Context) error { return w.Close() }
+func (w *stubWorker) Wait()                       {}
 
 // recordingPublisher 记录同步 Add 是否被调用
 type recordingPublisher struct {

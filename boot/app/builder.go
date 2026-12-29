@@ -118,6 +118,7 @@ func (b *Builder) Replace(id string, d plugin.Definition) error {
 	if i < 0 || id != d.ID || d.Decide == nil {
 		return fmt.Errorf("%w: cannot replace %q with %q", ErrDefinition, id, d.ID)
 	}
+	d.Context = slices.Concat(b.defs[i].Context, d.Context)
 	b.defs[i] = d
 	return nil
 }
@@ -154,11 +155,16 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 		if path == "" {
 			path = config.ResolvePath()
 		}
-		loaded, err := config.LoadConfig(path, config.NewRegistry().Register(b.sections...))
+		err := protect(func() error {
+			loaded, err := config.LoadConfig(path, config.NewRegistry().Register(b.sections...))
+			if err == nil {
+				cfg = *loaded
+			}
+			return err
+		})
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrConfig, err)
+			return nil, &LifecycleError{ErrConfig, "load", "config", err}
 		}
-		cfg = *loaded
 	}
 	for _, d := range b.removed {
 		if !cfg.Supplied(d.Section) {

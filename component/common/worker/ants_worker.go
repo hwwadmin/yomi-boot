@@ -31,19 +31,21 @@ const (
 
 // antsWorker 基于 ants goroutine 池的工作池
 type antsWorker struct {
-	status    antsStatus
-	mu        sync.Mutex
-	stopOnce  sync.Once
-	stopDone  chan struct{}
-	submitWg  sync.WaitGroup
-	taskWg    sync.WaitGroup
-	slots     chan struct{} // 已获执行资格的任务，上限 WorkNum
-	waiting   chan struct{} // 阻塞等待执行资格的调用，上限 Size
-	cfg       WorkConfig
-	parentCtx context.Context
-	ctx       context.Context
-	cancel    context.CancelFunc
-	pool      *ants.Pool
+	status     antsStatus
+	mu         sync.Mutex
+	stopOnce   sync.Once
+	stopSubmit chan struct{}
+	stopErr    error
+	stopDone   chan struct{}
+	submitWg   sync.WaitGroup
+	taskWg     sync.WaitGroup
+	slots      chan struct{} // 已获执行资格的任务，上限 WorkNum
+	waiting    chan struct{} // 阻塞等待执行资格的调用，上限 Size
+	cfg        WorkConfig
+	parentCtx  context.Context
+	ctx        context.Context
+	cancel     context.CancelFunc
+	pool       *ants.Pool
 }
 
 // newAntsWorker 创建 ants 工作池
@@ -55,14 +57,15 @@ func newAntsWorker(cfg WorkConfig, parentCtx context.Context) (*antsWorker, erro
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	w := &antsWorker{
-		status:    antsStatusInit,
-		stopDone:  make(chan struct{}),
-		slots:     make(chan struct{}, cfg.WorkNum),
-		waiting:   make(chan struct{}, cfg.Size),
-		cfg:       cfg,
-		parentCtx: parentCtx,
-		ctx:       ctx,
-		cancel:    cancel,
+		status:     antsStatusInit,
+		stopDone:   make(chan struct{}),
+		stopSubmit: make(chan struct{}),
+		slots:      make(chan struct{}, cfg.WorkNum),
+		waiting:    make(chan struct{}, cfg.Size),
+		cfg:        cfg,
+		parentCtx:  parentCtx,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 
 	// 并发和排队均由外层控制，ants 只负责复用协程。避免在拿到执行资格后
@@ -116,8 +119,8 @@ func (w *antsWorker) Pending() int {
 
 // Close 停止接收新任务并等待运行中任务结束
 func (w *antsWorker) Close() error {
-	w.shutdown()
-	return nil
+	w.cancel()
+	return w.Drain(context.Background())
 }
 
 // Wait 阻塞直至工作池停机完成
@@ -196,15 +199,14 @@ func (w *antsWorker) acquire(ctx context.Context, block bool) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-w.ctx.Done():
+	case <-w.stopSubmit:
 		return errors.Newf("worker.%s.stopped", w.cfg.Name)
 	case <-timer.C:
 		return errors.Newf("worker.%s.submit_timeout", w.cfg.Name)
 	}
 }
 
-// shutdown 优雅停止工作池
-func (w *antsWorker) shutdown() {
+func (w *antsWorker) Drain(ctx context.Context) error {
 	w.stopOnce.Do(func() {
 		defer close(w.stopDone)
 
@@ -216,15 +218,20 @@ func (w *antsWorker) shutdown() {
 		w.status = antsStatusClosed
 		w.mu.Unlock()
 
-		w.cancel()
+		close(w.stopSubmit)
+		stop := context.AfterFunc(ctx, w.cancel)
 		w.submitWg.Wait() // 此后不会再增加 taskWg
 		w.taskWg.Wait()
+		stop()
+		w.stopErr = ctx.Err()
+		w.cancel()
 		if w.pool != nil {
 			w.pool.Release()
 		}
 
 		logger.Info(w.ctx, fmt.Sprintf("worker.%s.stop", w.cfg.Name), "backend", antsBackend)
 	})
+	return w.stopErr
 }
 
 // watchParentCtx 监听 parentCtx 取消并触发自动停机
@@ -236,7 +243,7 @@ func (w *antsWorker) watchParentCtx() {
 	}()
 	select {
 	case <-w.parentCtx.Done():
-		w.shutdown()
+		_ = w.Close()
 	case <-w.stopDone:
 	}
 }

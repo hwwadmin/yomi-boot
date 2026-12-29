@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 
@@ -98,7 +100,7 @@ func TestKafkaHttpRecordServiceHandle(t *testing.T) {
 		pub := &recordingKafkaPublisher{}
 		svc := NewKafkaHttpRecordService(pub, "http.record")
 
-		svc.Handle(context.Background(), &HttpRecord{
+		svc.Handle(context.Background(), &accesslog.Record{
 			TraceParent: "tr-1", Method: "GET", Path: "/ping", StatusCode: 200, RequestHeaders: map[string]string{"k": "v"},
 		})
 
@@ -130,7 +132,7 @@ func TestKafkaHttpRecordServiceHandle(t *testing.T) {
 	t.Run("发布失败仅告警", func(t *testing.T) {
 		pub := &recordingKafkaPublisher{err: context.Canceled}
 		svc := NewKafkaHttpRecordService(pub, "http.record")
-		svc.Handle(context.Background(), &HttpRecord{TraceParent: "tr-2", Method: "GET", Path: "/x"})
+		svc.Handle(context.Background(), &accesslog.Record{TraceParent: "tr-2", Method: "GET", Path: "/x"})
 		if got := len(pub.snapshot()); got != 1 {
 			t.Fatalf("失败也应尝试发布，实际 %d 次", got)
 		}
@@ -139,14 +141,14 @@ func TestKafkaHttpRecordServiceHandle(t *testing.T) {
 	t.Run("发布 panic 被捕获", func(t *testing.T) {
 		pub := &recordingKafkaPublisher{panicOn: true}
 		svc := NewKafkaHttpRecordService(pub, "http.record")
-		svc.Handle(context.Background(), &HttpRecord{TraceParent: "tr-3", Method: "GET", Path: "/x"})
+		svc.Handle(context.Background(), &accesslog.Record{TraceParent: "tr-3", Method: "GET", Path: "/x"})
 	})
 }
 
 // TestStartKafkaRecordConsumerGuards 验证消费者启动的参数校验
 func TestStartKafkaRecordConsumerGuards(t *testing.T) {
 	validCfg := KafkaRecordConsumerConfig{Topics: []string{"t"}, GroupID: "g"}
-	handler := func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() }
+	handler := func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() }
 
 	if err := StartKafkaRecordConsumer(context.Background(), nil, "id", validCfg, handler); err == nil {
 		t.Fatal("nil 消费者应返回错误")
@@ -165,7 +167,7 @@ func TestStartKafkaRecordConsumerGuards(t *testing.T) {
 
 // TestKafkaRecordConsumerMaxRetries 验证最大重试次数的默认值、透传与负值校验
 func TestKafkaRecordConsumerMaxRetries(t *testing.T) {
-	handler := func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() }
+	handler := func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() }
 	cases := []struct {
 		name       string
 		configured *int
@@ -226,15 +228,15 @@ func TestKafkaRecordE2E(t *testing.T) {
 	publisher := kafkatest.NewPublisher(t, broker)
 
 	svc := NewKafkaHttpRecordService(publisher, "httprecord.e2e")
-	collected := make(chan *HttpRecord, 8)
+	collected := make(chan *accesslog.Record, 8)
 	MustStartKafkaRecordConsumer(context.Background(), manager, KafkaConsumerID,
 		KafkaRecordConsumerConfig{Topics: []string{"httprecord.e2e"}, GroupID: "httprecord-e2e-group"},
-		func(_ context.Context, record *HttpRecord) RecordHandleResult {
+		func(_ context.Context, record *accesslog.Record) accesslog.Result {
 			collected <- record
-			return HandleOK()
+			return accesslog.HandleOK()
 		})
 
-	svc.Handle(context.Background(), &HttpRecord{
+	svc.Handle(context.Background(), &accesslog.Record{
 		TraceParent: "e2e-1", Method: "POST", Path: "/api/x", StatusCode: 200, UserID: 3, ClientType: "app",
 	})
 
@@ -256,7 +258,7 @@ func TestKafkaRecordE2E(t *testing.T) {
 	if err := broker.Publish(ctx, "httprecord.e2e", kafkago.Message{Value: []byte("not-json")}); err != nil {
 		t.Fatalf("写入非法消息失败: %v", err)
 	}
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "e2e-2", Method: "GET", Path: "/api/y"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "e2e-2", Method: "GET", Path: "/api/y"})
 
 	select {
 	case record := <-collected:
@@ -277,7 +279,7 @@ func TestMustStartKafkaRecordConsumerPanics(t *testing.T) {
 	}()
 	MustStartKafkaRecordConsumer(context.Background(), nil, "id",
 		KafkaRecordConsumerConfig{Topics: []string{"t"}, GroupID: "g"},
-		func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() })
+		func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() })
 }
 
 // blockingKafkaPublisher 阻塞到投递上下文结束的发布器桩
@@ -322,7 +324,7 @@ func TestKafkaRecordHandleBudget(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()
-	svc.Handle(ctx, &HttpRecord{TraceParent: "budget", Method: "GET", Path: "/x"})
+	svc.Handle(ctx, &accesslog.Record{TraceParent: "budget", Method: "GET", Path: "/x"})
 	elapsed := time.Since(start)
 
 	if elapsed < recordPublishBudget/2 {

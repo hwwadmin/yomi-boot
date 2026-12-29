@@ -36,10 +36,9 @@ func (u *unit) Init(ctx context.Context, s plugin.Scope) error {
 	}
 	u.log = log
 	logger.Info(log.BindContext(ctx), "脱敏策略已注册", "strategies", masking.RegisteredStrategies())
-	return plugin.Provide(s, base.Log, log)
+	return plugin.Provide[plugin.ContextBinder](s, base.Log, log)
 }
 
-func (u *unit) BindContext(ctx context.Context) context.Context { return u.log.BindContext(ctx) }
 func (u *unit) Close(context.Context) error {
 	if u.log == nil {
 		return nil

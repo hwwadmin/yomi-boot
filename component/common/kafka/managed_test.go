@@ -3,7 +3,11 @@ package kafka
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+
+	"github.com/hwwadmin/yomi-boot/boot/app"
+	"github.com/hwwadmin/yomi-boot/plugin"
 
 	"github.com/hwwadmin/yomi-boot/component/core/task"
 	kafkago "github.com/segmentio/kafka-go"
@@ -43,5 +47,36 @@ func TestManagedStopDuringHandler(t *testing.T) {
 				t.Fatalf("calls=%d committed=%v admitted=%v err=%v", calls, committed, admitted, err)
 			}
 		})
+	}
+}
+
+type subscriptionWorker struct {
+	*plugin.Resource
+	manager *consumerManager
+}
+
+func (w *subscriptionWorker) Start(ctx context.Context, g plugin.Tasks) error {
+	return w.manager.Subscribe(ctx, g, "orders", ConsumerConfig{Topics: []string{"orders"}, GroupID: "group"}, func(context.Context, Message) ConsumeResult { return ConsumeOK })
+}
+
+func TestDuplicateSubscriptionRollsBackBeforeReaderOpens(t *testing.T) {
+	m := &consumerManager{runtimeCfg: consumerRuntime{brokers: []string{"localhost:9092"}}, entries: make(map[string]*consumerEntry)}
+	for range 2 {
+		b := app.New(app.Options{})
+		for _, id := range []string{"alpha", "beta"} {
+			if err := b.Use(plugin.Fixed(id, plugin.Spec{Enabled: true, New: func() plugin.Unit {
+				return &subscriptionWorker{Resource: &plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}, manager: m}
+			}})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, err := b.Build(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.Run(t.Context())
+		if !errors.Is(err, app.ErrPhase) || !strings.Contains(err.Error(), "beta") || !strings.Contains(err.Error(), "已存在") || len(m.entries) != 0 || r.Snapshot().Tasks["alpha"] != 0 {
+			t.Fatal(err, r.Snapshot())
+		}
 	}
 }

@@ -3,7 +3,11 @@
 // @author zwei
 package httprecord
 
-import "time"
+import (
+	"time"
+
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+)
 
 // wireRecord 是 Kafka 消息序列化结构
 type wireRecord struct {
@@ -32,7 +36,7 @@ type wireRecord struct {
 }
 
 // toWireRecord 将访问记录转换为 Kafka 消息结构
-func toWireRecord(record *HttpRecord) wireRecord {
+func toWireRecord(record *accesslog.Record) wireRecord {
 	if record == nil {
 		return wireRecord{}
 	}
@@ -63,11 +67,11 @@ func toWireRecord(record *HttpRecord) wireRecord {
 }
 
 // fromWireRecord 将 Kafka 消息结构转换为访问记录
-func fromWireRecord(wire wireRecord) *HttpRecord {
+func fromWireRecord(wire wireRecord) *accesslog.Record {
 	if wire.Method == "" && wire.Path == "" && wire.TraceParent == "" {
 		return nil
 	}
-	return &HttpRecord{
+	return &accesslog.Record{
 		TraceParent:           wire.TraceParent,
 		ServiceType:           wire.ServiceType,
 		ServiceVersion:        wire.ServiceVersion,

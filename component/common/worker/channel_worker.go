@@ -172,8 +172,9 @@ func (w *channelWorker) Pending() int {
 
 // Close 停止接收新任务并排空已排队任务
 func (w *channelWorker) Close() error {
-	w.shutdown()
-	return w.stopErr
+	ctx, cancel := context.WithTimeout(context.Background(), channelDrainTimeout)
+	defer cancel()
+	return w.Drain(ctx)
 }
 
 // Wait 阻塞直至工作池停机完成
@@ -181,8 +182,7 @@ func (w *channelWorker) Wait() {
 	<-w.stopDone
 }
 
-// shutdown 优雅停止工作池
-func (w *channelWorker) shutdown() {
+func (w *channelWorker) Drain(ctx context.Context) error {
 	w.stopOnce.Do(func() {
 		defer close(w.stopDone)
 
@@ -198,15 +198,15 @@ func (w *channelWorker) shutdown() {
 		close(w.stopSubmit)
 		w.submitWg.Wait()
 		close(w.jobs)
-		timer := time.AfterFunc(channelDrainTimeout, w.cancel)
+		stop := context.AfterFunc(ctx, w.cancel)
 		w.stopWg.Wait()
-		if !timer.Stop() {
-			w.stopErr = context.DeadlineExceeded
-		}
+		stop()
+		w.stopErr = ctx.Err()
 		w.cancel()
 
 		logger.Info(w.ctx, fmt.Sprintf("worker.%s.stop", w.cfg.Name), "backend", channelBackend)
 	})
+	return w.stopErr
 }
 
 // watchParentCtx 监听 parentCtx 取消并触发自动停机
@@ -218,7 +218,7 @@ func (w *channelWorker) watchParentCtx() {
 	}()
 	select {
 	case <-w.parentCtx.Done():
-		w.shutdown()
+		_ = w.Close()
 	case <-w.stopDone:
 	}
 }

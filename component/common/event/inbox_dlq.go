@@ -7,6 +7,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
+
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
@@ -96,7 +98,7 @@ func (d *InboxDlqHandler) processOne(ctx context.Context, row *model.SysEventInb
 		return
 	}
 
-	evt := model.WireEvent{
+	evt := wire.Event{
 		EventID: row.EventID,
 		Topic:   row.Topic,
 		Payload: row.Payload,

@@ -11,13 +11,14 @@ import (
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-// Plan 不携带工厂、配置或运行期资源。Steps 的逆序即释放顺序。
+// Plan 不携带工厂、配置或运行期资源。CloseOrder 是满足依赖的参考顺序，无关分支可并行关闭。
 type Plan struct {
-	Providers  map[string]string
-	CloseOrder []string
-	Budget     Budget
-	Steps      []Step
-	Skipped    []Skip
+	Providers    map[string]string
+	Contributors map[string][]string
+	CloseOrder   []string
+	Budget       Budget
+	Steps        []Step
+	Skipped      []Skip
 }
 type Budget struct {
 	StartupTimeout, ShutdownTimeout, StopReserve, CloseReserve time.Duration
@@ -31,14 +32,15 @@ type Edge struct {
 }
 
 type Step struct {
-	Fallback  bool
-	Entry     plugin.EntryKind
-	Edges     []Edge
-	ID        string
-	DependsOn []string
-	Provides  []string
-	Requires  []string
-	Optional  []string
+	Constraints []plugin.Constraint
+	Fallback    bool
+	Entry       plugin.EntryKind
+	Edges       []Edge
+	ID          string
+	DependsOn   []string
+	Provides    []string
+	Requires    []string
+	Optional    []string
 }
 type Skip struct{ ID, Reason string }
 
@@ -47,7 +49,8 @@ type entry struct {
 	spec      plugin.Spec
 	deps      []*entry
 	edges     []Edge
-	ancestors map[*entry]bool
+	resources []*entry
+	bindings  []plugin.Port
 }
 
 type graph struct {
@@ -56,18 +59,27 @@ type graph struct {
 }
 
 func (g graph) plan(opts Options) Plan {
-	p := Plan{Skipped: slices.Clone(g.skipped), Providers: make(map[string]string), Budget: Budget{opts.StartupTimeout, opts.ShutdownTimeout, opts.StopReserve, opts.CloseReserve}}
+	p := Plan{
+		Skipped:      slices.Clone(g.skipped),
+		Providers:    make(map[string]string),
+		Contributors: make(map[string][]string),
+		Budget:       Budget{opts.StartupTimeout, opts.ShutdownTimeout, opts.StopReserve, opts.CloseReserve},
+	}
 	for i := len(g.order) - 1; i >= 0; i-- {
 		p.CloseOrder = append(p.CloseOrder, g.order[i].id)
 	}
 	for _, e := range g.order {
-		s := Step{ID: e.id, Fallback: e.spec.Fallback, Entry: e.spec.Entry, Edges: slices.Clone(e.edges)}
+		s := Step{ID: e.id, Constraints: slices.Clone(e.spec.Constraints), Fallback: e.spec.Fallback, Entry: e.spec.Entry, Edges: slices.Clone(e.edges)}
 		for _, d := range e.deps {
 			s.DependsOn = append(s.DependsOn, d.id)
 		}
 		for _, k := range e.spec.Provides {
 			s.Provides = append(s.Provides, k.Name())
-			p.Providers[k.Name()] = e.id
+			if k.Grouped() {
+				p.Contributors[k.Name()] = append(p.Contributors[k.Name()], e.id)
+			} else {
+				p.Providers[k.Name()] = e.id
+			}
 		}
 		for _, k := range e.spec.Requires {
 			s.Requires = append(s.Requires, k.Name())
@@ -84,7 +96,7 @@ func decide(d plugin.Definition, cfg *config.Config) (plugin.Spec, error) {
 	var spec plugin.Spec
 	err := protect(func() error {
 		var err error
-		spec, err = d.Decide(cfg.Clone())
+		spec, err = d.Select(cfg)
 		return err
 	})
 	if err != nil {
@@ -97,7 +109,7 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 	var g graph
 	var nodes []*entry
 	byID := make(map[string]*entry)
-	providers := make(map[string]*entry)
+	providers := make(map[string][]*entry)
 	for _, d := range defs {
 		if err := ctx.Err(); err != nil {
 			return graph{}, err
@@ -118,6 +130,13 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 		spec.Requires = slices.Clone(spec.Requires)
 		spec.Optional = slices.Clone(spec.Optional)
 		spec.After = slices.Clone(spec.After)
+		spec.Constraints = slices.Clone(spec.Constraints)
+		for _, key := range d.Context {
+			port := key.Port()
+			if !slices.Contains(spec.Requires, port) && !slices.Contains(spec.Optional, port) {
+				spec.Optional = append(spec.Optional, port)
+			}
+		}
 		e := &entry{id: d.ID, spec: spec}
 		nodes = append(nodes, e)
 		byID[e.id] = e
@@ -125,10 +144,12 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 			if !p.Valid() || !validName.MatchString(p.Name()) {
 				return graph{}, fmt.Errorf("%w: %s provides %v", ErrDefinition, e.id, p)
 			}
-			if other := providers[p.Name()]; other != nil {
-				return graph{}, fmt.Errorf("%w: %s and %s provide %s", ErrConflict, other.id, e.id, p.Name())
+			for _, other := range providers[p.Name()] {
+				if other == e || !p.Grouped() || !slices.Contains(other.spec.Provides, p) {
+					return graph{}, fmt.Errorf("%w: %s and %s provide %s", ErrConflict, other.id, e.id, p.Name())
+				}
 			}
-			providers[p.Name()] = e
+			providers[p.Name()] = append(providers[p.Name()], e)
 		}
 	}
 	for _, e := range nodes {
@@ -141,10 +162,13 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 	return g, err
 }
 
-func (e *entry) link(providers, byID map[string]*entry) error {
+func (e *entry) link(providers map[string][]*entry, byID map[string]*entry) error {
 	add := func(d *entry, kind, capability string) {
 		if d != nil {
 			e.edges = append(e.edges, Edge{d.id, kind, capability})
+			if kind != "after" && !slices.Contains(e.resources, d) {
+				e.resources = append(e.resources, d)
+			}
 		}
 		if d != nil && !slices.Contains(e.deps, d) {
 			e.deps = append(e.deps, d)
@@ -156,21 +180,33 @@ func (e *entry) link(providers, byID map[string]*entry) error {
 			return fmt.Errorf("%w: %s invalid or repeated requirement %v", ErrDefinition, e.id, p)
 		}
 		seen[p.Name()] = true
-		d := providers[p.Name()]
-		if d == nil {
+		sources := providers[p.Name()]
+		if len(sources) == 0 {
 			if slices.Contains(e.spec.Optional, p) {
 				continue
 			}
 			return fmt.Errorf("%w: %s requires %v", ErrMissing, e.id, p)
 		}
-		if !slices.Contains(d.spec.Provides, p) {
-			return fmt.Errorf("%w: %s requires %v, incompatible provider %s", ErrConflict, e.id, p, d.id)
+		for _, d := range sources {
+			if !slices.Contains(d.spec.Provides, p) {
+				return fmt.Errorf("%w: %s requires %v, incompatible provider %s", ErrConflict, e.id, p, d.id)
+			}
+			kind := "requires"
+			if slices.Contains(e.spec.Optional, p) {
+				kind = "optional"
+			}
+			add(d, kind, p.Name())
 		}
-		kind := "requires"
-		if slices.Contains(e.spec.Optional, p) {
-			kind = "optional"
+	}
+	for _, rule := range e.spec.Constraints {
+		if !rule.IfPresent.Valid() || !validName.MatchString(rule.IfPresent.Name()) || !slices.Contains(e.spec.Optional, rule.Require) && !slices.Contains(e.spec.Requires, rule.Require) {
+			return fmt.Errorf("%w: %s invalid constraint %v", ErrDefinition, e.id, rule)
 		}
-		add(d, kind, p.Name())
+		for _, source := range providers[rule.IfPresent.Name()] {
+			if !slices.Contains(source.spec.Provides, rule.IfPresent) || !slices.Contains(source.spec.Provides, rule.Require) {
+				return fmt.Errorf("%w: %s requires %s to also provide %v", ErrConflict, e.id, source.id, rule.Require)
+			}
+		}
 	}
 	for _, id := range e.spec.After {
 		d, ok := byID[id]
@@ -197,11 +233,17 @@ func sortEntries(nodes []*entry) ([]*entry, error) {
 				blocked = e
 				continue
 			}
-			e.ancestors = make(map[*entry]bool)
-			for _, d := range e.deps {
-				e.ancestors[d] = true
-				for parent := range d.ancestors {
-					e.ancestors[parent] = true
+			// 只继承资源依赖显式引入的上下文，菱形依赖只绑定一次。
+			for _, d := range e.resources {
+				for _, k := range d.bindings {
+					if !slices.Contains(e.bindings, k) {
+						e.bindings = append(e.bindings, k)
+					}
+				}
+			}
+			for _, p := range slices.Concat(e.spec.Requires, e.spec.Optional) {
+				if p.BindsContext() && !slices.Contains(e.bindings, p) {
+					e.bindings = append(e.bindings, p)
 				}
 			}
 			order = append(order, e)

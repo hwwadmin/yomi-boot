@@ -57,7 +57,7 @@ func (u *publisherUnit) Init(ctx context.Context, s plugin.Scope) error {
 	return plugin.Provide(s, broker.Confirmed, port)
 }
 
-func (u *publisherUnit) Drain(context.Context) error { return u.pub.Drain() }
+func (u *publisherUnit) Drain(ctx context.Context) error { return u.pub.Drain(ctx) }
 
 func (u *publisherUnit) Close(context.Context) error {
 	if u.pub == nil {

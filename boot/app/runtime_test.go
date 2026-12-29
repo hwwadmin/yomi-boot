@@ -96,7 +96,7 @@ func TestPartialInitRollback(t *testing.T) {
 				panic(cause)
 			}
 			return cause
-		}, close: func() error { closed = append(closed, "b"); return cleanup }})
+		}, close: func() error { closed = append(closed, "b"); return cleanup }}, "a")
 		r := build(t, Options{}, a, b)
 		err := r.Run(t.Context())
 		if !errors.Is(err, cause) || !errors.Is(err, cleanup) || !slices.Equal(closed, []string{"b", "a"}) {
@@ -139,7 +139,7 @@ func TestHTTPAndWorkerGate(t *testing.T) {
 					return nil
 				},
 				drain: func() error { close(draining); <-resume; return nil },
-			})
+			}, "http")
 			r := build(t, Options{}, server, handler, other)
 			go func() { _ = r.Run(t.Context()) }()
 			wait(t, checking)
@@ -202,7 +202,9 @@ func TestBlockedTaskProtectsDependencies(t *testing.T) {
 	}
 	active, unblock := make(chan struct{}), make(chan struct{})
 	defer close(unblock)
-	stuck := unit("writer", &testUnit{start: func(t plugin.Tasks) error {
+	key := plugin.Define[int]("data")
+	db := plugin.Fixed("db", plugin.Value(key, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed = append(closed, "db"); return nil }))
+	worker := &testUnit{start: func(t plugin.Tasks) error {
 		return t.Loop("job", func(w plugin.Work) error {
 			done, ok := w.Admit()
 			if !ok {
@@ -213,8 +215,9 @@ func TestBlockedTaskProtectsDependencies(t *testing.T) {
 			<-unblock
 			return nil
 		})
-	}}, "db")
-	r := build(t, Options{ShutdownTimeout: 200 * time.Millisecond}, resource("db"), resource("other"), stuck)
+	}}
+	stuck := plugin.Fixed("writer", plugin.Spec{Enabled: true, Requires: []plugin.Port{key.Port()}, After: []string{"other"}, New: func() plugin.Unit { return worker }})
+	r := build(t, Options{ShutdownTimeout: 200 * time.Millisecond}, db, resource("other"), stuck)
 	go func() { _ = r.Run(t.Context()) }()
 	wait(t, active)
 	r.RequestStop(nil)

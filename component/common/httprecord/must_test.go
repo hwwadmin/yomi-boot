@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
 )
@@ -21,21 +23,21 @@ func TestMustStartMemoryRecordConsumer(t *testing.T) {
 			}
 		}()
 		MustStartMemoryRecordConsumer(context.Background(), nil, MemoryRecordConsumerConfig{Workers: 1},
-			func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() })
+			func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() })
 	})
 
 	t.Run("成功启动并消费", func(t *testing.T) {
 		svc := NewMemoryHttpRecordService(8)
 		defer svc.Close()
 
-		collected := make(chan *HttpRecord, 4)
+		collected := make(chan *accesslog.Record, 4)
 		MustStartMemoryRecordConsumer(context.Background(), svc, MemoryRecordConsumerConfig{Workers: 1},
-			func(_ context.Context, record *HttpRecord) RecordHandleResult {
+			func(_ context.Context, record *accesslog.Record) accesslog.Result {
 				collected <- record
-				return HandleOK()
+				return accesslog.HandleOK()
 			})
 
-		svc.Handle(context.Background(), &HttpRecord{TraceParent: "mem-1", Method: "GET", Path: "/mem"})
+		svc.Handle(context.Background(), &accesslog.Record{TraceParent: "mem-1", Method: "GET", Path: "/mem"})
 		select {
 		case record := <-collected:
 			if record.TraceParent != "mem-1" {
@@ -57,7 +59,7 @@ func TestMustStartRedisStreamRecordConsumer(t *testing.T) {
 		}()
 		MustStartRedisStreamRecordConsumer(context.Background(), nil, RedisStreamConsumerID,
 			RedisStreamRecordConsumerConfig{Stream: "s", Group: "g", Consumer: "c"},
-			func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() })
+			func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() })
 	})
 
 	t.Run("成功启动并消费", func(t *testing.T) {
@@ -70,16 +72,16 @@ func TestMustStartRedisStreamRecordConsumer(t *testing.T) {
 		}
 		defer func() { _ = components.Close() }()
 
-		collected := make(chan *HttpRecord, 4)
+		collected := make(chan *accesslog.Record, 4)
 		MustStartRedisStreamRecordConsumer(context.Background(), components.Consumer, RedisStreamConsumerID,
 			RedisStreamRecordConsumerConfig{Stream: "httprecord.must", Group: "must-group", Consumer: "c1"},
-			func(_ context.Context, record *HttpRecord) RecordHandleResult {
+			func(_ context.Context, record *accesslog.Record) accesslog.Result {
 				collected <- record
-				return HandleOK()
+				return accesslog.HandleOK()
 			})
 
 		svc := NewRedisStreamHttpRecordService(components.Publisher, "httprecord.must")
-		svc.Handle(context.Background(), &HttpRecord{TraceParent: "rs-1", Method: "GET", Path: "/rs"})
+		svc.Handle(context.Background(), &accesslog.Record{TraceParent: "rs-1", Method: "GET", Path: "/rs"})
 
 		select {
 		case record := <-collected:

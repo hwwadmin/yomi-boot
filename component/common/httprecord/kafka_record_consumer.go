@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 
@@ -38,7 +40,7 @@ func StartKafkaRecordConsumer(
 	consumer yomikafka.ConsumerService,
 	id string,
 	cfg KafkaRecordConsumerConfig,
-	handler RecordHandler,
+	handler accesslog.Handler,
 ) error {
 	if consumer == nil {
 		return errors.New("kafka 消费者未初始化")
@@ -65,7 +67,7 @@ func StartKafkaRecordConsumer(
 }
 
 // KafkaHandler 复用消息解码和结果映射。
-func KafkaHandler(handler RecordHandler) yomikafka.ConsumeHandler {
+func KafkaHandler(handler accesslog.Handler) yomikafka.ConsumeHandler {
 	return func(ctx context.Context, msg yomikafka.Message) yomikafka.ConsumeResult {
 		var wire wireRecord
 		if err := json.Unmarshal(msg.Value, &wire); err != nil {
@@ -92,14 +94,14 @@ func KafkaHandler(handler RecordHandler) yomikafka.ConsumeHandler {
 	}
 }
 
-// mapRecordHandlerResultToKafka 将共用 RecordHandleResult 映射为 Kafka ConsumeResult
-func mapRecordHandlerResultToKafka(result RecordHandleResult) yomikafka.ConsumeResult {
+// mapRecordHandlerResultToKafka 将共用 accesslog.Result 映射为 Kafka ConsumeResult
+func mapRecordHandlerResultToKafka(result accesslog.Result) yomikafka.ConsumeResult {
 	switch result.Status {
-	case RecordHandleOK:
+	case accesslog.OK:
 		return yomikafka.AckOK()
-	case RecordHandleRetry:
+	case accesslog.Retry:
 		return yomikafka.Retry()
-	case RecordHandleDrop:
+	case accesslog.Drop:
 		return yomikafka.AckDrop()
 	default:
 		return yomikafka.AckDrop()

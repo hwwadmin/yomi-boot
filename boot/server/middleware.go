@@ -1,57 +1,45 @@
-// HTTP 中间件链装配。
-
 package server
 
 import (
-	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
-	"github.com/hwwadmin/yomi-boot/component/common/token"
-	"github.com/hwwadmin/yomi-boot/component/core/config"
-	"github.com/hwwadmin/yomi-boot/component/core/cors"
-	"github.com/hwwadmin/yomi-boot/component/core/handler"
-	"github.com/hwwadmin/yomi-boot/component/core/httpguard"
-	"github.com/hwwadmin/yomi-boot/component/core/logger/ginlog"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
-	"github.com/hwwadmin/yomi-boot/component/core/traceid/gintrace"
-	"github.com/hwwadmin/yomi-boot/plugin"
-	corsplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/cors"
-	httprecordplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/httprecord"
-	loggerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/logger"
-	routerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/router"
-	tokenplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/token"
-	"github.com/hwwadmin/yomi-boot/plugin/contract/auth"
-	"github.com/hwwadmin/yomi-boot/plugin/contract/base"
-	"github.com/hwwadmin/yomi-boot/plugin/contract/records"
+	"cmp"
+	"context"
+	"errors"
+	"slices"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/component/core/response"
+	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-func dependencies(c *config.Config) []plugin.Port {
-	deps := []plugin.Port{Routes.Port(), base.App.Port(), base.Masking.Port(), base.Log.Port()}
-	if config.MustSection[httprecordplugin.BootConfig](c, httprecordplugin.SectionKey).EnabledOrDefault() {
-		deps = append(deps, records.Service.Port())
-	}
-	if config.MustSection[tokenplugin.BootConfig](c, tokenplugin.SectionKey).EnabledOrDefault() {
-		deps = append(deps, auth.Token.Port())
-	}
-	return deps
+// Layer 是一个独立的 HTTP 中间件贡献。相同 Order 保持初始化顺序。
+type Layer struct {
+	Order   int
+	Handler gin.HandlerFunc
 }
 
-func middlewares(c *config.Config, s plugin.Scope, r Routing) []gin.HandlerFunc {
-	corsCfg := config.MustSection[corsplugin.BootConfig](c, corsplugin.SectionKey).ToConfig()
-	httpCfg := config.MustSection[routerplugin.BootConfig](c, routerplugin.SectionKey).ToConfig()
-	rec := config.MustSection[httprecordplugin.BootConfig](c, httprecordplugin.SectionKey).ToConfig()
-	tok := config.MustSection[tokenplugin.BootConfig](c, tokenplugin.SectionKey).ToConfig()
-	logCfg := config.MustSection[loggerplugin.BootConfig](c, loggerplugin.SectionKey).ToConfig()
-	chain := []gin.HandlerFunc{response.Middleware(r.Encoder), cors.Middleware(corsCfg), gintrace.Middleware()}
-	if rec.MiddlewareEnabled {
-		chain = append(chain, httprecord.Middleware(plugin.MustGet(s, records.Service), rec, plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking)))
+var Layers = plugin.DefineGroup[Layer]("http.middleware")
+
+// Middleware 只在 Init 期间读取依赖。拥有独立生命周期的实现也可以直接发布 Layers。
+func Middleware(order int, needs []plugin.Port, build func(plugin.Scope) gin.HandlerFunc) plugin.Spec {
+	return plugin.Spec{Enabled: true, Requires: needs, Provides: []plugin.Port{Layers.Port()}, New: func() plugin.Unit {
+		return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
+			return plugin.Contribute(s, Layers, Layer{Order: order, Handler: build(s)})
+		}}
+	}}
+}
+
+func middlewares(s plugin.Scope, r Routing) ([]gin.HandlerFunc, error) {
+	layers, err := plugin.Collect(s, Layers)
+	if err != nil {
+		return nil, err
 	}
-	chain = append(chain, ginlog.Middleware(logCfg.Access), handler.Recovery(), httpguard.Middleware(httpCfg))
-	if tok.MiddlewareEnabled {
-		if r.AnonymousPaths != nil {
-			tok.SkipValidatePaths = r.AnonymousPaths
+	slices.SortStableFunc(layers, func(a, b Layer) int { return cmp.Compare(a.Order, b.Order) })
+	chain := []gin.HandlerFunc{response.Middleware(r.Encoder)}
+	for _, layer := range layers {
+		if layer.Handler == nil {
+			return nil, errors.New("http: nil middleware")
 		}
-		chain = append(chain, token.Middleware(plugin.MustGet(s, auth.Token), tok))
+		chain = append(chain, layer.Handler)
 	}
-	return append(chain, r.Middlewares...)
+	return append(chain, r.Middlewares...), nil
 }

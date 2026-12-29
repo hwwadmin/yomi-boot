@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
 )
@@ -25,7 +27,7 @@ func TestRedisStreamHttpRecordService_Handle(t *testing.T) {
 
 	const stream = "httprecord.test"
 	svc := NewRedisStreamHttpRecordService(components.Publisher, stream)
-	svc.Handle(context.Background(), &HttpRecord{
+	svc.Handle(context.Background(), &accesslog.Record{
 		TraceParent: "t-1",
 		Method:      "GET",
 		Path:        "/ping",
@@ -73,7 +75,7 @@ func TestRecordConsumerStartsAtOldestUnlessExplicitlyLatest(t *testing.T) {
 	} {
 		send := func(path string) {
 			t.Helper()
-			_, err := components.Publisher.AddJSON(ctx, tc.stream, toWireRecord(&HttpRecord{Method: "GET", Path: path}))
+			_, err := components.Publisher.AddJSON(ctx, tc.stream, toWireRecord(&accesslog.Record{Method: "GET", Path: path}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -82,9 +84,9 @@ func TestRecordConsumerStartsAtOldestUnlessExplicitlyLatest(t *testing.T) {
 		got := make(chan string, 2)
 		err := StartRedisStreamRecordConsumer(ctx, components.Consumer, tc.stream, RedisStreamRecordConsumerConfig{
 			Stream: tc.stream, Group: "records", Consumer: "worker", Start: tc.start,
-		}, func(_ context.Context, r *HttpRecord) RecordHandleResult {
+		}, func(_ context.Context, r *accesslog.Record) accesslog.Result {
 			got <- r.Path
-			return HandleOK()
+			return accesslog.HandleOK()
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -126,16 +128,16 @@ func TestStartRedisStreamRecordConsumer(t *testing.T) {
 		Stream:   stream,
 		Group:    "httprecord-test",
 		Consumer: "c1",
-	}, func(_ context.Context, record *HttpRecord) RecordHandleResult {
+	}, func(_ context.Context, record *accesslog.Record) accesslog.Result {
 		got <- record.TraceParent
-		return HandleOK()
+		return accesslog.HandleOK()
 	})
 	if err != nil {
 		t.Fatalf("StartRedisStreamRecordConsumer: %v", err)
 	}
 
 	svc := NewRedisStreamHttpRecordService(components.Publisher, stream)
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "consume-1", Method: "POST", Path: "/api"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "consume-1", Method: "POST", Path: "/api"})
 
 	select {
 	case traceID := <-got:
@@ -147,18 +149,18 @@ func TestStartRedisStreamRecordConsumer(t *testing.T) {
 	}
 }
 
-// TestMapRecordHandlerResultToRedisStream 验证 RecordHandleResult 到 Redis Stream HandleResult 的映射
+// TestMapRecordHandlerResultToRedisStream 验证 accesslog.Result 到 Redis Stream HandleResult 的映射
 func TestMapRecordHandlerResultToRedisStream(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
 		name string
-		in   RecordHandleResult
+		in   accesslog.Result
 		want redisstream.HandleResult
 	}{
-		{name: "ok", in: HandleOK(), want: redisstream.HandleAck},
-		{name: "retry", in: HandleRetry(), want: redisstream.HandleRetry},
-		{name: "drop", in: HandleDrop(), want: redisstream.HandleDead},
+		{name: "ok", in: accesslog.HandleOK(), want: redisstream.HandleAck},
+		{name: "retry", in: accesslog.HandleRetry(), want: redisstream.HandleRetry},
+		{name: "drop", in: accesslog.HandleDrop(), want: redisstream.HandleDead},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -208,7 +210,7 @@ func TestRedisStreamRecordHandleBudget(t *testing.T) {
 	svc := NewRedisStreamHttpRecordService(blockingStreamPublisher{}, "s")
 
 	start := time.Now()
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "budget", Method: "GET", Path: "/x"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "budget", Method: "GET", Path: "/x"})
 	elapsed := time.Since(start)
 
 	if elapsed < recordPublishBudget/2 {
@@ -220,14 +222,14 @@ func TestRedisStreamRecordHandleBudget(t *testing.T) {
 }
 
 func TestMapRecordHandlerResultToRedisStream_UnknownStatus(t *testing.T) {
-	unknown := RecordHandleResult{Status: RecordHandleStatus(99)}
+	unknown := accesslog.Result{Status: accesslog.Status(99)}
 	if got := mapRecordHandlerResultToRedisStream(unknown); got != redisstream.HandleDead {
 		t.Fatalf("未知状态应记 Redis Stream 死信: %v", got)
 	}
 }
 
 func TestStartRedisStreamRecordConsumer_RejectsBadArgs(t *testing.T) {
-	handler := func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() }
+	handler := func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() }
 	consumer := nopRedisConsumer{}
 	valid := RedisStreamRecordConsumerConfig{Stream: "s", Group: "g", Consumer: "c"}
 

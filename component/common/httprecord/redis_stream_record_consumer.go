@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
@@ -41,7 +43,7 @@ func StartRedisStreamRecordConsumer(
 	consumer redisstream.ConsumerService,
 	id string,
 	cfg RedisStreamRecordConsumerConfig,
-	handler RecordHandler,
+	handler accesslog.Handler,
 ) error {
 	if consumer == nil {
 		return errors.New("redis stream 消费者未初始化")
@@ -72,7 +74,7 @@ func StartRedisStreamRecordConsumer(
 }
 
 // RedisStreamHandler 复用消息解码和结果映射。
-func RedisStreamHandler(handler RecordHandler) redisstream.Handler {
+func RedisStreamHandler(handler accesslog.Handler) redisstream.Handler {
 	return func(ctx context.Context, entry redisstream.Entry) redisstream.HandleResult {
 		payload := entry.Payload()
 		if len(payload) == 0 {
@@ -106,14 +108,14 @@ func RedisStreamHandler(handler RecordHandler) redisstream.Handler {
 	}
 }
 
-// mapRecordHandlerResultToRedisStream 将共用 RecordHandleResult 映射为 Redis Stream HandleResult
-func mapRecordHandlerResultToRedisStream(result RecordHandleResult) redisstream.HandleResult {
+// mapRecordHandlerResultToRedisStream 将共用 accesslog.Result 映射为 Redis Stream HandleResult
+func mapRecordHandlerResultToRedisStream(result accesslog.Result) redisstream.HandleResult {
 	switch result.Status {
-	case RecordHandleOK:
+	case accesslog.OK:
 		return redisstream.HandleAck
-	case RecordHandleRetry:
+	case accesslog.Retry:
 		return redisstream.HandleRetry
-	case RecordHandleDrop:
+	case accesslog.Drop:
 		return redisstream.HandleDead
 	default:
 		return redisstream.HandleDead

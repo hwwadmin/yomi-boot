@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/gin-gonic/gin"
 
 	"github.com/hwwadmin/yomi-boot/component/common/token"
@@ -32,15 +34,15 @@ func (stubApp) Env() string { return "test" }
 // Version 返回测试版本
 func (stubApp) Version() string { return "v1" }
 
-// recorderService 收集访问记录的 HttpRecordService 桩
+// recorderService 收集访问记录的 accesslog.Service 桩
 type recorderService struct {
 	mu            sync.Mutex
-	records       []*HttpRecord
+	records       []*accesslog.Record
 	panicOnHandle bool
 }
 
 // Handle 收集记录，可按配置触发 panic
-func (s *recorderService) Handle(_ context.Context, record *HttpRecord) {
+func (s *recorderService) Handle(_ context.Context, record *accesslog.Record) {
 	if s.panicOnHandle {
 		panic("svc boom")
 	}
@@ -50,14 +52,14 @@ func (s *recorderService) Handle(_ context.Context, record *HttpRecord) {
 }
 
 // snapshot 返回已收集记录的副本
-func (s *recorderService) snapshot() []*HttpRecord {
+func (s *recorderService) snapshot() []*accesslog.Record {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]*HttpRecord(nil), s.records...)
+	return append([]*accesslog.Record(nil), s.records...)
 }
 
 // waitForRecords 轮询等待收集到 n 条记录
-func waitForRecords(t *testing.T, s *recorderService, n int) []*HttpRecord {
+func waitForRecords(t *testing.T, s *recorderService, n int) []*accesslog.Record {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -83,7 +85,7 @@ func newTestMaskService(t *testing.T) *masking.Service {
 }
 
 // newTestEngine 构建带记录中间件的 gin 引擎与收集服务；mask 为注入的脱敏服务，nil 表示不脱敏
-func newTestEngine(t *testing.T, cfg Config, svc HttpRecordService, mask *masking.Service) *gin.Engine {
+func newTestEngine(t *testing.T, cfg Config, svc accesslog.Service, mask *masking.Service) *gin.Engine {
 	t.Helper()
 	engine := gin.New()
 	engine.Use(Middleware(svc, cfg, stubApp{}, mask))

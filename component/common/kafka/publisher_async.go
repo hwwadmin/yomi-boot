@@ -95,10 +95,10 @@ func (p *asyncPublisher) PublishJSONAsync(ctx context.Context, topic string, key
 	})
 }
 
-func (p *asyncPublisher) Drain() error { return p.queue.Drain() }
+func (p *asyncPublisher) Drain(ctx context.Context) error { return p.queue.Drain(ctx) }
 
 func (p *asyncPublisher) Close() error {
-	err := p.Drain()
+	err := p.queue.Close()
 	if p.sync != nil {
 		return errors.Join(err, p.sync.Close())
 	}

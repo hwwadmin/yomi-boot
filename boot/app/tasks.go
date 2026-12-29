@@ -71,7 +71,7 @@ func (r *Runtime) runTask(n *node, name string, fn func(plugin.Work) error, wait
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.stopAt.IsZero() || (err != nil && !errors.Is(err, context.Canceled)) {
+	if r.stopAt.IsZero() || (err != nil && !onlyCanceled(err)) {
 		if err == nil {
 			err = errors.New("unexpected return")
 		}
@@ -106,3 +106,5 @@ func (r *Runtime) admit(n *node) (func(), bool) {
 func (g *tasks) Ready() <-chan struct{} { return g.r.open }
 
 func (g *tasks) Active() context.Context { return g.n.active }
+
+func (g *tasks) Intake() context.Context { return g.n.intake }

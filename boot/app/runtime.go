@@ -16,6 +16,8 @@ type State string
 
 // PhaseResult 只保留有限的阶段结果。原始错误仅通过事件和终态返回。
 type PhaseResult struct {
+	StartedAt       time.Time
+	ErrorCode       string
 	PluginID, Phase string
 	Duration        time.Duration
 	Failed          bool
@@ -46,7 +48,13 @@ type Event struct {
 // ComponentStats 是当前应用的组件观测值。
 type ComponentStats = telemetry.Snapshot
 
+// Blocker 给出阻塞源和从它到被保护资源的依赖路径。
+type Blocker struct {
+	PluginID, Phase, Reason string
+	Chain                   []string
+}
 type Snapshot struct {
+	Blockers      []Blocker
 	Components    ComponentStats
 	Ready         bool
 	History       []PhaseResult
@@ -65,6 +73,7 @@ type Runtime struct {
 	opts           Options
 	graph          graph
 	nodes          []*node
+	byEntry        map[*entry]*node
 	intake, active context.Context
 	pause, cancel  context.CancelFunc
 	open, done     chan struct{}
@@ -82,7 +91,7 @@ type Runtime struct {
 type node struct {
 	*entry
 	unit                  plugin.Unit
-	ancestors             []*node
+	binders               []plugin.ContextBinder
 	intake, active        context.Context
 	entered, startEntered bool
 	pending               <-chan error
@@ -92,7 +101,7 @@ type node struct {
 	idle     chan struct{}
 	tasks    int
 	joined   chan struct{}
-	busy     bool
+	blockers []Blocker
 }
 
 func newRuntime(o Options, g graph) *Runtime {
@@ -100,23 +109,18 @@ func newRuntime(o Options, g graph) *Runtime {
 	base := r.meter.Bind(context.Background())
 	r.intake, r.pause = context.WithCancel(base)
 	r.active, r.cancel = context.WithCancel(base)
+	r.byEntry = make(map[*entry]*node)
 	for _, e := range g.order {
 		n := &node{entry: e}
-		for _, ancestor := range r.nodes {
-			if e.ancestors[ancestor.entry] {
-				n.ancestors = append(n.ancestors, ancestor)
-			}
-		}
+		r.byEntry[e] = n
 		r.nodes = append(r.nodes, n)
 	}
 	return r
 }
 
 func (n *node) bind(ctx context.Context) context.Context {
-	for _, dep := range n.ancestors {
-		if provider, ok := dep.unit.(plugin.ContextBinder); ok {
-			ctx = provider.BindContext(ctx)
-		}
+	for _, b := range n.binders {
+		ctx = b.BindContext(ctx)
 	}
 	return ctx
 }
@@ -140,7 +144,11 @@ func (r *Runtime) Snapshot() Snapshot {
 		s.Inflight[n.id] = n.inflight
 		s.Tasks[n.id] = n.tasks
 		s.Phases[n.id] = n.phase
-		if n.busy {
+		if len(n.blockers) > 0 {
+			for _, b := range n.blockers {
+				b.Chain = slices.Clone(b.Chain)
+				s.Blockers = append(s.Blockers, b)
+			}
 			s.Busy = append(s.Busy, n.id)
 		}
 	}
@@ -217,7 +225,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	err := r.start(start)
 	cancel()
 	if err != nil {
-		if errors.Is(err, context.Canceled) && (ctx.Err() != nil || r.intake.Err() != nil) {
+		if onlyCanceled(err) && (ctx.Err() != nil || r.intake.Err() != nil) {
 			err = nil
 		}
 		r.RequestStop(err)
@@ -239,6 +247,11 @@ func (r *Runtime) observe() {
 func (r *Runtime) start(ctx context.Context) error {
 	values := make(map[plugin.Port]any)
 	for _, n := range r.nodes {
+		for _, key := range n.bindings {
+			if b, ok := values[key].(plugin.ContextBinder); ok {
+				n.binders = append(n.binders, b)
+			}
+		}
 		s := &scope{spec: n.spec, inputs: values, outputs: make(map[plugin.Port]any)}
 		err := r.call(ctx, n, "init", func() error {
 			n.intake, n.active = n.bind(r.intake), n.bind(r.active)
@@ -324,7 +337,7 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 			}
 			err = &LifecycleError{code, phase, n.id, err}
 		}
-		r.record(n, phase, time.Since(t), err)
+		r.record(n, phase, t, err)
 	}()
 	if err = ctx.Err(); err != nil {
 		return err
@@ -340,14 +353,16 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 	}
 }
 
-func (r *Runtime) record(n *node, phase string, duration time.Duration, err error) {
+func (r *Runtime) record(n *node, phase string, started time.Time, err error) {
+	duration := time.Since(started)
+	code := errorCode(err)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n.phase = phase + ".done"
 	if err != nil {
 		n.phase = phase + ".failed"
 	}
-	r.history = append(r.history, PhaseResult{PluginID: n.id, Phase: phase, Duration: duration, Failed: err != nil})
+	r.history = append(r.history, PhaseResult{StartedAt: started, ErrorCode: code, PluginID: n.id, Phase: phase, Duration: duration, Failed: err != nil})
 	if r.events != nil {
 		event := Event{PluginID: n.id, Phase: phase, State: r.state, Inflight: n.inflight, Tasks: n.tasks, Duration: duration, Err: err}
 		select {

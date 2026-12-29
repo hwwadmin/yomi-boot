@@ -20,43 +20,65 @@ Stream 示例默认连接 `127.0.0.1:6379` 的 0 号数据库，可用 `YOMI_RED
 ## 选择和替换插件
 
 - 精简应用从 [app.New](boot/app/builder.go) 开始。用 `Section` 登记配置段工厂，`Use` 添加定义，`Replace` 按相同 ID 替换，`Remove` 移除。不要引入不需要的插件包。
-- [boot.New](boot/boot.go) 预装 [17 个基础设施定义](plugin/builtin/plugins.go)、配置段、Gin 引擎和 HTTP 监听。业务用 `server.Wire` 声明依赖，返回路由、中间件和匿名路径，再调用 `boot.Serve(b)`。无需定制清单时可用 `boot.Run(defs...)`。
+- [boot.New](boot/boot.go) 预装 [17 个基础设施定义](plugin/builtin/plugins.go)、配置段、[独立的中间件定义](boot/middleware.go)、Gin 引擎和 HTTP 监听。业务用 `server.Wire` 声明依赖，返回路由、中间件和匿名路径，再调用 `boot.Serve(b)`。无需定制清单时可用 `boot.Run(defs...)`。
 - `app.Options.ConfigPath` 指定配置文件。注册了配置段且未指定路径时读取 `config/<YOMI_CONFIG>.yml`，环境名默认 `dev`。精简应用没有配置段和路径时不读文件。未知根段和结构体内的未知字段均报错。环境变量按标量展开，字符串列表可以用 YAML 数组，或使用逗号分隔的环境变量值。
 - 插件和配置分开管理。Kafka 发布、消费共用一段配置。用 `Remove` 移除插件后，`Build` 会拒绝仍显式启用该插件的配置。配置段可由其他插件继续使用，完全不用时调用 `RemoveSection` 并删除对应 YAML。内置 DB 与事务均受 `db.enabled` 控制。自带连接池时可分别替换 `db` 和 `tx`，用 [dbplugin.LocalTx](plugin/builtin/db/tx_plugin.go) 从借入的根句柄构造执行器。
-- `Build(ctx)` 冻结清单，按配置决定启用项，检查缺失、冲突、类型和循环依赖，生成稳定顺序。此时不创建实例、不连接外部服务。`r.Plan()` 返回独立快照，列出能力提供者、依赖类型、入口类型、跳过原因、降级实现、逆序关闭清单和各阶段预算。修改配置后构建新的 Builder。
+- `Build(ctx)` 冻结清单，按配置决定启用项，检查缺失、冲突、类型和循环依赖，生成稳定顺序。此时不创建实例、不连接外部服务。`r.Plan()` 返回独立快照，列出单提供者、分组贡献者、条件约束、依赖类型、入口类型、跳过原因、降级实现和各阶段预算。`CloseOrder` 给出满足依赖关系的一种关闭顺序。修改配置后构建新的 Builder。
+- `plugin.Fixed` 不复制配置。`plugin.Configured` 和声明 `Definition.Section` 的定义只能访问该段的独立副本。跨段决策使用无 `Section` 的 `Definition.Decide`，获得整个配置的独立副本。验证器和决策函数的 panic 会转为 `app.ErrConfig`。
 
-[能力契约](plugin/contract) 使用名称和 Go 类型共同标识。`Requires` 声明必需项，`Optional` 允许提供者缺席，有提供者时仍按依赖排序。`After` 只约束顺序，不授予读取权限。每个 `Init` 只可读取已声明的能力，输出全部有效后才一起发布。不要将 `Scope` 保存到业务对象。简单的单输出资源可用 [plugin.Value](plugin/resource.go)，借用资源的 `closeFn` 传 `nil`。
+[能力契约](plugin/contract) 使用名称和 Go 类型共同标识。`Requires` 声明必需项，`Optional` 允许提供者缺席，有提供者时仍按依赖排序。`After` 只约束顺序，不授予读取权限，不传递上下文，也不扩大资源占用范围。`Constraint{IfPresent: a, Require: b}` 表示发布 `a` 的插件必须同时发布 `b`，`b` 要列入 `Requires` 或 `Optional`。每个 `Init` 只可读取已声明的能力，输出全部有效后才一起发布。不要将 `Scope` 保存到业务对象。简单的单输出资源可用 [plugin.Value](plugin/resource.go)，借用资源的 `closeFn` 传 `nil`。
 
 | 应用选择 | 依赖与行为 |
 | --- | --- |
-| Token、限流 | Token 依赖 Redis 服务和锁。普通限流可取 `auth.Limit`，强制要求实际限流时取 `auth.Enforced` |
-| Event | Outbox 需要 `broker.Confirmed`，Kafka 无确认模式无法满足。单独启用 Inbox 时发布者可选 |
-| HTTP 记录 | 内存模式要求 `records.Handler`。Kafka 和 Stream 在只发布时无需处理器，开启本地消费后需对应订阅能力 |
+| Token、限流 | `tokens.Service` 依赖 Redis 服务和锁。普通限流可取 `ratelimit.Limit`，强制要求实际限流时取 `ratelimit.Enforced` |
+| Event | Outbox 需要 `broker.Confirmed`，Kafka 无确认模式无法满足。`event.inbox_replay` 默认 `auto`，无发布者时仅保存死信，存在发布者时要求支持确认。`required` 强制要求确认能力，`off` 只关闭 Inbox 重投，Outbox 仍须确认 |
+| HTTP 记录 | 生产与消费契约定义在 [accesslog](component/core/accesslog/record.go)。内存模式要求 `records.Handler`。Kafka 和 Stream 在只发布时无需处理器，开启本地消费后需对应订阅能力 |
 | 事务 | [tx.Require](component/common/db/tx/context.go) 要求相同根句柄绑定的实际事务。必须原子提交的写入使用它，普通查询可用 `tx.Exec` |
+
+## 组合 HTTP 中间件
+
+`plugin.DefineGroup[T]` 允许多个插件各发布一个同类型的值。`plugin.Contribute` 在 Init 时提交贡献，消费者用 `plugin.Collect` 按初始化顺序取得独立切片。普通 `plugin.Define` 仍要求提供者唯一。
+
+[server.Engine](boot/server/server.go) 必需路由和 HTTP 配置，可选依赖 `server.Layers`。标准预设先绑定响应编码器，再按 Order 升序执行各层，同序保持初始化顺序，最后执行 `Routing.Middlewares`。内置层依次为 `http.cors` 100、`http.trace` 200、`http.record` 300、`http.access` 400、`http.recovery` 500、`http.guard` 600、`http.token` 700。下面的插件在链路标识之后执行。
+
+```go
+layer := server.Middleware(250, nil, func(plugin.Scope) gin.HandlerFunc {
+    return func(c *gin.Context) {
+        c.Header("X-Service", "orders")
+        c.Next()
+    }
+})
+if err := b.Use(plugin.Fixed("orders.header", layer)); err != nil {
+    return err
+}
+```
+
+移除 Token 时调用 `Remove("token")` 和 `RemoveSection("token")`，移除记录服务使用 `Remove("httprecord")` 和 `RemoveSection("http_record")`。删除对应 YAML 后，关联中间件会跳过。单独移除 `cors` 段也会跳过 CORS。保留且显式启用的配置仍会触发一致性校验。
 
 ## 实例隔离
 
 标准预设为每个应用创建独立的日志、时区、脱敏服务和响应编码器。并存的应用应使用不同的监听地址和日志目录。应用时区通过 `base.Location` 获取，框架不修改 `time.Local`。
 
 - 在 `server.Wire` 返回值中设置 `server.Routing.Encoder`。独立 Gin 引擎可使用 `response.Middleware(enc)`。响应和访问记录均通过 `response.For(c)` 取得请求的编码器，默认使用 `response.DefaultEncoder{}`。
-- 用 `logger.Info(ctx, ...)` 等带上下文的方法写日志。运行时按依赖顺序调用上游的 `plugin.ContextBinder`，标准 HTTP 请求和声明日志依赖的任务继承实例上下文。自定义任务需要实例日志时声明 `base.Log.Port()`。`WithoutCtx` 系列使用独立组件的进程默认日志。
+- 用 `logger.Info(ctx, ...)` 等带上下文的方法写日志。绑定器通过 `plugin.Key[plugin.ContextBinder]` 发布。`Definition.Context` 声明可选绑定，按 ID 替换插件时保留。运行时沿资源依赖传递绑定，同一能力只绑定一次。标准 HTTP 请求和声明日志依赖的任务继承实例上下文。自定义任务需要实例日志时声明 `base.Log.Port()`。`WithoutCtx` 系列使用独立组件的进程默认日志。
 - Gin 适配在 [ginlog](component/core/logger/ginlog) 和 [gintrace](component/core/traceid/gintrace) 中。Worker 可直接使用 `logger`、`traceid` 和按需选择的基础设施插件。
 
 ## 生命周期
 
 1. `Run(ctx)` 按依赖顺序依次完成所有 `Init`、`Start`、`Check`。`Init` 失败的实例也会进入清理。`Start` 中同步验证监听端口，通过 `Tasks.Serve` 登记常驻服务，通过 `Tasks.Loop` 登记就绪后才会执行的循环。
-2. 所有检查成功后统一放行。自建消费者可等候 `Tasks.Ready()`，同时监听 `Tasks.Active().Done()` 以响应启动失败。HTTP 在放行前返回 503。每次业务处理前调用 `Work.Admit()`，失败时停止领取，成功时在处理、提交或确认完成后调用返回的 `done`。需长期保留的任务不能绑定短期启动上下文。
-3. 父上下文取消、`RequestStop` 或常驻任务异常退出都会关闭准入并取消 `Work.Intake`。逆序等待在途工作并执行 `Drain`，之后取消 `Work.Active`，逆序执行 `Stop`、等待任务退出，最后逆序 `Close`。HTTP 升级连接与自建子协程需由所属插件登记并等待退出。
+2. 所有检查成功后统一放行。Kafka 与 Redis Stream 在 `Start` 中向共享管理器预留订阅 ID，重名会中止启动并回收预留项。自建消费者可在 `Tasks.Serve` 中用 `task.WaitReady(w.Intake, tasks.Ready())` 等待放行，启动回滚时也须释放已预留资源。HTTP 在放行前返回 503。每次业务处理前调用 `Work.Admit()`，失败时停止领取，成功时在处理、提交或确认完成后调用返回的 `done`。需长期保留的任务不能绑定短期启动上下文。
+3. 父上下文取消、`RequestStop` 或常驻任务异常退出都会关闭准入并取消 `Work.Intake`。等待在途工作并执行 `Drain`，之后取消 `Work.Active`，执行 `Stop`、等待任务退出，最后执行 `Close`。每一阶段先处理下游，再处理上游，无关分支并行清理。HTTP 升级连接与自建子协程需由所属插件登记并等待退出。
 4. 默认启动限时 30 秒，停机共 20 秒，`StopReserve` 和 `CloseReserve` 默认各预留总预算的四分之一。`Wait(ctx)` 可重复等待，取消等待不会打断清理。失败时用 `errors.Is/As` 读取 [错误分类和节点](boot/app/errors.go)，`r.Snapshot()` 可查阶段、任务数、在途数和占用链。观察回调走有界队列，繁忙时可能丢弃事件。
-5. 超时后仍无法确认退出的实例及其传递依赖会保留，返回 `app.ErrBusy`。宿主应报告故障并退出。不能强制结束忽略取消的 Go 协程。
+5. 进入停机后，只有所有分支都为 `context.Canceled` 的任务退出错误会被忽略。与取消合并的提交失败仍会使 `Run` 返回错误。确认已退出但冲刷失败时，`Stop` 和 `Close` 应返回普通错误，清理会继续。
+6. 无法确认退出时返回 `plugin.ErrBusy`。Stop 或 Close 遇到显式占用、取消、超时或 panic 时保留对应实例和资源依赖，`Run` 返回 `app.ErrBusy`。宿主应报告故障并退出。不能强制结束忽略取消的 Go 协程。
 
-Kafka 和 Redis Stream 通过 `Sender` 提供发送能力，发布插件独占排空和关闭权限。异步入队成功只表示接受任务。`Drain` 拒绝新异步任务，等待已入队发送结束。`Close` 再关闭同步发布端。独立创建 Stream 组件时使用 `redisstream.NewComponents(ctx, cfg, client)`，调用方负责关闭组件和借出的 Redis 客户端。
+Kafka 和 Redis Stream 通过 `Sender` 提供发送能力，发布插件独占排空和关闭权限。异步入队成功只表示接受任务。`Drain(ctx)` 拒绝新异步任务，等待已入队发送结束。发布队列与 Outbox 发送池使用应用传入的排空截止时间。到期时取消任务并上报超时，等待实际退出后才允许释放依赖。`Close` 再关闭同步发布端。独立创建 Stream 组件时使用 `redisstream.NewComponents(ctx, cfg, client)`，调用方负责关闭组件和借出的 Redis 客户端。
 
 Outbox 采用至少一次投递。发送确认后若回写重试依然失败，任务返回错误，保留本轮认领供超时恢复。补发时可能出现重复消息，消费者需要按事件 ID 去重。Inbox 将去重记录与业务写入放在同一事务中。
 
 ## 诊断与指标
 
-`app.Options.Observer` 可接收阶段、状态、耗时和错误。`r.Snapshot()` 提供就绪状态、阶段历史、在途数、任务数、未退出的依赖链、观察事件丢弃数和组件统计。观察者不应永久阻塞。
+`app.Options.Observer` 可接收阶段、状态、耗时和错误。`r.Snapshot()` 提供就绪状态、阶段历史、在途数、任务数、未退出的依赖链、观察事件丢弃数和组件统计。`History` 记录钩子的开始时间、耗时及错误分类，`Blockers` 记录阻塞源、阶段、原因和资源路径。通过 `errors.AsType[*app.PanicError](err)` 可读取 panic 栈。观察者不应永久阻塞。
 
 通过 `metrics.WritePrometheus(w, r.Snapshot())` [导出单个应用的 Prometheus 文本](boot/metrics/prometheus.go)。接入方自行选择运维监听和访问控制。指标不包含消息 ID、原始错误或连接配置。
 

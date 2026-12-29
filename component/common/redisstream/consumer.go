@@ -781,11 +781,11 @@ func (m *ConsumerManager) register(parentCtx context.Context, id string) (*consu
 }
 
 type Subscriptions interface {
-	Subscribe(context.Context, task.Loops, string, GroupConfig, Handler) error
+	Subscribe(context.Context, task.Gate, string, GroupConfig, Handler) error
 }
 
-// Subscribe 准备消费组后登记任务。退出凭据包括最后一批确认。
-func (m *ConsumerManager) Subscribe(ctx context.Context, g task.Loops, id string, cfg GroupConfig, handler Handler) error {
+// Subscribe 先预留 ID，再准备消费组，应用就绪后才读取消息。退出凭据包括最后一批确认。
+func (m *ConsumerManager) Subscribe(ctx context.Context, g task.Gate, id string, cfg GroupConfig, handler Handler) error {
 	if handler == nil || strings.TrimSpace(id) == "" {
 		return errors.New("redisstream: 缺少订阅标识或处理器")
 	}
@@ -793,18 +793,30 @@ func (m *ConsumerManager) Subscribe(ctx context.Context, g task.Loops, id string
 	if err != nil {
 		return err
 	}
-	c := &consumer{client: m.client, runtime: m.runtime, cfg: resolved}
-	if err = c.ensureGroup(ctx, resolved.start); err != nil {
+
+	entry, err := m.register(g.Intake(), id)
+	if err != nil {
 		return err
 	}
-	return g.Loop(id, func(w task.Work) error {
-		entry, err := m.register(w.Intake, id)
-		if err != nil {
+	release := func() {
+		entry.cancel()
+		m.finish(id, entry)
+	}
+	c := &consumer{client: m.client, runtime: m.runtime, cfg: resolved}
+	if err = c.ensureGroup(ctx, resolved.start); err != nil {
+		release()
+		return err
+	}
+	err = g.Serve(id, func(w task.Work) error {
+		defer release()
+		if err := task.WaitReady(entry.ctx, g.Ready()); err != nil {
 			return err
 		}
-		defer m.finish(id, entry)
-		defer entry.cancel()
 		c.work = &w
 		return c.run(entry.ctx, handler)
 	})
+	if err != nil {
+		release()
+	}
+	return err
 }

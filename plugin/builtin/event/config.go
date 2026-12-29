@@ -11,13 +11,14 @@ const SectionKey = "event"
 
 // BootConfig 表示 event 配置段的 YAML 绑定
 type BootConfig struct {
-	OutboxEnabled       *bool  `mapstructure:"outbox_enabled"`        // OutboxEnabled 是否启用发布侧（写 Outbox + 发件箱后台投递），未配置默认 false
-	InboxEnabled        *bool  `mapstructure:"inbox_enabled"`         // InboxEnabled 是否启用消费侧（Receiver/Inbox），未配置默认 false
-	ServiceName         string `mapstructure:"service_name"`          // ServiceName 是归属业务系统名称，未配置时使用 app.name
-	FetchFrequencyMS    int    `mapstructure:"fetch_frequency_ms"`    // FetchFrequencyMS 是发件箱抓取频率（毫秒）
-	FetchSize           int    `mapstructure:"fetch_size"`            // FetchSize 是单次抓取待发件箱事件数量
-	SentThreadCount     int    `mapstructure:"sent_thread_count"`     // SentThreadCount 是发件箱 Kafka 发送工作池并发数
-	FetchTimeoutMinutes int    `mapstructure:"fetch_timeout_minutes"` // FetchTimeoutMinutes 是发件箱事件停留在 FETCHED 状态的最长分钟数；超过后重置为 PENDING 重新投递，未配置或 <=0 时默认 5 分钟
+	InboxReplay         event.ReplayPolicy `mapstructure:"inbox_replay"`
+	OutboxEnabled       *bool              `mapstructure:"outbox_enabled"`        // OutboxEnabled 是否启用发布侧（写 Outbox + 发件箱后台投递），未配置默认 false
+	InboxEnabled        *bool              `mapstructure:"inbox_enabled"`         // InboxEnabled 是否启用消费侧（Receiver/Inbox），未配置默认 false
+	ServiceName         string             `mapstructure:"service_name"`          // ServiceName 是归属业务系统名称，未配置时使用 app.name
+	FetchFrequencyMS    int                `mapstructure:"fetch_frequency_ms"`    // FetchFrequencyMS 是发件箱抓取频率（毫秒）
+	FetchSize           int                `mapstructure:"fetch_size"`            // FetchSize 是单次抓取待发件箱事件数量
+	SentThreadCount     int                `mapstructure:"sent_thread_count"`     // SentThreadCount 是发件箱 Kafka 发送工作池并发数
+	FetchTimeoutMinutes int                `mapstructure:"fetch_timeout_minutes"` // FetchTimeoutMinutes 是发件箱事件停留在 FETCHED 状态的最长分钟数；超过后重置为 PENDING 重新投递，未配置或 <=0 时默认 5 分钟
 
 	// outbox DLQ
 	OutboxDlqFrequencyMS int  `mapstructure:"outbox_dlq_frequency_ms"` // OutboxDlqFrequencyMS 是发件箱死信队列重试轮询频率（毫秒）
@@ -62,6 +63,7 @@ func (c BootConfig) AnyEnabledOrDefault() bool {
 // ToConfig 转换为运行时配置
 func (c BootConfig) ToConfig() event.Config {
 	return event.Config{
+		InboxReplay:              c.InboxReplay,
 		OutboxEnabled:            c.OutboxEnabledOrDefault(),
 		InboxEnabled:             c.InboxEnabledOrDefault(),
 		ServiceName:              c.ServiceName,
@@ -90,9 +92,6 @@ func (c BootConfig) ToConfig() event.Config {
 
 // Validate 校验 event 配置段语义（发布侧或消费侧启用时校验）
 func (c BootConfig) Validate() error {
-	if !c.AnyEnabledOrDefault() {
-		return nil
-	}
 	if err := c.ToConfig().Validate(); err != nil {
 		return errors.Wrap(err, "%s", SectionKey)
 	}

@@ -7,6 +7,8 @@ import (
 	"context"
 	"sync"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
@@ -24,7 +26,7 @@ func StartMemoryRecordConsumer(
 	parentCtx context.Context,
 	svc *MemoryHttpRecordService,
 	cfg MemoryRecordConsumerConfig,
-	handler RecordHandler,
+	handler accesslog.Handler,
 ) error {
 	if svc == nil {
 		return errors.New("HTTP 访问记录内存服务未初始化")
@@ -93,7 +95,7 @@ func runMemoryRecordWorker(
 	ctx context.Context,
 	svc *MemoryHttpRecordService,
 	workerIndex int,
-	handler RecordHandler,
+	handler accesslog.Handler,
 ) {
 	for {
 		select {
@@ -143,8 +145,8 @@ func runMemoryRecordWorker(
 func invokeMemoryRecordHandler(
 	ctx context.Context,
 	workerIndex int,
-	record *HttpRecord,
-	handler RecordHandler,
+	record *accesslog.Record,
+	handler accesslog.Handler,
 ) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -158,7 +160,7 @@ func invokeMemoryRecordHandler(
 	}()
 
 	result := handler(ctx, record)
-	if result.Status == RecordHandleRetry {
+	if result.Status == accesslog.Retry {
 		logger.Warn(ctx, "HTTP 访问记录内存消费返回 Retry，已丢弃",
 			"worker", workerIndex,
 			traceid.Traceparent, record.TraceParent,
@@ -166,5 +168,5 @@ func invokeMemoryRecordHandler(
 			"method", record.Method,
 		)
 	}
-	return result.Status == RecordHandleOK
+	return result.Status == accesslog.OK
 }

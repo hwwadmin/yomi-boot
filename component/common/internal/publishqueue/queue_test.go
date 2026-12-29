@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
@@ -15,9 +16,9 @@ type observedPool struct {
 	closing chan struct{}
 }
 
-func (p *observedPool) Close() error {
+func (p *observedPool) Drain(ctx context.Context) error {
 	close(p.closing)
-	return p.WorkerService.Close()
+	return p.WorkerService.Drain(ctx)
 }
 
 func TestDrainFinishesAcceptedMessages(t *testing.T) {
@@ -33,7 +34,7 @@ func TestDrainFinishesAcceptedMessages(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer func() {
 		unblock()
-		if err := q.Drain(); err != nil {
+		if err := q.Drain(t.Context()); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -56,7 +57,7 @@ func TestDrainFinishesAcceptedMessages(t *testing.T) {
 	cancel()
 	done := make(chan error, 2)
 	for range 2 {
-		go func() { done <- q.Drain() }()
+		go func() { done <- q.Drain(t.Context()) }()
 	}
 	<-closing
 	if err = q.Submit(t.Context(), func(context.Context) error { return nil }); !errors.Is(err, ErrDrained) {
@@ -80,5 +81,59 @@ func TestDrainFinishesAcceptedMessages(t *testing.T) {
 		}
 	default:
 		t.Fatal("accepted send lost")
+	}
+}
+
+func TestDrainDeadlineCancelsSendAndWaitsForReturn(t *testing.T) {
+	for _, backend := range []string{"direct", "channel", "ants"} {
+		t.Run(backend, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var pool worker.WorkerService
+				var err error
+				cfg := worker.WorkConfig{Name: "deadline", WorkNum: 1, Size: 2}
+				switch backend {
+				case "channel":
+					pool, err = worker.NewWorker(cfg, t.Context())
+				case "ants":
+					pool, err = worker.NewAntsWorker(cfg, t.Context())
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pool != nil {
+					pool.Start()
+				}
+				q := New(pool, time.Minute)
+				started, exited := make(chan struct{}), make(chan struct{})
+				submitted := make(chan error, 1)
+				go func() {
+					submitted <- q.Submit(t.Context(), func(ctx context.Context) error {
+						close(started)
+						<-ctx.Done()
+						time.Sleep(time.Second)
+						close(exited)
+						return nil
+					})
+				}()
+				<-started
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				if err := q.Drain(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 3*time.Second {
+					t.Fatal(err, time.Since(start))
+				}
+				select {
+				case <-exited:
+				default:
+					t.Fatal("send still running")
+				}
+				if err := <-submitted; err != nil {
+					t.Fatal(err)
+				}
+				if err := q.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
 	}
 }

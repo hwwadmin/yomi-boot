@@ -41,7 +41,7 @@ type PublisherService interface {
 // ManagedPublisher 先排空异步队列，所有使用者退出后再关闭同步发布端。
 type ManagedPublisher interface {
 	PublisherService
-	Drain() error
+	Drain(context.Context) error
 }
 
 // Publisher 封装 Redis Stream 发布

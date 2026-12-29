@@ -3,6 +3,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -12,8 +13,9 @@ import (
 
 // Port 同时标识能力名称和静态类型。相同类型的不同数据源使用不同名称。
 type Port struct {
-	name string
-	typ  reflect.Type
+	name  string
+	typ   reflect.Type
+	group bool
 }
 
 func (p Port) Name() string   { return p.name }
@@ -37,14 +39,58 @@ func (p Port) Accepts(v any) bool {
 
 type Key[T any] struct{ port Port }
 
-func Define[T any](name string) Key[T] { return Key[T]{Port{name, reflect.TypeFor[T]()}} }
+func Define[T any](name string) Key[T] { return Key[T]{Port{name: name, typ: reflect.TypeFor[T]()}} }
 func (k Key[T]) Port() Port            { return k.port }
+
+// Group 允许多个插件各贡献一个同类型值。Collect 按初始化顺序返回独立切片。
+type Group[T any] struct{ port Port }
+
+func DefineGroup[T any](name string) Group[T] {
+	return Group[T]{Port{name: name, typ: reflect.TypeFor[T](), group: true}}
+}
+func (g Group[T]) Port() Port                          { return g.port }
+func (p Port) Grouped() bool                           { return p.group }
+func (p Port) BindsContext() bool                      { return !p.group && p.typ == reflect.TypeFor[ContextBinder]() }
+func Contribute[T any](s Scope, g Group[T], v T) error { return s.Publish(g.port, v) }
+func Collect[T any](s Scope, g Group[T]) ([]T, error) {
+	v, ok, err := s.Lookup(g.port)
+	if err != nil || !ok {
+		return nil, err
+	}
+	items, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("invalid group %v", g.port)
+	}
+	out := make([]T, 0, len(items))
+	for _, item := range items {
+		value, ok := item.(T)
+		if !ok {
+			return nil, fmt.Errorf("invalid contribution %v", g.port)
+		}
+		out = append(out, value)
+	}
+	return out, nil
+}
 
 // Definition 只声明选择逻辑。Decide 和 New 不得获取资源。
 type Definition struct {
-	Section string // 指定配置段的定义移除后，Build 仍检查该段是否显式启用。
+	fixed   bool
+	Section string               // 非空时只复制本段，移除后仍检查显式启用。
+	Context []Key[ContextBinder] // 预设的可选上下文依赖，Replace 后保留。
 	ID      string
 	Decide  func(*config.Config) (Spec, error)
+}
+
+// Select 隔离可变配置。固定定义无需配置副本，单段定义仅能访问本段。
+func (d Definition) Select(c *config.Config) (Spec, error) {
+	switch {
+	case d.fixed:
+		return d.Decide(nil)
+	case d.Section != "":
+		return d.Decide(c.CloneSection(d.Section))
+	default:
+		return d.Decide(c.Clone())
+	}
 }
 
 // EntryKind 仅用于计划预览，实际常驻任务仍须在 Start 阶段登记。
@@ -55,20 +101,24 @@ const (
 	Worker   EntryKind = "worker"
 )
 
+// Constraint 要求存在 IfPresent 的提供者同时发布 Require。Require 须在输入中声明。
+type Constraint struct{ IfPresent, Require Port }
+
 type Spec struct {
-	Fallback bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。
-	Entry    EntryKind
-	Enabled  bool
-	Reason   string
-	Provides []Port
-	Requires []Port
-	Optional []Port
-	After    []string
-	New      func() Unit
+	Constraints []Constraint
+	Fallback    bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。
+	Entry       EntryKind
+	Enabled     bool
+	Reason      string
+	Provides    []Port
+	Requires    []Port
+	Optional    []Port
+	After       []string
+	New         func() Unit
 }
 
 func Fixed(id string, spec Spec) Definition {
-	return Definition{ID: id, Decide: func(*config.Config) (Spec, error) { return spec, nil }}
+	return Definition{fixed: true, ID: id, Decide: func(*config.Config) (Spec, error) { return spec, nil }}
 }
 
 func Disabled(reason string) Spec { return Spec{Reason: reason} }
@@ -111,6 +161,10 @@ func MustGet[T any](s Scope, k Key[T]) T {
 
 func Provide[T any](s Scope, k Key[T], v T) error { return s.Publish(k.port, v) }
 
+// ErrBusy 表示退出状态无法确认，运行时将保留本节点和资源依赖。
+// 已退出但冲刷失败的 Stop / Close 应返回普通错误。
+var ErrBusy = errors.New("RESOURCE_BUSY")
+
 // Unit 从进入 Init 起就可能被 Close，包括 Init 返回错误的场景。
 type Unit interface {
 	Init(context.Context, Scope) error
@@ -134,11 +188,9 @@ type (
 
 // Tasks.Serve 立即启动监听，Loop 在应用就绪后才放行。常驻任务退出会通知应用。
 type Tasks interface {
-	// Ready 在首次通过全部启动检查时关闭。启动失败只取消 Active。
-	Ready() <-chan struct{}
+	task.Gate
+	task.Loops
 	Active() context.Context
-	Serve(string, func(Work) error) error
-	Loop(string, func(Work) error) error
 }
 
 // Work 的 Intake 用于领取任务，Active 用于已接收任务。成功准入后必须调用 done。

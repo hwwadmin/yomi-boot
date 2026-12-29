@@ -42,7 +42,7 @@ type PublisherService interface {
 // ManagedPublisher 先排空异步队列，所有使用者退出后再关闭同步发布端。
 type ManagedPublisher interface {
 	PublisherService
-	Drain() error
+	Drain(context.Context) error
 }
 
 // RequireBrokerAck 校验同步发布返回成功时是否已得到 broker 确认。

@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
-	"github.com/hwwadmin/yomi-boot/component/core/config"
+
 	"github.com/hwwadmin/yomi-boot/component/core/response"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
 	"github.com/hwwadmin/yomi-boot/plugin"
@@ -29,13 +29,19 @@ func Wire(needs []plugin.Port, wire func(context.Context, plugin.Scope) (Routing
 }
 
 func Engine() plugin.Definition {
-	return plugin.Definition{ID: "http.engine", Decide: func(c *config.Config) (plugin.Spec, error) {
-		cfg := config.MustSection[routerplugin.BootConfig](c, routerplugin.SectionKey).ToConfig()
-		return plugin.Value(httpserver.Handler, dependencies(c), func(_ context.Context, s plugin.Scope) (http.Handler, error) {
+	return plugin.Configured("http.engine", routerplugin.SectionKey, func(c *routerplugin.BootConfig) plugin.Spec {
+		cfg := c.ToConfig()
+		spec := plugin.Value(httpserver.Handler, []plugin.Port{Routes.Port()}, func(_ context.Context, s plugin.Scope) (http.Handler, error) {
 			routing := plugin.MustGet(s, Routes)
-			return router.NewRouter(cfg.RouterPrefixClean(), routing.Registrars, middlewares(c, s, routing), cfg.TrustedProxies)
-		}, nil), nil
-	}}
+			chain, err := middlewares(s, routing)
+			if err != nil {
+				return nil, err
+			}
+			return router.NewRouter(cfg.RouterPrefixClean(), routing.Registrars, chain, cfg.TrustedProxies)
+		}, nil)
+		spec.Optional = []plugin.Port{Layers.Port()}
+		return spec
+	})
 }
 
 func Listener() plugin.Definition {

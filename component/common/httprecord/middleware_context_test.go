@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/core/traceid/gintrace"
 
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
@@ -28,7 +30,7 @@ type ctxCaptureService struct {
 }
 
 // Handle 记录 ctx 的取消状态与链路 ID
-func (s *ctxCaptureService) Handle(ctx context.Context, _ *HttpRecord) {
+func (s *ctxCaptureService) Handle(ctx context.Context, _ *accesslog.Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ctxErr = ctx.Err()

@@ -138,7 +138,8 @@ func (s *syncWorker) Pending() int { return 0 }
 func (s *syncWorker) Close() error { return nil }
 
 // Wait 空实现
-func (s *syncWorker) Wait() {}
+func (s *syncWorker) Drain(context.Context) error { return s.Close() }
+func (s *syncWorker) Wait()                       {}
 
 // submitted 返回已执行的任务数
 func (s *syncWorker) submitted() int {
@@ -185,7 +186,8 @@ func (g *gateWorker) Pending() int { return 0 }
 func (g *gateWorker) Close() error { return nil }
 
 // Wait 空实现
-func (g *gateWorker) Wait() {}
+func (g *gateWorker) Drain(context.Context) error { return g.Close() }
+func (g *gateWorker) Wait()                       {}
 
 // rejectedCount 返回被拒绝的提交次数
 func (g *gateWorker) rejectedCount() int {
@@ -222,7 +224,8 @@ func (f *fullWorker) Pending() int { return f.pending }
 func (f *fullWorker) Close() error { return nil }
 
 // Wait 空实现
-func (f *fullWorker) Wait() {}
+func (f *fullWorker) Drain(context.Context) error { return f.Close() }
+func (f *fullWorker) Wait()                       {}
 
 // errWorker 始终返回普通错误的工作池桩（不可恢复类错误）
 type errWorker struct {
@@ -248,7 +251,8 @@ func (e *errWorker) Pending() int { return 0 }
 func (e *errWorker) Close() error { return nil }
 
 // Wait 空实现
-func (e *errWorker) Wait() {}
+func (e *errWorker) Drain(context.Context) error { return e.Close() }
+func (e *errWorker) Wait()                       {}
 
 // errIDGen 固定返回错误的雪花 ID 生成器桩
 type errIDGen struct {

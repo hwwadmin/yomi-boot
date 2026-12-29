@@ -112,7 +112,9 @@ func TestEventRejectsKafkaWithoutBrokerAcknowledgements(t *testing.T) {
 	dlq := outbox.NewDlqHandler(runtime, r, repo.NewOutboxDlqRepo(conn), pub, deps.TxExecutor, deps.IDGenerator)
 	if p, err := outbox.NewProcessor(runtime, r, dlq, pub, deps.TxExecutor, ctx); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
 		if p != nil {
-			p.Close()
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
 		}
 		t.Fatalf("直接创建 Processor 应拒绝零确认: %v", err)
 	}
@@ -172,6 +174,19 @@ func TestNewComponentsValidation(t *testing.T) {
 		if _, err := NewComponents(unknown, cfg); !errors.Is(err, yomikafka.ErrBrokerAckRequired) {
 			t.Fatalf("不能确认投递保证时应拒绝启动: %v", err)
 		}
+	}
+	if _, err := NewComponents(buildDeps(func(d *Deps) { d.KafkaPublisher = nil }), Config{InboxEnabled: true, InboxReplay: ReplayRequired}); err == nil {
+		t.Fatal("required replay without publisher")
+	}
+	both, err := NewComponents(buildDeps(func(*Deps) {}), Config{OutboxEnabled: true, InboxEnabled: true, InboxReplay: ReplayOff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if both.Publisher == nil || both.Receiver == nil || both.inboxDlqHandler != nil {
+		t.Fatal("off must only disable inbox replay")
+	}
+	if err := both.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := NewComponents(buildDeps(func(d *Deps) { d.DistLockFactory = nil }), Config{InboxEnabled: true}); err == nil {
 		t.Fatal("消费侧启用但分布式锁工厂缺失应返回错误")

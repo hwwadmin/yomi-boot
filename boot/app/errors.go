@@ -1,8 +1,12 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
+
+	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
 var (
@@ -15,7 +19,7 @@ var (
 	ErrState      = errors.New("STATE_INVALID")
 	ErrPhase      = errors.New("PHASE_FAILED")
 	ErrTaskExited = errors.New("TASK_EXITED")
-	ErrBusy       = errors.New("RESOURCE_BUSY")
+	ErrBusy       = plugin.ErrBusy
 )
 
 // LifecycleError 同时保留稳定分类和底层错误，调用方可用 errors.Is/As 判断。
@@ -32,14 +36,69 @@ func (e *LifecycleError) Error() string {
 func (e *LifecycleError) Is(target error) bool { return e.Code == target }
 func (e *LifecycleError) Unwrap() error        { return e.Cause }
 
+// PanicError 保留原始错误及调用栈。只有显式诊断时才读取 Stack。
+type PanicError struct {
+	Cause error
+	Stack []byte
+}
+
+func (e *PanicError) Error() string { return fmt.Sprintf("panic: %v", e.Cause) }
+func (e *PanicError) Unwrap() error { return e.Cause }
+
+// onlyCanceled 仅在所有分支都是正常取消时返回 true。合并的提交、冲刷错误必须上报。
+func onlyCanceled(err error) bool {
+	switch e := err.(type) {
+	case *PanicError:
+		return false
+	case interface{ Unwrap() []error }:
+		children := e.Unwrap()
+		for _, child := range children {
+			if !onlyCanceled(child) {
+				return false
+			}
+		}
+		return len(children) > 0
+	case interface{ Unwrap() error }:
+		return onlyCanceled(e.Unwrap())
+	default:
+		return err == context.Canceled
+	}
+}
+
+func uncertain(err error) bool {
+	_, panicked := errors.AsType[*PanicError](err)
+	return panicked || errors.Is(err, ErrBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func errorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if _, ok := errors.AsType[*PanicError](err); ok {
+		return "PANIC"
+	}
+	if onlyCanceled(err) {
+		return "CANCELED"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "TIMEOUT"
+	}
+	for _, code := range []error{ErrBusy, ErrContract, ErrTaskExited, ErrConfig, ErrPhase} {
+		if errors.Is(err, code) {
+			return code.Error()
+		}
+	}
+	return ErrPhase.Error()
+}
+
 func protect(fn func() error) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
-			if cause, ok := v.(error); ok {
-				err = fmt.Errorf("panic: %w", cause)
-			} else {
-				err = fmt.Errorf("panic: %v", v)
+			cause, ok := v.(error)
+			if !ok {
+				cause = fmt.Errorf("%v", v)
 			}
+			err = &PanicError{Cause: cause, Stack: debug.Stack()}
 		}
 	}()
 	return fn()

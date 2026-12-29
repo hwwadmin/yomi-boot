@@ -2,6 +2,9 @@ package redisstream
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,6 +79,52 @@ func TestManagedStopMidBatch(t *testing.T) {
 	for i, item := range pending {
 		if item.ID != ids[i+1] {
 			t.Fatalf("unexpected pending ID %s", item.ID)
+		}
+	}
+}
+
+func TestDuplicateSubscriptionFailsBeforeDelivery(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	c, err := NewComponents(t.Context(), Config{BlockMS: 50}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	id, err := c.Publisher.AddBytes(t.Context(), "orders", []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	for _, names := range [][]string{{"alpha", "beta"}, {"retry"}} {
+		var runtime *app.Runtime
+		b := app.New(app.Options{})
+		for _, name := range names {
+			w := &streamWorker{Resource: &plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}, manager: c.Consumer, handler: func(_ context.Context, e Entry) HandleResult {
+				if e.ID != id {
+					t.Errorf("got %s", e.ID)
+				}
+				calls.Add(1)
+				runtime.RequestStop(nil)
+				return HandleAck
+			}}
+			if err = b.Use(plugin.Fixed(name, plugin.Spec{Enabled: true, New: func() plugin.Unit { return w }})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runtime, err = b.Build(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		err = runtime.Run(ctx)
+		cancel()
+		if len(names) > 1 {
+			if !errors.Is(err, app.ErrPhase) || !strings.Contains(err.Error(), "已存在") || calls.Load() != 0 {
+				t.Fatalf("premature delivery: calls=%d err=%v", calls.Load(), err)
+			}
+		} else if err != nil || calls.Load() != 1 {
+			t.Fatalf("reservation not released or message lost: %v %d", err, calls.Load())
 		}
 	}
 }

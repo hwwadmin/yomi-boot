@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
@@ -51,7 +53,7 @@ func Definition() plugin.Definition {
 type unit struct {
 	cfg             httprecord.Config
 	consume         bool
-	handler         httprecord.RecordHandler
+	handler         accesslog.Handler
 	memory          *httprecord.MemoryHttpRecordService
 	kafka           kafka.Subscriptions
 	stream          redisstream.Subscriptions
@@ -67,7 +69,7 @@ func (u *unit) Init(_ context.Context, s plugin.Scope) error {
 			u.consumer = redisConsumerName(name)
 		}
 	}
-	var service httprecord.HttpRecordService
+	var service accesslog.Service
 	switch u.cfg.ProviderOrDefault() {
 	case httprecord.ProviderMemory:
 		u.memory = httprecord.NewMemoryHttpRecordService(u.cfg.Memory.QueueSizeOrDefault())

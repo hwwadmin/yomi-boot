@@ -3,21 +3,23 @@ package httprecord
 import (
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
-// TestMapRecordHandlerResultToKafka 验证 RecordHandleResult 到 Kafka ConsumeResult 的映射
+// TestMapRecordHandlerResultToKafka 验证 accesslog.Result 到 Kafka ConsumeResult 的映射
 func TestMapRecordHandlerResultToKafka(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
 		name string
-		in   RecordHandleResult
+		in   accesslog.Result
 		want yomikafka.ConsumeResult
 	}{
-		{name: "ok", in: HandleOK(), want: yomikafka.AckOK()},
-		{name: "retry", in: HandleRetry(), want: yomikafka.Retry()},
-		{name: "drop", in: HandleDrop(), want: yomikafka.AckDrop()},
+		{name: "ok", in: accesslog.HandleOK(), want: yomikafka.AckOK()},
+		{name: "retry", in: accesslog.HandleRetry(), want: yomikafka.Retry()},
+		{name: "drop", in: accesslog.HandleDrop(), want: yomikafka.AckDrop()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -31,7 +33,7 @@ func TestMapRecordHandlerResultToKafka(t *testing.T) {
 }
 
 func TestMapRecordHandlerResultToKafka_UnknownStatus(t *testing.T) {
-	unknown := RecordHandleResult{Status: RecordHandleStatus(99)}
+	unknown := accesslog.Result{Status: accesslog.Status(99)}
 	if got := mapRecordHandlerResultToKafka(unknown); got != yomikafka.AckDrop() {
 		t.Fatalf("未知状态应丢弃 Kafka 消息: %v", got)
 	}

@@ -1,11 +1,22 @@
 package events
 
 import (
-	"github.com/hwwadmin/yomi-boot/component/common/event"
+	"context"
+
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
+	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
+type Sender interface {
+	Publish(context.Context, wire.Event) error
+	PublishInTx(context.Context, wire.Event) error
+}
+type Consumer interface {
+	WrapHandler(func(context.Context, wire.Event) error) kafka.ConsumeHandler
+}
+
 var (
-	Publisher = plugin.Define[*event.Publisher]("event.publisher")
-	Receiver  = plugin.Define[*event.Receiver]("event.receiver")
+	Publisher = plugin.Define[Sender]("event.publisher")
+	Receiver  = plugin.Define[Consumer]("event.receiver")
 )

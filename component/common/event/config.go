@@ -37,8 +37,27 @@ const (
 	maxTopicLen       = 200
 )
 
+// ReplayPolicy 决定 Inbox 死信是否使用支持确认的发布者重投。
+type ReplayPolicy string
+
+const (
+	ReplayAuto     ReplayPolicy = "auto"
+	ReplayRequired ReplayPolicy = "required"
+	ReplayOff      ReplayPolicy = "off"
+)
+
+func (p ReplayPolicy) Validate() error {
+	switch p {
+	case "", ReplayAuto, ReplayRequired, ReplayOff:
+		return nil
+	default:
+		return errors.Newf("inbox_replay 必须为 auto、required 或 off，实际为 %q", p)
+	}
+}
+
 // Config 表示消息队列事件配置
 type Config struct {
+	InboxReplay         ReplayPolicy
 	OutboxEnabled       bool   // OutboxEnabled 是否启用发布侧（写 Outbox + 发件箱后台投递）
 	InboxEnabled        bool   // InboxEnabled 是否启用消费侧（Receiver/Inbox）
 	ServiceName         string // ServiceName 是归属业务系统名称，未配置时使用 app.name；按字符计不能超过 100
@@ -233,6 +252,9 @@ func validateServiceNameLen(name string) error {
 
 // Validate 校验消息队列事件配置（发布侧或消费侧启用时校验）
 func (c Config) Validate() error {
+	if err := c.InboxReplay.Validate(); err != nil {
+		return err
+	}
 	if !c.AnyEnabled() {
 		return nil
 	}

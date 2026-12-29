@@ -28,6 +28,9 @@ func (s *scope) Lookup(p plugin.Port) (any, bool, error) {
 		return nil, false, s.failed
 	}
 	v, ok := s.inputs[p]
+	if ok && p.Grouped() {
+		v = slices.Clone(v.([]any))
+	}
 	return v, ok, nil
 }
 
@@ -61,7 +64,12 @@ func (s *scope) finish(commit bool) error {
 		}
 	}
 	for p, v := range s.outputs {
-		s.inputs[p] = v
+		if p.Grouped() {
+			items, _ := s.inputs[p].([]any)
+			s.inputs[p] = append(items, v)
+		} else {
+			s.inputs[p] = v
+		}
 	}
 	return nil
 }

@@ -1,16 +1,16 @@
-// Package httprecord 提供 HTTP 访问记录采集与处理能力
+// Package accesslog 定义 HTTP 访问记录以及与传输无关的生产、消费契约。
 //
 // @author zwei
-package httprecord
+package accesslog
 
 import (
 	"context"
 	"time"
 )
 
-// HttpRecord 表示一次 HTTP 请求的访问记录快照
-// 由中间件在请求结束后组装，并传递给 HttpRecordService 处理
-type HttpRecord struct {
+// Record 表示一次 HTTP 请求的访问记录快照
+// 由中间件在请求结束后组装，并传递给 Service 处理
+type Record struct {
 	ServiceType    string        // ServiceType 是来源服务类型，如 admin-bff、user-service
 	ServiceVersion string        // ServiceVersion 是来源服务版本号，如 v1
 	TraceParent    string        // TraceParent 是本跳 W3C traceparent
@@ -38,38 +38,45 @@ type HttpRecord struct {
 	ResponseWriteFailed   bool   // ResponseWriteFailed 表示采集响应时写入失败或短写
 }
 
-// RecordHandleStatus 表示访问记录业务处理结果状态
-type RecordHandleStatus int
+// Status 表示访问记录业务处理结果状态
+type Status int
 
 // 访问记录业务处理结果状态码（传输无关）
 const (
-	RecordHandleOK    RecordHandleStatus = iota // 处理成功
-	RecordHandleRetry                           // 可重试失败
-	RecordHandleDrop                            // 不可恢复，丢弃
+	OK    Status = iota // 处理成功
+	Retry               // 可重试失败
+	Drop                // 不可恢复，丢弃
 )
 
-// RecordHandleResult 表示访问记录业务处理结果
+// Result 表示访问记录业务处理结果
 // 由各传输层（Kafka / Redis Stream / 内存队列）映射为对应 ack 语义
-type RecordHandleResult struct {
-	Status RecordHandleStatus // Status 是处理结果
+type Result struct {
+	Status Status // Status 是处理结果
 }
 
 // HandleOK 返回处理成功结果
-func HandleOK() RecordHandleResult {
-	return RecordHandleResult{Status: RecordHandleOK}
+func HandleOK() Result {
+	return Result{Status: OK}
 }
 
 // HandleRetry 返回可重试失败结果
-func HandleRetry() RecordHandleResult {
-	return RecordHandleResult{Status: RecordHandleRetry}
+func HandleRetry() Result {
+	return Result{Status: Retry}
 }
 
 // HandleDrop 返回不可恢复、应丢弃的结果
-func HandleDrop() RecordHandleResult {
-	return RecordHandleResult{Status: RecordHandleDrop}
+func HandleDrop() Result {
+	return Result{Status: Drop}
 }
 
-// RecordHandler 是 HTTP 访问记录消费处理函数（Kafka / 内存队列 / Redis Stream 共用）。
+// Handler 是 HTTP 访问记录消费处理函数（Kafka / 内存队列 / Redis Stream 共用）。
 // 由各传输层的消费协程并发调用，须保证并发安全；返回 Retry 时的重投语义由传输层决定：
 // kafka 重新投递、redis_stream 留 PEL 等待重认领、内存队列记 Warn 后丢弃。
-type RecordHandler func(ctx context.Context, record *HttpRecord) RecordHandleResult
+type Handler func(ctx context.Context, record *Record) Result
+
+// Service 是 HTTP 访问记录的生产端处理门面：由采集中间件调用，
+// 负责把记录写入内存队列或发布到 Kafka / Redis Stream。
+type Service interface {
+	// Handle 处理一条 HTTP 访问记录，应尽快返回
+	Handle(ctx context.Context, record *Record)
+}

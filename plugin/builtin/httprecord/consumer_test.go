@@ -9,8 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/boot/app"
-	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/records"
@@ -33,7 +34,7 @@ func builder(t *testing.T, body string) *app.Builder {
 }
 
 type producer struct {
-	service  httprecord.HttpRecordService
+	service  accesslog.Service
 	produced chan struct{}
 }
 
@@ -45,7 +46,7 @@ func (p *producer) Init(_ context.Context, s plugin.Scope) error {
 func (p *producer) Start(_ context.Context, g plugin.Tasks) error {
 	return g.Loop("write", func(w plugin.Work) error {
 		for range 20 {
-			p.service.Handle(w.Active, &httprecord.HttpRecord{TraceParent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Path: "/demo"})
+			p.service.Handle(w.Active, &accesslog.Record{TraceParent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Path: "/demo"})
 		}
 		close(p.produced)
 		<-w.Intake.Done()
@@ -59,14 +60,14 @@ func TestMemoryConsumerRoundTripAndDrain(t *testing.T) {
 	p := &producer{produced: make(chan struct{})}
 	received := make(chan string, 20)
 	release := make(chan struct{})
-	handler := plugin.Fixed("sink", plugin.Value(records.Handler, nil, func(context.Context, plugin.Scope) (httprecord.RecordHandler, error) {
-		return func(ctx context.Context, r *httprecord.HttpRecord) httprecord.RecordHandleResult {
+	handler := plugin.Fixed("sink", plugin.Value(records.Handler, nil, func(context.Context, plugin.Scope) (accesslog.Handler, error) {
+		return func(ctx context.Context, r *accesslog.Record) accesslog.Result {
 			<-release
 			if traceid.FromContext(ctx) != r.TraceParent {
 				t.Error("traceparent lost")
 			}
 			received <- r.Path
-			return httprecord.HandleOK()
+			return accesslog.HandleOK()
 		}, nil
 	}, nil))
 	if err := b.Use(handler, plugin.Fixed("producer", plugin.Spec{Enabled: true, Requires: []plugin.Port{records.Service.Port()}, New: func() plugin.Unit { return p }})); err != nil {
@@ -138,15 +139,15 @@ func TestResolveConsumerGroupID(t *testing.T) {
 func TestMemoryConsumerWaitsForReadiness(t *testing.T) {
 	b := builder(t, "  enabled: true\n  provider: memory\n")
 	called := make(chan struct{}, 1)
-	sink := plugin.Fixed("sink", plugin.Value(records.Handler, nil, func(context.Context, plugin.Scope) (httprecord.RecordHandler, error) {
-		return func(context.Context, *httprecord.HttpRecord) httprecord.RecordHandleResult {
+	sink := plugin.Fixed("sink", plugin.Value(records.Handler, nil, func(context.Context, plugin.Scope) (accesslog.Handler, error) {
+		return func(context.Context, *accesslog.Record) accesslog.Result {
 			called <- struct{}{}
-			return httprecord.HandleOK()
+			return accesslog.HandleOK()
 		}, nil
 	}, nil))
 	send := plugin.Fixed("writer", plugin.Spec{Enabled: true, Requires: []plugin.Port{records.Service.Port()}, New: func() plugin.Unit {
 		return &plugin.Resource{Open: func(ctx context.Context, s plugin.Scope) error {
-			plugin.MustGet(s, records.Service).Handle(ctx, &httprecord.HttpRecord{Path: "/early"})
+			plugin.MustGet(s, records.Service).Handle(ctx, &accesslog.Record{Path: "/early"})
 			return nil
 		}}
 	}})

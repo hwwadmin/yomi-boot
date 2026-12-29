@@ -6,6 +6,8 @@ package httprecord
 import (
 	"context"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 
@@ -18,7 +20,7 @@ func MustStartKafkaRecordConsumer(
 	consumer yomikafka.ConsumerService,
 	id string,
 	cfg KafkaRecordConsumerConfig,
-	handler RecordHandler,
+	handler accesslog.Handler,
 ) {
 	if err := StartKafkaRecordConsumer(parentCtx, consumer, id, cfg, handler); err != nil {
 		logger.ErrorWithoutCtx("HTTP 访问记录 Kafka 消费者启动失败", "error", err)
@@ -31,7 +33,7 @@ func MustStartMemoryRecordConsumer(
 	parentCtx context.Context,
 	svc *MemoryHttpRecordService,
 	cfg MemoryRecordConsumerConfig,
-	handler RecordHandler,
+	handler accesslog.Handler,
 ) {
 	if err := StartMemoryRecordConsumer(parentCtx, svc, cfg, handler); err != nil {
 		logger.ErrorWithoutCtx("HTTP 访问记录内存消费者启动失败", "error", err)
@@ -45,7 +47,7 @@ func MustStartRedisStreamRecordConsumer(
 	consumer redisstream.ConsumerService,
 	id string,
 	cfg RedisStreamRecordConsumerConfig,
-	handler RecordHandler,
+	handler accesslog.Handler,
 ) {
 	if err := StartRedisStreamRecordConsumer(parentCtx, consumer, id, cfg, handler); err != nil {
 		logger.ErrorWithoutCtx("HTTP 访问记录 Redis Stream 消费者启动失败", "error", err)

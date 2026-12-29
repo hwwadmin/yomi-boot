@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
+
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
@@ -177,18 +179,25 @@ func (p *Processor) tryOffer(row model.SysEventOutbox) error {
 	})
 }
 
-// Close 关闭发送线程池，幂等安全
-func (p *Processor) Close() {
+// Drain 传递运行时剩余预算，任务实际退出后才返回。
+func (p *Processor) Drain(ctx context.Context) error {
+	return p.shutdown(func() error { return p.worker.Drain(ctx) })
+}
+
+func (p *Processor) Close() error {
+	return p.shutdown(func() error { return p.worker.Close() })
+}
+
+func (p *Processor) shutdown(stop func() error) error {
 	p.closeMu.Lock()
 	defer p.closeMu.Unlock()
-	if p.closed {
-		return
+	if p.closed || p.worker == nil {
+		return nil
 	}
 	p.closed = true
-	if p.worker != nil {
-		_ = p.worker.Close()
-		p.worker.Wait()
-	}
+	err := stop()
+	p.worker.Wait()
+	return err
 }
 
 // push 将发件箱事件推送到 Kafka，成功则标记 SentSuccess，失败则写入 DLQ
@@ -207,7 +216,7 @@ func (p *Processor) push(ctx context.Context, row model.SysEventOutbox) error {
 
 // publishClaimed 发送已获发送权的记录，回写仍须匹配同一令牌。
 func (p *Processor) publishClaimed(ctx context.Context, row model.SysEventOutbox) error {
-	evt := model.WireEvent{
+	evt := wire.Event{
 		EventID: row.EventID,
 		Topic:   row.Topic,
 		Payload: row.Payload,

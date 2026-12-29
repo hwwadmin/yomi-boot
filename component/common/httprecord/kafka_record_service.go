@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
@@ -18,7 +20,7 @@ type KafkaHttpRecordService struct {
 	topic     string
 }
 
-var _ HttpRecordService = (*KafkaHttpRecordService)(nil)
+var _ accesslog.Service = (*KafkaHttpRecordService)(nil)
 
 // NewKafkaHttpRecordService 创建 Kafka HTTP 访问记录服务
 // publisher 与 topic 为必填依赖，缺失时启动期 fail-fast
@@ -36,7 +38,7 @@ func NewKafkaHttpRecordService(publisher yomikafka.Sender, topic string) *KafkaH
 }
 
 // Handle 将访问记录异步发布到 Kafka
-func (s *KafkaHttpRecordService) Handle(ctx context.Context, record *HttpRecord) {
+func (s *KafkaHttpRecordService) Handle(ctx context.Context, record *accesslog.Record) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Warn(ctx, "HTTP 访问记录 Kafka 发布 panic", "panic", r)

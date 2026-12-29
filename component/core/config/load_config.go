@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"reflect"
@@ -78,6 +79,15 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 // validateSection 优先在本次加载的副本上校验。手工实现的 Section 可能直接读取
 // 自己的 Target，因此在其 Validate 期间临时绑定，出错或 panic 时同样恢复原值。
 func validateSection(s Section, cfg *Config) error {
+	defer func() {
+		if v := recover(); v != nil {
+			cause, ok := v.(error)
+			if !ok {
+				cause = fmt.Errorf("%v", v)
+			}
+			panic(fmt.Errorf("validate section %s: %w", s.Key(), cause))
+		}
+	}()
 	if v, ok := s.(interface{ validateCandidate(*Config) error }); ok {
 		return v.validateCandidate(cfg)
 	}

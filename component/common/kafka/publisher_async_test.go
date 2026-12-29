@@ -38,7 +38,8 @@ func (w *submitTimeoutWorker) Pending() int { return 0 }
 func (w *submitTimeoutWorker) Close() error { return nil }
 
 // Wait 实现 Wait 接口（测试桩）
-func (w *submitTimeoutWorker) Wait() {}
+func (w *submitTimeoutWorker) Drain(context.Context) error { return w.Close() }
+func (w *submitTimeoutWorker) Wait()                       {}
 
 // enqueuedWorker 模拟入队成功且任务尚未执行
 type enqueuedWorker struct{}
@@ -64,7 +65,8 @@ func (w *enqueuedWorker) Pending() int { return 0 }
 func (w *enqueuedWorker) Close() error { return nil }
 
 // Wait 实现 Wait 接口（测试桩）
-func (w *enqueuedWorker) Wait() {}
+func (w *enqueuedWorker) Drain(context.Context) error { return w.Close() }
+func (w *enqueuedWorker) Wait()                       {}
 
 // callerCtxWorker 模拟入队阶段调用方 ctx 已取消（复用 submitTimeoutWorker 其余接口方法）
 type callerCtxWorker struct {

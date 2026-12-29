@@ -44,6 +44,6 @@ func (u *streamUnit) Init(ctx context.Context, s plugin.Scope) error {
 	return plugin.Provide[redisstream.Subscriptions](s, stream.Consumers, struct{ redisstream.Subscriptions }{c.Consumer})
 }
 
-func (u *streamUnit) Drain(context.Context) error { return u.components.Publisher.Drain() }
+func (u *streamUnit) Drain(ctx context.Context) error { return u.components.Publisher.Drain(ctx) }
 
 func (u *streamUnit) Close(context.Context) error { return u.components.Close() }

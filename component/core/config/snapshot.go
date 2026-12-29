@@ -86,3 +86,12 @@ func copySetting(v reflect.Value, seen map[settingRef]reflect.Value) reflect.Val
 		return v
 	}
 }
+
+// CloneSection 为单段插件复制自己的配置。未注册的段保持缺席。
+func (c *Config) CloneSection(name string) *Config {
+	key := sectionKey(name)
+	if !c.Has(key) {
+		return &Config{}
+	}
+	return &Config{order: []string{key}, sections: map[string]any{key: cloneSetting(reflect.ValueOf(c.sections[key])).Interface()}, supplied: map[string]bool{key: c.Supplied(key)}}
+}

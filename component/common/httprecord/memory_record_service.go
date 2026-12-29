@@ -9,6 +9,8 @@ import (
 	"maps"
 	"sync"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
 	"github.com/hwwadmin/yomi-boot/internal/telemetry"
@@ -16,7 +18,7 @@ import (
 
 // MemoryHttpRecordService 通过进程内内存队列异步处理 HTTP 访问记录
 type MemoryHttpRecordService struct {
-	queue  chan *HttpRecord
+	queue  chan *accesslog.Record
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -39,7 +41,7 @@ func (s *MemoryHttpRecordService) Stats() MemoryStats {
 	return s.stats
 }
 
-var _ HttpRecordService = (*MemoryHttpRecordService)(nil)
+var _ accesslog.Service = (*MemoryHttpRecordService)(nil)
 
 // NewMemoryHttpRecordService 创建内存队列 HTTP 访问记录服务
 // queueSize 为必填容量，须大于 0，缺失时启动期 fail-fast
@@ -49,14 +51,14 @@ func NewMemoryHttpRecordService(queueSize int) *MemoryHttpRecordService {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &MemoryHttpRecordService{
-		queue:  make(chan *HttpRecord, queueSize),
+		queue:  make(chan *accesslog.Record, queueSize),
 		ctx:    ctx,
 		cancel: cancel,
 	}
 }
 
 // Handle 将访问记录非阻塞写入内存队列；队列满或已关闭时直接丢弃并打 Warn
-func (s *MemoryHttpRecordService) Handle(ctx context.Context, record *HttpRecord) {
+func (s *MemoryHttpRecordService) Handle(ctx context.Context, record *accesslog.Record) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Warn(ctx, "HTTP 访问记录内存队列入队 panic", "panic", r)

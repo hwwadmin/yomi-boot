@@ -6,6 +6,8 @@ package httprecord
 import (
 	"context"
 
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
+
 	"github.com/hwwadmin/yomi-boot/component/common/redisstream"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
@@ -17,7 +19,7 @@ type RedisStreamHttpRecordService struct {
 	stream    string
 }
 
-var _ HttpRecordService = (*RedisStreamHttpRecordService)(nil)
+var _ accesslog.Service = (*RedisStreamHttpRecordService)(nil)
 
 // NewRedisStreamHttpRecordService 创建 Redis Stream HTTP 访问记录服务
 // publisher 与 stream 为必填依赖，缺失时启动期 fail-fast
@@ -35,7 +37,7 @@ func NewRedisStreamHttpRecordService(publisher redisstream.Sender, stream string
 }
 
 // Handle 将访问记录异步发布到 Redis Stream（复用发布工作池，尽快返回）
-func (s *RedisStreamHttpRecordService) Handle(ctx context.Context, record *HttpRecord) {
+func (s *RedisStreamHttpRecordService) Handle(ctx context.Context, record *accesslog.Record) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Warn(ctx, "HTTP 访问记录 Redis Stream 发布 panic", "panic", r)

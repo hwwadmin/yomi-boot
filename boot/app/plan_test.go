@@ -67,6 +67,13 @@ func TestPlan(t *testing.T) {
 }
 
 func TestInvalidPlan(t *testing.T) {
+	group := plugin.DefineGroup[string]("x").Port()
+	other := plugin.DefineGroup[int]("x").Port()
+	constraint := plugin.Fixed("check", plugin.Spec{
+		Enabled: true, Optional: ports("ack"),
+		Constraints: []plugin.Constraint{{IfPresent: ports("sender")[0], Require: ports("ack")[0]}},
+		New:         func() plugin.Unit { panic("build must not create units") },
+	})
 	for _, tc := range []struct {
 		name string
 		defs []plugin.Definition
@@ -75,6 +82,9 @@ func TestInvalidPlan(t *testing.T) {
 		{"duplicate", []plugin.Definition{def("a", nil, nil), def("a", nil, nil)}, ErrDefinition},
 		{"missing", []plugin.Definition{def("a", nil, ports("b"))}, ErrMissing},
 		{"disabled", []plugin.Definition{def("a", nil, ports("b")), plugin.Fixed("b", plugin.Disabled("off"))}, ErrMissing},
+		{"group vs single", []plugin.Definition{def("a", []plugin.Port{group}, nil), def("b", ports("x"), nil)}, ErrConflict},
+		{"group type", []plugin.Definition{def("a", []plugin.Port{group}, nil), def("b", []plugin.Port{other}, nil)}, ErrConflict},
+		{"different provider", []plugin.Definition{def("a", ports("sender"), nil), def("b", ports("ack"), nil), constraint}, ErrConflict},
 		{"duplicate provider", []plugin.Definition{def("a", ports("x"), nil), def("b", ports("x"), nil)}, ErrConflict},
 		{"wrong type", []plugin.Definition{def("a", ports("x"), nil), def("b", nil, []plugin.Port{plugin.Define[int]("x").Port()})}, ErrConflict},
 		{"cycle", []plugin.Definition{def("a", ports("x"), ports("y")), def("b", ports("y"), ports("x"))}, ErrCycle},

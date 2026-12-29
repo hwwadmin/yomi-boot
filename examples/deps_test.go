@@ -15,6 +15,9 @@ func TestMinimalDependencies(t *testing.T) {
 		name               string
 		targets, forbidden []string
 	}{
+		{"events", []string{"../plugin/contract/events"}, append(append(web, "gorm.io/"), minimal...)},
+		{"records", []string{"../plugin/contract/records"}, append(append(web, worker...), minimal...)},
+		{"ratelimit", []string{"../plugin/builtin/redisratelimit", "../plugin/contract/ratelimit"}, append(web, worker...)},
 		{"worker", []string{"./worker"}, append(append(web, worker...), minimal...)},
 		{"minimal-http", []string{"./minimal-http"}, append(append(web, worker...), minimal...)},
 		{"stream-worker", []string{"./stream-worker"}, append(web, worker...)},

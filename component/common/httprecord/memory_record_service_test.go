@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 )
 
 // TestMemoryHttpRecordService_QueueFullDrops 验证队列满时 Handle 不阻塞并丢弃
@@ -15,11 +17,11 @@ func TestMemoryHttpRecordService_QueueFullDrops(t *testing.T) {
 	svc := NewMemoryHttpRecordService(1)
 	defer svc.Close()
 
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "a", Path: "/a", Method: "GET"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "a", Path: "/a", Method: "GET"})
 
 	done := make(chan struct{})
 	go func() {
-		svc.Handle(context.Background(), &HttpRecord{TraceParent: "b", Path: "/b", Method: "GET"})
+		svc.Handle(context.Background(), &accesslog.Record{TraceParent: "b", Path: "/b", Method: "GET"})
 		close(done)
 	}()
 
@@ -44,18 +46,18 @@ func TestStartMemoryRecordConsumer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	err := StartMemoryRecordConsumer(ctx, svc, MemoryRecordConsumerConfig{Workers: 2}, func(_ context.Context, record *HttpRecord) RecordHandleResult {
+	err := StartMemoryRecordConsumer(ctx, svc, MemoryRecordConsumerConfig{Workers: 2}, func(_ context.Context, record *accesslog.Record) accesslog.Result {
 		if record.TraceParent == "ok" {
 			got.Add(1)
 			wg.Done()
 		}
-		return HandleOK()
+		return accesslog.HandleOK()
 	})
 	if err != nil {
 		t.Fatalf("StartMemoryRecordConsumer() error = %v", err)
 	}
 
-	svc.Handle(context.Background(), &HttpRecord{TraceParent: "ok", Path: "/ok", Method: "GET"})
+	svc.Handle(context.Background(), &accesslog.Record{TraceParent: "ok", Path: "/ok", Method: "GET"})
 
 	waitDone := make(chan struct{})
 	go func() {
@@ -82,8 +84,8 @@ func TestStartMemoryRecordConsumer_DuplicateStart(t *testing.T) {
 	defer svc.Close()
 
 	ctx := context.Background()
-	handler := func(_ context.Context, _ *HttpRecord) RecordHandleResult {
-		return HandleOK()
+	handler := func(_ context.Context, _ *accesslog.Record) accesslog.Result {
+		return accesslog.HandleOK()
 	}
 	if err := StartMemoryRecordConsumer(ctx, svc, MemoryRecordConsumerConfig{Workers: 1}, handler); err != nil {
 		t.Fatalf("first StartMemoryRecordConsumer() error = %v", err)
@@ -96,7 +98,7 @@ func TestStartMemoryRecordConsumer_DuplicateStart(t *testing.T) {
 func TestStartMemoryRecordConsumer_RejectsBadArgs(t *testing.T) {
 	svc := NewMemoryHttpRecordService(1)
 	t.Cleanup(svc.Close)
-	handler := func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() }
+	handler := func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() }
 
 	if err := StartMemoryRecordConsumer(context.Background(), svc, MemoryRecordConsumerConfig{Workers: 1}, nil); err == nil {
 		t.Fatal("空 handler 应失败")
@@ -114,9 +116,9 @@ func TestMemoryWorker_CanceledCtxAndNilRecord(t *testing.T) {
 	cancel()
 	svc := NewMemoryHttpRecordService(1)
 	t.Cleanup(svc.Close)
-	if err := StartMemoryRecordConsumer(parent, svc, MemoryRecordConsumerConfig{Workers: 1}, func(context.Context, *HttpRecord) RecordHandleResult {
+	if err := StartMemoryRecordConsumer(parent, svc, MemoryRecordConsumerConfig{Workers: 1}, func(context.Context, *accesslog.Record) accesslog.Result {
 		t.Fatal("已取消的上下文不应消费记录")
-		return HandleOK()
+		return accesslog.HandleOK()
 	}); err != context.Canceled {
 		t.Fatalf("取消后启动错误 = %v", err)
 	}
@@ -124,9 +126,9 @@ func TestMemoryWorker_CanceledCtxAndNilRecord(t *testing.T) {
 	live := NewMemoryHttpRecordService(1)
 	t.Cleanup(live.Close)
 	live.queue <- nil
-	if err := StartMemoryRecordConsumer(context.Background(), live, MemoryRecordConsumerConfig{Workers: 1}, func(context.Context, *HttpRecord) RecordHandleResult {
+	if err := StartMemoryRecordConsumer(context.Background(), live, MemoryRecordConsumerConfig{Workers: 1}, func(context.Context, *accesslog.Record) accesslog.Result {
 		t.Fatal("空记录应跳过")
-		return HandleOK()
+		return accesslog.HandleOK()
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +139,7 @@ func TestMemoryHandle_RecoversClosedQueue(t *testing.T) {
 	svc := NewMemoryHttpRecordService(1)
 	t.Cleanup(svc.Close)
 	close(svc.queue)
-	svc.Handle(context.Background(), &HttpRecord{Method: "GET", Path: "/closed"})
+	svc.Handle(context.Background(), &accesslog.Record{Method: "GET", Path: "/closed"})
 }
 
 func TestMemoryClose_NilReceiver(t *testing.T) {
@@ -152,14 +154,14 @@ func TestMemoryConsumerCanRestartUntilServiceCloses(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	started, release := make(chan struct{}), make(chan struct{})
-	if err := StartMemoryRecordConsumer(ctx, svc, cfg, func(context.Context, *HttpRecord) RecordHandleResult {
+	if err := StartMemoryRecordConsumer(ctx, svc, cfg, func(context.Context, *accesslog.Record) accesslog.Result {
 		close(started)
 		<-release
-		return HandleOK()
+		return accesslog.HandleOK()
 	}); err != nil {
 		t.Fatal(err)
 	}
-	svc.Handle(ctx, &HttpRecord{})
+	svc.Handle(ctx, &accesslog.Record{})
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -169,9 +171,9 @@ func TestMemoryConsumerCanRestartUntilServiceCloses(t *testing.T) {
 	cancel()
 	delivered := make(chan struct{}, 1)
 	start := func() error {
-		return StartMemoryRecordConsumer(context.Background(), svc, cfg, func(context.Context, *HttpRecord) RecordHandleResult {
+		return StartMemoryRecordConsumer(context.Background(), svc, cfg, func(context.Context, *accesslog.Record) accesslog.Result {
 			delivered <- struct{}{}
-			return HandleOK()
+			return accesslog.HandleOK()
 		})
 	}
 	if err := start(); err == nil {
@@ -187,7 +189,7 @@ func TestMemoryConsumerCanRestartUntilServiceCloses(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	svc.Handle(context.Background(), &HttpRecord{})
+	svc.Handle(context.Background(), &accesslog.Record{})
 	select {
 	case <-delivered:
 	case <-time.After(time.Second):
@@ -199,7 +201,7 @@ func TestMemoryConsumerCanRestartUntilServiceCloses(t *testing.T) {
 	}
 	closed := NewMemoryHttpRecordService(1)
 	closed.Close()
-	if err := StartMemoryRecordConsumer(context.Background(), closed, cfg, func(context.Context, *HttpRecord) RecordHandleResult { return HandleOK() }); err == nil {
+	if err := StartMemoryRecordConsumer(context.Background(), closed, cfg, func(context.Context, *accesslog.Record) accesslog.Result { return accesslog.HandleOK() }); err == nil {
 		t.Fatal("已关闭的服务不能启动消费者")
 	}
 }
@@ -210,21 +212,21 @@ func TestMemoryQueueSnapshotsReusedRecordAndHeaders(t *testing.T) {
 	svc := NewMemoryHttpRecordService(4)
 	defer svc.Close()
 	headers := map[string]string{"trace": "a"}
-	r := &HttpRecord{Path: "/first", StatusCode: 201, RequestHeaders: headers}
+	r := &accesslog.Record{Path: "/first", StatusCode: 201, RequestHeaders: headers}
 	svc.Handle(ctx, r)
 	r.Path, r.StatusCode, headers["trace"] = "/second", 503, "b"
 	svc.Handle(ctx, r)
-	svc.Handle(ctx, &HttpRecord{Path: "/third", RequestHeaders: headers})
+	svc.Handle(ctx, &accesslog.Record{Path: "/third", RequestHeaders: headers})
 	headers["trace"] = "changed"
-	svc.Handle(ctx, &HttpRecord{Path: "/empty"})
-	results := make(chan HttpRecord, 4)
-	if err := StartMemoryRecordConsumer(ctx, svc, MemoryRecordConsumerConfig{Workers: 2}, func(_ context.Context, r *HttpRecord) RecordHandleResult {
+	svc.Handle(ctx, &accesslog.Record{Path: "/empty"})
+	results := make(chan accesslog.Record, 4)
+	if err := StartMemoryRecordConsumer(ctx, svc, MemoryRecordConsumerConfig{Workers: 2}, func(_ context.Context, r *accesslog.Record) accesslog.Result {
 		results <- *r
-		return HandleOK()
+		return accesslog.HandleOK()
 	}); err != nil {
 		t.Fatal(err)
 	}
-	got := make(map[string]HttpRecord)
+	got := make(map[string]accesslog.Record)
 	for range 4 {
 		select {
 		case item := <-results:
@@ -245,26 +247,26 @@ func TestMemoryRecordAccounting(t *testing.T) {
 	for _, force := range []bool{true, false} {
 		svc := NewMemoryHttpRecordService(1)
 		entered, release := make(chan struct{}), make(chan struct{})
-		if err := StartMemoryRecordConsumer(t.Context(), svc, MemoryRecordConsumerConfig{Workers: 1}, func(ctx context.Context, record *HttpRecord) RecordHandleResult {
+		if err := StartMemoryRecordConsumer(t.Context(), svc, MemoryRecordConsumerConfig{Workers: 1}, func(ctx context.Context, record *accesslog.Record) accesslog.Result {
 			if record.Path == "/first" {
 				close(entered)
 				<-release
-				return HandleRetry()
+				return accesslog.HandleRetry()
 			}
-			return HandleOK()
+			return accesslog.HandleOK()
 		}); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		svc.Handle(ctx, &HttpRecord{Path: "/first"})
+		svc.Handle(ctx, &accesslog.Record{Path: "/first"})
 		select {
 		case <-entered:
 		case <-ctx.Done():
 			cancel()
 			t.Fatal(ctx.Err())
 		}
-		svc.Handle(ctx, &HttpRecord{Path: "/second"})
-		svc.Handle(ctx, &HttpRecord{Path: "/third"})
+		svc.Handle(ctx, &accesslog.Record{Path: "/second"})
+		svc.Handle(ctx, &accesslog.Record{Path: "/third"})
 		if got := svc.Stats(); got.Pending != 1 || got.Processing != 1 || got.RejectedFull != 1 {
 			t.Error(got)
 		}
@@ -279,7 +281,7 @@ func TestMemoryRecordAccounting(t *testing.T) {
 		} else if err := svc.Drain(ctx); err != nil {
 			t.Error(err)
 		}
-		svc.Handle(ctx, &HttpRecord{})
+		svc.Handle(ctx, &accesslog.Record{})
 		cancel()
 		svc.Close()
 		expected := MemoryStats{Accepted: 2, RejectedFull: 1, RejectedClosed: 1, Failed: 1}
