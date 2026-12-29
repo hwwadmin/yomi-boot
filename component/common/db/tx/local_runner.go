@@ -69,7 +69,7 @@ func (r *LocalRunner) RunAutonomous(ctx context.Context, timeout time.Duration, 
 	if r.root.Statement == nil {
 		return errors.New("自治事务不可用：LocalRunner 未绑定连接池")
 	}
-	if committer, ok := r.root.Statement.ConnPool.(gorm.TxCommitter); ok && committer != nil {
+	if IsTransaction(r.root) {
 		return errors.New("自治事务须使用连接池，LocalRunner 不能由事务对象构造")
 	}
 	if timeout <= 0 {

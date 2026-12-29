@@ -53,7 +53,7 @@ type GroupConfig struct {
 	Stream        string        // Stream 是逻辑 stream 名
 	Group         string        // Group 是消费组名
 	Consumer      string        // Consumer 是本实例消费者名；同一 group 下各实例必须唯一（建议 hostname+进程号）
-	Start         string        // Start 是建组起始 id，空则 "$"（仅新消息）；常用 "0" 从头
+	Start         string        // Start 是首次建组起始 id，空则 "$"（仅新消息）；运行中丢组按 "0" 恢复
 	Count         int64         // Count 是单次拉取条数，0 使用全局默认
 	Block         time.Duration // Block 是 XREADGROUP 阻塞时长，0 使用全局默认
 	ClaimMinIdle  time.Duration // ClaimMinIdle 是 PEL 认领最小空闲，0 使用全局默认；过小会加大多实例重复投递概率

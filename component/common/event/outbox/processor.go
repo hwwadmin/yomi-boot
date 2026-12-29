@@ -20,6 +20,9 @@ import (
 	yomikafka "github.com/hwwadmin/yomi-boot/component/common/kafka"
 )
 
+// ErrTransactionMismatch 表示发件箱与死信无法在同一事务中更新。
+var ErrTransactionMismatch = errors.NewNoStack("event: 事务执行器和事件仓储必须共用同一个数据库根句柄")
+
 const (
 	sentSuccessPersistRetryTimes    = 3
 	sentSuccessPersistRetryInterval = 200 * time.Millisecond
@@ -66,6 +69,16 @@ func NewProcessor(
 	}
 	if txExecutor == nil {
 		return nil, errors.New("event: txExecutor 不能为 nil")
+	}
+	root := outboxRepo.DB
+	if root == nil || tx.IsTransaction(root) || dlq.outboxRepo == nil || dlq.outboxRepo.DB != root ||
+		dlq.dlqRepo == nil || dlq.dlqRepo.DB != root {
+		return nil, ErrTransactionMismatch
+	}
+	for _, executor := range []tx.Executor{txExecutor, dlq.txExecutor} {
+		if local, ok := executor.(*tx.LocalRunner); ok && !local.UsesRoot(root) {
+			return nil, ErrTransactionMismatch
+		}
 	}
 	workCfg := worker.WorkConfig{
 		Name:    "event.outbox.processor",
@@ -172,8 +185,10 @@ func (p *Processor) Close() {
 		return
 	}
 	p.closed = true
-	_ = p.worker.Close()
-	p.worker.Wait()
+	if p.worker != nil {
+		_ = p.worker.Close()
+		p.worker.Wait()
+	}
 }
 
 // push 将发件箱事件推送到 Kafka，成功则标记 SentSuccess，失败则写入 DLQ
@@ -188,6 +203,11 @@ func (p *Processor) push(ctx context.Context, row model.SysEventOutbox) error {
 		logger.Error(ctx, "[消息队列事件]推送失败",
 			"eventId", row.EventID, "topic", row.Topic, "error", err)
 		if txErr := p.txExecutor.Run(ctx, func(txCtx context.Context) error {
+			// 自定义执行器也必须绑定真实事务，两个仓储不能各自回退到自动提交。
+			bound, ok := tx.FromContext(txCtx, p.outboxRepo.DB)
+			if !ok || !tx.IsTransaction(bound) || p.dlq.dlqRepo.DB != p.outboxRepo.DB {
+				return ErrTransactionMismatch
+			}
 			updated, updateErr := p.outboxRepo.MarkSentFail(txCtx, row.ID, row.FetchToken)
 			if updateErr != nil {
 				return updateErr

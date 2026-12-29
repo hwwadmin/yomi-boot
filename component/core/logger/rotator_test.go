@@ -10,6 +10,40 @@ import (
 	"time"
 )
 
+func TestFileRotatorResumesPreviousDayOnRestart(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "info")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	active := filepath.Join(dir, "info.log")
+	previous := time.Now().UTC().AddDate(0, 0, -1)
+	prefix := filepath.Join(dir, previous.Format("20060102"))
+	if err := os.WriteFile(prefix+"-0000001.log", []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(active, []byte("yesterday"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(active, previous, previous); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewFileRotator(RotatorOptions{RootDir: root, LogType: "info", MaxSizeMB: 1, RetentionDays: 7, MaxBackups: 5, MaxTotalMB: 10, Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	if _, err := r.Write([]byte("today")); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{prefix + "-0000001.log": "archive", prefix + "-0000002.log": "yesterday", active: "today"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q want %q err=%v", path, got, want, err)
+		}
+	}
+}
+
 func TestFileRotator_ClosedFileWriteAndSync(t *testing.T) {
 	dir := t.TempDir()
 	rot, err := NewFileRotator(RotatorOptions{

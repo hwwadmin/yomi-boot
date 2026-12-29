@@ -164,8 +164,12 @@ func (r *FileRotator) openActive() error {
 		_ = f.Close()
 		return errors.Wrap(err, "读取日志文件信息失败")
 	}
-	now := time.Now().In(r.location)
-	r.curDate = now.Format("20060102")
+	// 重启时尚未归档的内容属于最后写入日。保留旧日期及其序号，首次写入时正常跨日滚动。
+	date := time.Now()
+	if info.Size() > 0 {
+		date = info.ModTime()
+	}
+	r.curDate = date.In(r.location).Format("20060102")
 	r.nextSeq = r.scanNextSeq(r.curDate)
 	r.file = f
 	r.size = info.Size()

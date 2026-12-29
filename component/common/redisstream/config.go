@@ -11,6 +11,7 @@
 //
 // 消费契约：每条投递只调用一次 Handler；是否当场重试或阻塞由业务在 Handler 内自行决定。
 // HandleRetry 表示不 XACK、留在 PEL 并继续拉取后续消息，再投递依赖 XAUTOCLAIM。
+// 同一消费者在批次收尾后再认领。运行中丢失消费组时从最早保留记录重建，可能重放已处理消息。
 //
 // @author zwei
 package redisstream

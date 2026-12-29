@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	kafkago "github.com/segmentio/kafka-go"
@@ -411,6 +412,59 @@ func TestConsumerHelpers_Edges(t *testing.T) {
 	if seen != "drop" {
 		t.Fatalf("观察者收到 %q", seen)
 	}
+}
+
+func TestCloseReservesManagerBeforeWaiting(t *testing.T) {
+	m := &consumerManager{entries: make(map[string]*consumerEntry)}
+	if err := m.StopAll(); err != nil {
+		t.Fatal(err)
+	}
+	start := func() error {
+		return m.Start(context.Background(), "late", ConsumerConfig{}, func(context.Context, Message) ConsumeResult { return AckOK() })
+	}
+	if err := start(); err == nil || errors.Is(err, ErrConsumerManagerClosed) {
+		t.Fatalf("StopAll 后应仍可校验配置: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entry := &consumerEntry{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	m.entries["running"] = entry
+	done := make(chan error, 1)
+	go func() { done <- m.Close() }()
+	<-ctx.Done()
+	during := start()
+	close(entry.done)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(during, ErrConsumerManagerClosed) || !errors.Is(start(), ErrConsumerManagerClosed) {
+		t.Fatalf("关闭开始后应拒绝登记: %v", during)
+	}
+}
+
+func TestRetryRestoresOriginalBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw := kafkago.Message{Topic: "orders", Key: []byte("order"), Value: []byte("abc"), Headers: []kafkago.Header{{Key: "site", Value: []byte("one")}}}
+		calls, commits := 0, 0
+		c := &consumer{reader: &scriptedReader{onCommit: func() { commits++ }}, maxHandlerRetries: 1}
+		err := c.processMessageWithRetry(context.Background(), func(_ context.Context, m Message) ConsumeResult {
+			calls++
+			if string(m.Key) != "order" || string(m.Value) != "abc" || m.Headers[0].Key != "site" || string(m.Headers[0].Value) != "one" {
+				t.Fatalf("第 %d 次收到被改写的消息: %+v", calls, m)
+			}
+			if calls == 1 {
+				m.Key[0] = 'Y'
+				m.Value[0] = 'X'
+				m.Headers[0].Key = "different"
+				m.Headers[0].Value[0] = 'Z'
+				return Retry()
+			}
+			return AckOK()
+		}, fromKafkaMessage(raw), raw)
+		if err != nil || calls != 2 || commits != 1 {
+			t.Fatalf("attempts=%d commits=%d err=%v", calls, commits, err)
+		}
+	})
 }
 
 func TestCloseContextCancelsAllBeforeWaiting(t *testing.T) {

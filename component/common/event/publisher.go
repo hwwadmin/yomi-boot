@@ -6,6 +6,7 @@ package event
 import (
 	"context"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
@@ -38,9 +39,25 @@ func NewPublisher(
 	}
 }
 
-// Publish 将事件写入发件箱，应在业务事务内调用以保证与业务数据原子提交。
+// Publish 在已有事务中要求仓储参与同一数据源的事务。裸上下文允许独立发布。
+// 需要保证业务与事件原子提交时使用 PublishInTx。
 // evt.EventID 必须全局唯一（建议使用雪花 ID）；同一 service 下重复发布会返回 ErrDuplicatePublish。
 func (p *Publisher) Publish(ctx context.Context, evt Event) error {
+	if tx.HasBinding(ctx) {
+		return p.PublishInTx(ctx, evt)
+	}
+	return p.publish(ctx, evt)
+}
+
+// PublishInTx 仅在发件箱根句柄已绑定真实事务时发布，缺少或错配事务均拒绝写入。
+func (p *Publisher) PublishInTx(ctx context.Context, evt Event) error {
+	if bound, ok := tx.FromContext(ctx, p.repo.DB); !ok || !tx.IsTransaction(bound) {
+		return ErrTransactionMismatch
+	}
+	return p.publish(ctx, evt)
+}
+
+func (p *Publisher) publish(ctx context.Context, evt Event) error {
 	if evt.EventID == "" || evt.Topic == "" ||
 		columnTooLong(evt.EventID, maxEventIDLen) ||
 		columnTooLong(evt.Topic, maxTopicLen) {

@@ -239,7 +239,7 @@ func TestClaimPending_ContinuesAfterEmptyPage(t *testing.T) {
 		got = append(got, entry.ID)
 		mu.Unlock()
 		return HandleRetry
-	}, &sync.Mutex{})
+	})
 
 	if len(got) != 1 || got[0] != "200-1" {
 		t.Fatalf("应认领空页之后的消息，实际 %v", got)
@@ -274,7 +274,7 @@ func TestClaimPending_StopsWhenCursorDoesNotAdvance(t *testing.T) {
 	c.claimPending(context.Background(), func(context.Context, Entry) HandleResult {
 		called = true
 		return HandleRetry
-	}, &sync.Mutex{})
+	})
 
 	if called {
 		t.Fatal("游标没有前进时不应继续认领后续页")
@@ -677,20 +677,14 @@ func TestConsumerManager_RejectsDuplicateID(t *testing.T) {
 	}
 }
 
-func TestClaimLoop_RecoversPanicAndStops(t *testing.T) {
+func TestClaimPendingRecoversPanicAndStops(t *testing.T) {
+	c := &consumer{cfg: resolvedGroupConfig{logicalStream: "s", group: "g"}}
+	// nil 客户端触发认领阶段 panic，不应影响读循环后续处理。
+	c.claimPending(context.Background(), func(context.Context, Entry) HandleResult { return HandleAck })
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &consumer{cfg: resolvedGroupConfig{claimInterval: time.Hour, logicalStream: "s", group: "g"}}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c.claimLoop(ctx, func(context.Context, Entry) HandleResult { return HandleAck }, &sync.Mutex{})
-	}()
-	time.Sleep(30 * time.Millisecond)
 	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("claimLoop 未在取消后退出")
+	if err := c.run(ctx, func(context.Context, Entry) HandleResult { return HandleAck }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run 取消后应退出: %v", err)
 	}
 }
 

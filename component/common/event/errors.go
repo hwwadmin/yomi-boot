@@ -3,7 +3,10 @@
 // @author zwei
 package event
 
-import "github.com/hwwadmin/yomi-boot/component/core/errors"
+import (
+	"github.com/hwwadmin/yomi-boot/component/common/event/outbox"
+	"github.com/hwwadmin/yomi-boot/component/core/errors"
+)
 
 // ErrDuplicatePublish 表示同一 service 下 eventId 重复发布
 var ErrDuplicatePublish = errors.NewNoStack("event: 消息队列事件重复发布")
@@ -11,5 +14,5 @@ var ErrDuplicatePublish = errors.NewNoStack("event: 消息队列事件重复发�
 // ErrEventInvalid 表示事件参数不合法
 var ErrEventInvalid = errors.NewNoStack("event: 事件参数不合法")
 
-// ErrTransactionMismatch 表示事件仓储无法取得执行器开启的事务，不能确认消费。
-var ErrTransactionMismatch = errors.NewNoStack("event: 事务执行器和事件仓储必须共用同一个数据库根句柄")
+// ErrTransactionMismatch 表示事件仓储无法取得执行器开启的事务。
+var ErrTransactionMismatch = outbox.ErrTransactionMismatch

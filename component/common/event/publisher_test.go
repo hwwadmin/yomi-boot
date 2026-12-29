@@ -10,13 +10,52 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/common/db"
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
+	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
+
+	"gorm.io/gorm"
 )
+
+func TestPublisherRequiresMatchingTransaction(t *testing.T) {
+	conn, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	ids := sequentialIDs(100)
+	pub := NewPublisher(repo.NewOutboxRepo(conn), cfg.Runtime{ServiceName: "svc"}, &ids, enums.MySQL)
+	ctx := context.Background()
+	evt := Event{EventID: "rollback", Topic: "orders"}
+	if err := pub.PublishInTx(ctx, evt); !errors.Is(err, ErrTransactionMismatch) {
+		t.Fatalf("裸上下文不能用于事务发布: %v", err)
+	}
+	if err := pub.Publish(tx.WithContext(ctx, conn, conn), evt); !errors.Is(err, ErrTransactionMismatch) {
+		t.Fatalf("不能将连接池作为事务绑定: %v", err)
+	}
+	wrong := tx.NewLocalRunner(conn.Session(&gorm.Session{}))
+	if err := wrong.Run(ctx, func(c context.Context) error { return pub.Publish(c, evt) }); !errors.Is(err, ErrTransactionMismatch) {
+		t.Fatalf("错配的业务事务不应退回独立发布: %v", err)
+	}
+	abort := errors.New("rollback")
+	err := tx.NewLocalRunner(conn).Run(ctx, func(c context.Context) error {
+		if err := pub.PublishInTx(c, evt); err != nil {
+			return err
+		}
+		return abort
+	})
+	if !errors.Is(err, abort) {
+		t.Fatal(err)
+	}
+	var n int64
+	if err := conn.Model(&model.SysEventOutbox{}).Count(&n).Error; err != nil || n != 0 {
+		t.Fatalf("回滚后残留发件箱记录=%d err=%v", n, err)
+	}
+	if err := pub.Publish(ctx, evt); err != nil {
+		t.Fatalf("独立发布应继续可用: %v", err)
+	}
+}
 
 func TestPublisherDistinguishesPrimaryConflictAndDeletedEvent(t *testing.T) {
 	conn, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))

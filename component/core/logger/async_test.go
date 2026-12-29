@@ -15,8 +15,39 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type flushStepWriter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w *flushStepWriter) Write(b []byte) (int, error) {
+	w.entered <- struct{}{}
+	<-w.release
+	return len(b), nil
+}
+
+func TestFlushUsesOneDeadlineForQueueAndBarrier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &flushStepWriter{entered: make(chan struct{}, 2), release: make(chan struct{})}
+		s := newAsyncSink("slow", w, 1)
+		defer func() { close(w.release); s.Stop() }()
+		hub := &logHub{sinks: []*asyncSink{s}}
+		_, _ = s.Write([]byte("first"))
+		<-w.entered
+		_, _ = s.Write([]byte("second"))
+		go func() { time.Sleep(80 * time.Millisecond); w.release <- struct{}{} }()
+		const budget = 100 * time.Millisecond
+		start := time.Now()
+		err := hub.Flush(budget)
+		if elapsed := time.Since(start); err == nil || elapsed != budget {
+			t.Fatalf("总预算=%v 耗时=%v 错误=%v", budget, elapsed, err)
+		}
+	})
+}
 
 // gateWriter 首次 Write 阻塞直至 release 关闭，用于把消费协程钉在写入点
 type gateWriter struct {

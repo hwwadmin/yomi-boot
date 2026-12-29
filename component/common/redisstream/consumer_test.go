@@ -70,9 +70,133 @@ func TestDefaultPublisherRetainsUnreadAndPendingAcrossBacklog(t *testing.T) {
 	c.claimPending(ctx, func(_ context.Context, entry Entry) HandleResult {
 		replayed = entry.ID
 		return HandleAck
-	}, new(sync.Mutex))
+	})
 	if replayed != first {
 		t.Fatalf("待确认的消息未重投: got=%s want=%s", replayed, first)
+	}
+}
+
+func TestConsumerRecreatesMissingGroupWithoutSkippingGap(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	components, err := NewComponents(Config{BlockMS: 50, ClaimIntervalMS: 100}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = components.Close() }()
+	const stream = "recreate"
+	got := make(chan string, 4)
+	err = components.Consumer.Start(ctx, "record", GroupConfig{Stream: stream, Group: "g", Consumer: "worker", Start: "$"}, func(_ context.Context, e Entry) HandleResult {
+		got <- string(e.Payload())
+		return HandleAck
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case value := <-got:
+			if value != want {
+				t.Fatalf("got %q want %q", value, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("等待 %q 超时", want)
+		}
+	}
+	if _, err := components.Publisher.AddBytes(ctx, stream, []byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	expect("before")
+	for {
+		pending, err := client.XPending(ctx, stream, "g").Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pending.Count == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// 在同一 Redis 事务中重建流并写入消息，确保消费组恢复前已经有新消息。
+	if _, err := client.TxPipelined(ctx, func(pipe redisv9.Pipeliner) error {
+		pipe.Del(ctx, stream)
+		pipe.XAdd(ctx, &redisv9.XAddArgs{Stream: stream, Values: map[string]any{PayloadField: "during"}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expect("during")
+	if _, err := components.Publisher.AddBytes(ctx, stream, []byte("after")); err != nil {
+		t.Fatal(err)
+	}
+	expect("after")
+}
+
+func TestConsumerDoesNotClaimItsActiveBatch(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	components, err := NewComponents(Config{BlockMS: 50, Count: 2, ClaimMinIdleMS: 80, ClaimIntervalMS: 30}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = components.Close() }()
+	const stream = "active-batch"
+	for _, s := range []string{"dead", "slow"} {
+		if _, err := components.Publisher.AddBytes(ctx, stream, []byte(s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slow := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	err = components.Consumer.Start(ctx, "one", GroupConfig{Stream: stream, Group: "g", Consumer: "one", Start: "0"}, func(ctx context.Context, e Entry) HandleResult {
+		calls.Add(1)
+		if string(e.Payload()) == "dead" {
+			return HandleDead
+		}
+		slow <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return HandleRetry
+		case <-release:
+			return HandleAck
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-slow:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// 跨过认领空闲阈值和多个认领间隔，首条已写死信但整批仍待确认。
+	time.Sleep(250 * time.Millisecond)
+	pending, err := client.XPendingExt(ctx, &redisv9.XPendingExtArgs{Stream: stream, Group: "g", Start: "-", End: "+", Count: 2}).Result()
+	close(release)
+	if err != nil || len(pending) != 2 || pending[0].RetryCount != 1 || pending[1].RetryCount != 1 {
+		t.Fatalf("不应重新认领本批消息: %+v err=%v", pending, err)
+	}
+	for {
+		pel, err := client.XPending(ctx, stream, "g").Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pel.Count == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := components.Consumer.Stop("one"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := client.XLen(ctx, stream+"_dead").Result(); err != nil || n != 1 || calls.Load() != 2 {
+		t.Fatalf("调用=%d 死信=%d err=%v", calls.Load(), n, err)
 	}
 }
 
@@ -580,8 +704,7 @@ func TestConsumer_StartSucceedsWhenGroupExists(t *testing.T) {
 func TestConsumer_RunPanicExitsWithoutDeadlock(t *testing.T) {
 	t.Parallel()
 
-	// 以 nil client 构造 run 体内 panic（该路径现实中不可达，仅用于固化 defer 顺序约束）：
-	// panic 发生时 ctx 尚未取消，若 wg.Wait 先于 cancel 执行将永久阻塞、done 永不关闭
+	// 以 nil client 构造 run 体内 panic，确认退出不依赖外部取消。
 	c := &consumer{
 		cfg: resolvedGroupConfig{
 			streamKey:     "panic",
@@ -607,7 +730,7 @@ func TestConsumer_RunPanicExitsWithoutDeadlock(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("run panic deadlocked: wg.Wait blocked before cancel")
+		t.Fatal("run panic 后未退出")
 	}
 }
 
@@ -683,9 +806,7 @@ func TestConsumer_ClaimPending(t *testing.T) {
 	}
 }
 
-// TestConsumer_ClaimLoopTickerReclaimsPending 验证 claimLoop ticker 周期触发的 PEL 回收。
-// 消息在 Start 前已被 old-worker 投递且未 ACK：启动首轮 claimOnce（仅执行一次）完成首次投递，
-// handler 返回 Retry 留在 PEL；读循环只读新消息碰不到它，因此二次投递只能来自 ticker 触发的 claimOnce。
+// 首轮认领返回 Retry 后，即使没有新消息，下一轮也应按认领间隔重试。
 func TestConsumer_ClaimLoopTickerReclaimsPending(t *testing.T) {
 	t.Parallel()
 	client, cleanup := redistest.NewClient(t)
@@ -719,7 +840,7 @@ func TestConsumer_ClaimLoopTickerReclaimsPending(t *testing.T) {
 	zero := int64(0)
 	cfg := Config{
 		DefaultMaxLen:   &zero,
-		BlockMS:         100,
+		BlockMS:         10000,
 		Count:           10,
 		ClaimMinIdleMS:  30,
 		ClaimIntervalMS: 100,
@@ -747,7 +868,7 @@ func TestConsumer_ClaimLoopTickerReclaimsPending(t *testing.T) {
 		n := deliveries[entry.ID]
 		mu.Unlock()
 		if n == 1 {
-			// 首次投递不确认，留在 PEL 等待下一轮 ticker 回收
+			// 首次投递不确认，留在 PEL 等待下一轮回收。
 			return HandleRetry
 		}
 		select {
@@ -766,7 +887,7 @@ func TestConsumer_ClaimLoopTickerReclaimsPending(t *testing.T) {
 			t.Fatalf("claimed id=%s want %s", got, id)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for ticker reclaim")
+		t.Fatal("timeout waiting for periodic reclaim")
 	}
 
 	// 二次投递并 ACK 后 PEL 应清空
@@ -781,7 +902,7 @@ func TestConsumer_ClaimLoopTickerReclaimsPending(t *testing.T) {
 			if err == nil {
 				count = pending.Count
 			}
-			t.Fatalf("pending not cleared after ticker reclaim, err=%v count=%d", err, count)
+			t.Fatalf("pending not cleared after periodic reclaim, err=%v count=%d", err, count)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

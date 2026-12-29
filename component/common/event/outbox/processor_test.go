@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
@@ -84,12 +85,13 @@ func newTestProcessor(
 ) (*Processor, *gorm.DB, func()) {
 	t.Helper()
 	gormDB, outboxRepo, dlqRepo, cleanup := newOutboxTestDB(t)
+	runner := tx.NewLocalRunner(gormDB)
 	p := &Processor{
 		cfg:            cfg.Runtime{ServiceName: "svc"},
 		outboxRepo:     outboxRepo,
-		dlq:            NewDlqHandler(cfg.Runtime{ServiceName: "svc"}, outboxRepo, dlqRepo, pub, passthroughExecutor{}, snowflaketest.NewTestGenerator()),
+		dlq:            NewDlqHandler(cfg.Runtime{ServiceName: "svc"}, outboxRepo, dlqRepo, pub, runner, snowflaketest.NewTestGenerator()),
 		kafkaPublisher: pub,
-		txExecutor:     passthroughExecutor{},
+		txExecutor:     runner,
 		worker:         w,
 		queueSize:      256,
 	}
@@ -126,6 +128,63 @@ func TestProcessorNilSafe(t *testing.T) {
 }
 
 // TestNewProcessorValidation 验证必填依赖校验
+func TestProcessorKeepsFailureAndDeadLetterAtomic(t *testing.T) {
+	db, r, d, done := newOutboxTestDB(t)
+	defer done()
+	ctx := context.Background()
+	runtime := cfg.Runtime{ServiceName: "svc", SentThreadCount: 1}
+	pub := &stubPublisher{err: errors.New("send failed")}
+	idErr := errors.New("DLQ ID unavailable")
+	runner := tx.NewLocalRunner(db)
+	other := db.Session(&gorm.Session{})
+	dlq := NewDlqHandler(runtime, r, d, pub, runner, errIDGen{err: idErr})
+	reject := func(handler *DlqHandler, exec tx.Executor) {
+		t.Helper()
+		p, err := NewProcessor(runtime, r, handler, pub, exec, ctx)
+		if p != nil {
+			p.Close()
+		}
+		if !errors.Is(err, ErrTransactionMismatch) {
+			t.Fatalf("未拦截错误事务根: %v", err)
+		}
+	}
+	reject(dlq, tx.NewLocalRunner(other))
+	reject(NewDlqHandler(runtime, r, repo.NewOutboxDlqRepo(other), pub, runner, nil), runner)
+	reject(NewDlqHandler(runtime, r, d, pub, tx.NewLocalRunner(other), nil), runner)
+
+	row := model.SysEventOutbox{ID: 120, ServiceName: "svc", Topic: "orders", EventID: "failed", Status: model.OutboxStatusPending}
+	if err := r.Insert(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	ids, token, err := r.MarkFetchedBatch(ctx, []int64{row.ID}, time.Now().Add(-10*time.Minute))
+	if err != nil || len(ids) != 1 || token == "" {
+		t.Fatalf("认领失败: %v", err)
+	}
+	row.FetchToken = token
+	row.Status = model.OutboxStatusFetched
+	for _, tc := range []struct {
+		exec tx.Executor
+		want error
+	}{{passthroughExecutor{}, ErrTransactionMismatch}, {runner, idErr}} {
+		p, err := NewProcessor(runtime, r, dlq, pub, tc.exec, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = p.push(ctx, row)
+		p.Close()
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("推送失败应返回 %v，实际 %v", tc.want, err)
+		}
+		var current model.SysEventOutbox
+		if err := db.First(&current, row.ID).Error; err != nil || current.Status != model.OutboxStatusFetched || current.FetchToken != token {
+			t.Fatalf("写死信失败不应独立提交状态: %+v err=%v", current, err)
+		}
+	}
+	if n, err := r.ResetFetchedTimeout(ctx, "svc", time.Now().Add(-5*time.Minute), 20); err != nil || n != 1 {
+		t.Fatalf("已认领消息应能回收: n=%d err=%v", n, err)
+	}
+}
+
 func TestNewProcessorValidation(t *testing.T) {
 	ctx := context.Background()
 	runtime := cfg.Runtime{ServiceName: "svc"}

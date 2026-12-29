@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
+	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
@@ -393,6 +394,56 @@ func TestNewAndStartSuccessRunsOutboxPipeline(t *testing.T) {
 }
 
 // TestComponentsStartAndClose 验证后台任务可正常启动并关闭
+func TestComponentsStartAfterCanceledContext(t *testing.T) {
+	db, done := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	defer done()
+	c, err := NewComponents(Deps{
+		DB: db, TxExecutor: tx.NewLocalRunner(db), KafkaPublisher: &stubPublisher{},
+		DistLockFactory: newTestLockFactory(t), IDGenerator: snowflaketest.NewTestGenerator(),
+		DbType: enums.MySQL, AppName: "startup-retry",
+	}, Config{OutboxEnabled: true, FetchFrequencyMS: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.Start(canceled); !errors.Is(err, context.Canceled) || c.started || c.processor != nil {
+		t.Fatalf("错误的启动状态: started=%v err=%v", c.started, err)
+	}
+	live, stop := context.WithCancel(context.Background())
+	defer stop()
+	if err := c.Start(live); err != nil {
+		t.Fatal(err)
+	}
+	first := c.processor
+	stop()
+	ctx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelWait()
+	if err := c.Start(ctx); err != nil || c.processor == first {
+		t.Fatalf("父上下文结束后应重建处理器: %v", err)
+	}
+	if err := c.Publisher.Publish(ctx, Event{EventID: "after-retry", Topic: "orders"}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		var row model.SysEventOutbox
+		if err := db.WithContext(ctx).First(&row, "event_id = ?", "after-retry").Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.Status == model.OutboxStatusSentSuccess {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(context.Background()); err == nil {
+		t.Fatal("关闭后不能假装启动成功")
+	}
+}
+
 func TestComponentsStartAndClose(t *testing.T) {
 	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
 	defer cleanup()

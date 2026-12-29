@@ -125,7 +125,7 @@ func (m *ConsumerManager) Start(
 		runtime: m.runtime,
 		cfg:     resolved,
 	}
-	if err := c.ensureGroup(parentCtx); err != nil {
+	if err := c.ensureGroup(parentCtx, resolved.start); err != nil {
 		return err
 	}
 
@@ -313,32 +313,14 @@ type consumer struct {
 	cfg     resolvedGroupConfig // cfg 是已解析的订阅参数
 }
 
-// run 阻塞执行消费循环，并启动独立 claim 协程回收 PEL。
-// processMu 仅串行化 Handler 调用；XACK/dead 等 Redis 收尾在锁外执行，避免故障退避拖死 claim。
+// run 在同一循环中轮流读取新消息和认领待处理消息。必须先结束整批处理和确认，
+// 再启动下一轮 XAUTOCLAIM，避免认领自己仍在处理或尚未批量确认的消息。
 func (c *consumer) run(ctx context.Context, handler Handler) error {
-	ctx, cancel := context.WithCancel(ctx)
-
-	var processMu sync.Mutex
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				logger.Error(ctx, "Redis Stream claimLoop goroutine panic",
-					"stream", c.cfg.logicalStream,
-					"group", c.cfg.group,
-					"panic", r,
-				)
-			}
-		}()
-		c.claimLoop(ctx, handler, &processMu)
-	}()
-
-	// defer 后注册先执行：任何退出路径（含 panic）先 cancel 让 claim 协程可退出，再 wg.Wait 等待，
-	// 避免 panic 时 ctx 未取消导致 wg.Wait 永久阻塞、done 永不关闭
-	defer wg.Wait()
-	defer cancel()
+	interval := c.cfg.claimInterval
+	if interval <= 0 {
+		interval = defaultClaimIntervalMS * time.Millisecond
+	}
+	var nextClaim time.Time
 
 	delay := jitterDelay(consumerRetryInitialDelay)
 	for {
@@ -346,12 +328,24 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 			return err
 		}
 
+		if !time.Now().Before(nextClaim) {
+			c.claimPending(ctx, handler)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			nextClaim = time.Now().Add(interval)
+		}
+		// 不能让阻塞读取推迟定期认领。Redis 的 BLOCK 单位是毫秒，0 代表无限等待。
+		block := c.cfg.block
+		if remaining := time.Until(nextClaim); block == 0 || block > remaining {
+			block = remaining
+		}
 		streams, err := c.client.XReadGroup(ctx, &redisv9.XReadGroupArgs{
 			Group:    c.cfg.group,
 			Consumer: c.cfg.consumer,
 			Streams:  []string{c.cfg.streamKey, ">"},
 			Count:    c.cfg.count,
-			Block:    c.cfg.block,
+			Block:    max(time.Millisecond, block),
 		}).Result()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -361,6 +355,15 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 				// 阻塞超时无消息说明 Redis 仍可用，重置退避
 				delay = jitterDelay(consumerRetryInitialDelay)
 				continue
+			}
+			if redisv9.HasErrorPrefix(err, "NOGROUP") {
+				// 运行中丢失进度时使用最早保留记录，不能用首次建组的 $ 跳过故障期间的写入。
+				err = c.ensureGroup(ctx, "0")
+				if err == nil {
+					logger.Warn(ctx, "Redis Stream 消费组丢失，已恢复，可能重放保留消息", "stream", c.cfg.logicalStream, "group", c.cfg.group)
+					delay = jitterDelay(consumerRetryInitialDelay)
+					continue
+				}
 			}
 			logger.Warn(ctx, "Redis Stream XREADGROUP 失败，准备重试",
 				"error", err,
@@ -375,57 +378,30 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 
 		delay = jitterDelay(consumerRetryInitialDelay)
 		for _, stream := range streams {
-			if err := c.processMessages(ctx, handler, stream.Messages, &processMu); err != nil {
+			if err := c.processMessages(ctx, handler, stream.Messages); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-// claimLoop 独立周期执行 XAUTOCLAIM；与读循环共享 processMu 保证 handler 串行
-func (c *consumer) claimLoop(ctx context.Context, handler Handler, processMu *sync.Mutex) {
-	ticker := time.NewTicker(c.cfg.claimInterval)
-	defer ticker.Stop()
-
-	claimOnce := func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logger.Error(ctx, "Redis Stream claim 执行 panic",
-					"stream", c.cfg.logicalStream,
-					"group", c.cfg.group,
-					"panic", r,
-				)
-			}
-		}()
-		c.claimPending(ctx, handler, processMu)
-	}
-
-	claimOnce()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			claimOnce()
-		}
-	}
-}
-
-// ensureGroup 创建消费组（MKSTREAM）；组已存在时忽略 BUSYGROUP
-func (c *consumer) ensureGroup(ctx context.Context) error {
-	err := c.client.XGroupCreateMkStream(ctx, c.cfg.streamKey, c.cfg.group, c.cfg.start).Err()
-	if err == nil {
-		return nil
-	}
-	if isBusyGroup(err) {
+// ensureGroup 仅建组，遇到其他实例已创建的组时不能重置其进度。
+func (c *consumer) ensureGroup(ctx context.Context, start string) error {
+	err := c.client.XGroupCreateMkStream(ctx, c.cfg.streamKey, c.cfg.group, start).Err()
+	if err == nil || isBusyGroup(err) {
 		return nil
 	}
 	return errors.Wrap(err, "创建消费组失败 stream=%s group=%s", c.cfg.logicalStream, c.cfg.group)
 }
 
-// claimPending 通过 XAUTOCLAIM 回收空闲过久的 PEL 消息并交给 handler；
-// 仅在调用 Handler 时持有 processMu，XACK 等 Redis 收尾在锁外执行
-func (c *consumer) claimPending(ctx context.Context, handler Handler, processMu *sync.Mutex) {
+// claimPending 回收空闲超过阈值的 PEL 消息。一轮认领异常不能中断新消息消费。
+func (c *consumer) claimPending(ctx context.Context, handler Handler) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(ctx, "Redis Stream claim 执行 panic",
+				"stream", c.cfg.logicalStream, "group", c.cfg.group, "panic", r)
+		}
+	}()
 	start := "0-0"
 	for {
 		if ctx.Err() != nil {
@@ -449,7 +425,7 @@ func (c *consumer) claimPending(ctx context.Context, handler Handler, processMu 
 			}
 			return
 		}
-		if err := c.processMessages(ctx, handler, messages, processMu); err != nil {
+		if err := c.processMessages(ctx, handler, messages); err != nil {
 			return
 		}
 		// 空列表只表示这一页没有认领到消息。Redis 7 扫满 COUNT*10 条尚未空闲的 PEL 时
@@ -468,7 +444,6 @@ func (c *consumer) processMessages(
 	ctx context.Context,
 	handler Handler,
 	messages []redisv9.XMessage,
-	processMu *sync.Mutex,
 ) error {
 	if len(messages) == 0 {
 		return nil
@@ -480,17 +455,11 @@ func (c *consumer) processMessages(
 			ID:     msg.ID,
 			Values: stringifyValues(msg.Values),
 		}
-		// 等待另一条消息的处理锁期间也可能收到 Stop，不能启动新的业务调用。
+		// 已收到 Stop 时不能启动新的业务调用。
 		if ctx.Err() != nil {
-			break
-		}
-		processMu.Lock()
-		if ctx.Err() != nil {
-			processMu.Unlock()
 			break
 		}
 		result := invokeHandler(ctx, handler, entry)
-		processMu.Unlock()
 
 		shouldAck, err := c.finalizeHandleResult(ctx, entry, result)
 		if err != nil {

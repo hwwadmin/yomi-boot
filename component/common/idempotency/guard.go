@@ -161,6 +161,10 @@ func execute[T any](
 		return zero, errors.Sentinel(ErrGuardNotReady)
 	}
 	// 在缓存和 DB 回放前拒绝错误接线。Session 派生句柄即使共享连接池也使用不同的事务键。
+	// 事务对象不能充当根句柄，否则保存点成功会被当成真正提交并写入 Redis。
+	if tx.IsTransaction(g.repo.DB) {
+		return zero, errors.Sentinel(ErrTransactionMismatch)
+	}
 	if local, ok := txRunner.(*tx.LocalRunner); ok && !local.UsesRoot(g.repo.DB) {
 		return zero, errors.Sentinel(ErrTransactionMismatch)
 	}
@@ -172,7 +176,7 @@ func execute[T any](
 	if nested && !txRunner.InTx(ctx) {
 		return zero, errors.Sentinel(ErrNotInTx)
 	}
-	if bound, ok := tx.FromContext(ctx, g.repo.DB); ok != nested || (ok && bound == nil) {
+	if bound, ok := tx.FromContext(ctx, g.repo.DB); ok != nested || (ok && !tx.IsTransaction(bound)) {
 		return zero, errors.Sentinel(ErrTransactionMismatch)
 	}
 	// biz_id、biz_sub_id 先做格式校验，再拼 Redis 键。含冒号的两段会合成同一条缓存。
@@ -226,7 +230,7 @@ func execute[T any](
 		// （嵌套形态复用外层事务，回滚由最外层执行）
 		if err := txRunner.Run(runCtx, func(txCtx context.Context) error {
 			// 自定义 Runner 也必须绑定仓储的根句柄，避免 tx.Exec 回退到事务外。
-			if bound, ok := tx.FromContext(txCtx, g.repo.DB); !ok || bound == nil {
+			if bound, ok := tx.FromContext(txCtx, g.repo.DB); !ok || !tx.IsTransaction(bound) {
 				return errors.Sentinel(ErrTransactionMismatch)
 			}
 			var innerErr error

@@ -56,6 +56,7 @@ type consumerManager struct {
 	runtimeCfg consumerRuntime           // runtimeCfg 是 Kafka 消费者运行时配置
 	mu         sync.Mutex                // mu 保护 entries 并发访问
 	entries    map[string]*consumerEntry // entries 是按标识管理的消费者实例
+	closed     bool                      // 和 entries 共用 mu，关闭后不再接受 Start
 }
 
 // ConsumerService 表示 Kafka 消费者管理能力接口
@@ -64,9 +65,9 @@ type ConsumerService interface {
 	Start(parentCtx context.Context, id string, cfg ConsumerConfig, handler ConsumeHandler) error
 	// Stop 停止并移除指定消费者
 	Stop(id string) error
-	// StopAll 停止并移除全部消费者
+	// StopAll 停止当前全部消费者，之后仍可 Start
 	StopAll() error
-	// Close 停止全部消费者并释放管理器
+	// Close 停止全部消费者并永久关闭管理器
 	Close() error
 }
 
@@ -174,17 +175,25 @@ func (m *consumerManager) Stop(id string) error {
 
 // StopAll 停止并移除全部消费者
 func (m *consumerManager) StopAll() error {
-	return m.CloseContext(context.Background())
+	return m.stopAll(context.Background(), false)
 }
 
 // Close 停止全部消费者并释放管理器
 func (m *consumerManager) Close() error {
-	return m.StopAll()
+	return m.CloseContext(context.Background())
 }
 
 // CloseContext 先通知所有消费者停止，再按调用方的剩余时间等待，避免慢 handler 阻塞其他消费者的取消。
 func (m *consumerManager) CloseContext(ctx context.Context) error {
+	return m.stopAll(ctx, true)
+}
+
+func (m *consumerManager) stopAll(ctx context.Context, permanent bool) error {
 	m.mu.Lock()
+	if permanent {
+		m.closed = true
+	}
+	// 前一次关闭可能只完成了取消通知，后续 Close 仍须等待尚未退出的实例。
 	entries := make([]*consumerEntry, 0, len(m.entries))
 	for _, entry := range m.entries {
 		entries = append(entries, entry)
@@ -217,6 +226,9 @@ func (m *consumerManager) register(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return nil, nil, errors.Sentinel(ErrConsumerManagerClosed)
+	}
 	if _, exists := m.entries[id]; exists {
 		return nil, nil, errors.Newf("kafka 消费者已存在: %s", id)
 	}
@@ -240,15 +252,14 @@ func (m *consumerManager) register(
 
 // finish 在消费者协程退出时清理登记信息并关闭资源
 func (m *consumerManager) finish(id string, entry *consumerEntry) {
-	defer close(entry.done)
-	defer func() {
-		_ = entry.consumer.close()
-	}()
-
+	// 连接释放期间仍保留登记，确保 Close 能等待它，且同名订阅不会提前启动。
+	entry.cancel()
+	_ = entry.consumer.close()
 	m.mu.Lock()
 	if current, ok := m.entries[id]; ok && current == entry {
 		delete(m.entries, id)
 	}
+	close(entry.done)
 	m.mu.Unlock()
 }
 
@@ -299,7 +310,12 @@ func (c *consumer) processMessageWithRetry(
 	retries := 0
 	delay := jitterDelay(consumerRetryInitialDelay)
 	for {
-		result := invokeConsumeHandler(ctx, handler, msg)
+		// 保留原始消息用于重试，避免处理器原地改写切片污染后续投递。
+		attempt := msg
+		attempt.Key = cloneBytes(msg.Key)
+		attempt.Value = cloneBytes(msg.Value)
+		attempt.Headers = cloneHeaders(msg.Headers)
+		result := invokeConsumeHandler(ctx, handler, attempt)
 		if result != ConsumeOK && result != ConsumeRetry && result != ConsumeRetryManaged && result != ConsumeDrop {
 			logger.Warn(ctx, "Kafka 消费结果未知，已按可重试处理", "status", result.String())
 			result = ConsumeRetry

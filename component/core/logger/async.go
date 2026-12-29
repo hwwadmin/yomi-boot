@@ -99,9 +99,12 @@ func (s *asyncSink) Flush(timeout time.Duration) error {
 		return nil
 	}
 	barrier := sinkTask{done: make(chan struct{})}
+	// 入队与等候屏障共用剩余预算，不能在入队成功后重置计时器。
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case s.queue <- barrier:
-	case <-time.After(timeout):
+	case <-timer.C:
 		return errors.Newf("logger: sink[%s] flush 入队超时（队列已满）", s.name)
 	}
 	select {
@@ -110,7 +113,7 @@ func (s *asyncSink) Flush(timeout time.Duration) error {
 	case <-s.done:
 		// 屏障排到前 sink 已停止：停止路径自身会排空队列
 		return nil
-	case <-time.After(timeout):
+	case <-timer.C:
 		return errors.Newf("logger: sink[%s] flush 超时", s.name)
 	}
 }

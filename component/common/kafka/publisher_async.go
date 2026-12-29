@@ -123,19 +123,21 @@ func (p *asyncPublisher) enqueue(ctx context.Context, send func(context.Context)
 
 // clonePublishRequest 深拷贝发布请求，避免异步执行时与调用方共享底层字节切片
 func clonePublishRequest(req PublishRequest) PublishRequest {
-	cloned := PublishRequest{
-		Topic: req.Topic,
-		Key:   cloneBytes(req.Key),
-		Value: cloneBytes(req.Value),
+	return PublishRequest{
+		Topic:   req.Topic,
+		Key:     cloneBytes(req.Key),
+		Value:   cloneBytes(req.Value),
+		Headers: cloneHeaders(req.Headers),
 	}
-	if len(req.Headers) > 0 {
-		cloned.Headers = make([]Header, len(req.Headers))
-		for i, header := range req.Headers {
-			cloned.Headers[i] = Header{
-				Key:   header.Key,
-				Value: cloneBytes(header.Value),
-			}
-		}
+}
+
+func cloneHeaders(headers []Header) []Header {
+	if headers == nil {
+		return nil
+	}
+	cloned := make([]Header, len(headers))
+	for i, h := range headers {
+		cloned[i] = Header{Key: h.Key, Value: cloneBytes(h.Value)}
 	}
 	return cloned
 }
