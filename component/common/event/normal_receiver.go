@@ -43,7 +43,8 @@ func (r *NormalReceiver) WrapHandler(fn func(ctx context.Context, evt Event) err
 				"eventId", evt.EventID, "topic", evt.Topic)
 		}
 
-		if err := fn(ctx, evt); err != nil {
+		// 普通消费的 panic 和返回错误遵循同一确认策略，避免落入 Kafka 通用重试。
+		if err := invokeEventHandler(fn, ctx, evt); err != nil {
 			logger.Error(ctx, "[消息队列事件]消费异常", "message", string(msg.Value), "error", err)
 		}
 		return yomikafka.AckOK()

@@ -7,8 +7,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -26,21 +28,25 @@ func NewRepository(dbConn *gorm.DB) *Repository {
 
 // TryInsert 以「冲突即空操作」语义插入幂等记录以抢占处理权
 //
-// 抢占成功返回 claimed=true；唯一键 uk_biz(biz_id, biz_sub_id) 冲突时返回 claimed=false 且
-// err 为 nil。冲突不报错、事务不中止——PG 的语句级中止会让同事务的后续兜底查询必然失败
-// （25P02 transaction aborted），因此统一改用：PG 为 ON CONFLICT DO NOTHING，
-// MySQL 为 ON DUPLICATE KEY UPDATE 主键自赋值的空更新，两个方言行为一致。
-// 注意：MySQL DSN 若开启 clientFoundRows，冲突的 RowsAffected 为 1 会被误判为抢占成功，
-// 后续 MarkCompleted 按 id 校验 RowsAffected 会兜底报错回滚，业务不会重复执行。
+// MySQL 直接插入并识别重复键，避免 clientFoundRows 将冲突的空更新也报告为 1 行。
+// PostgreSQL 保留 ON CONFLICT，防止唯一键异常中止当前事务、无法反查。
 func (r *Repository) TryInsert(ctx context.Context, row *SysBiz) (bool, error) {
-	result := tx.Exec(ctx, r.DB).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "biz_id"}, {Name: "biz_sub_id"}},
-		DoNothing: true,
-	}).Create(row)
+	query := tx.Exec(ctx, r.DB)
+	isMySQL := query.Name() == "mysql"
+	if !isMySQL {
+		query = query.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "biz_id"}, {Name: "biz_sub_id"}},
+			DoNothing: true,
+		})
+	}
+	result := query.Create(row)
 	if result.Error != nil {
+		if isMySQL && db.IsDuplicateKey(result.Error, enums.MySQL) {
+			return false, nil
+		}
 		return false, errors.Wrap(result.Error, "插入幂等记录失败")
 	}
-	return result.RowsAffected > 0, nil
+	return result.RowsAffected == 1, nil
 }
 
 // FindByKey 按幂等键查询，记录不存在时返回 nil, nil
@@ -64,12 +70,19 @@ func (r *Repository) FindByKey(ctx context.Context, bizID, bizSubID string) (*Sy
 
 // MarkCompleted 标记完成并缓存响应
 func (r *Repository) MarkCompleted(ctx context.Context, id int64, responseData []byte) error {
-	result := tx.Exec(ctx, r.DB).Model(&SysBiz{}).
-		Where("id = ? AND status = ?", id, StatusProcessing).
-		Updates(map[string]any{
-			"status":        StatusCompleted,
-			"response_data": responseData,
-		})
+	return r.markCompleted(ctx, id, nil, responseData)
+}
+
+func (r *Repository) markCompleted(ctx context.Context, id int64, key *Key, responseData []byte) error {
+	query := tx.Exec(ctx, r.DB).Model(&SysBiz{}).
+		Where("id = ? AND status = ?", id, StatusProcessing)
+	if key != nil {
+		query = query.Where("biz_id = ? AND biz_sub_id = ?", key.BizID, key.BizSubID)
+	}
+	result := query.Updates(map[string]any{
+		"status":        StatusCompleted,
+		"response_data": responseData,
+	})
 	if result.Error != nil {
 		return errors.Wrap(result.Error, "更新幂等记录状态失败")
 	}

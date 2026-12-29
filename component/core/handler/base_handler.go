@@ -2,6 +2,8 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
@@ -9,16 +11,47 @@ import (
 	sharederr "github.com/hwwadmin/yomi-boot/component/core/shared/error"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
+	ginjson "github.com/gin-gonic/gin/codec/json"
 )
 
 // BindJSON 绑定请求体 JSON，失败时写入业务异常并返回 false
 func BindJSON(c *gin.Context, input any) bool {
-	if err := c.ShouldBindJSON(input); err != nil {
+	if err := bindSingleJSON(c.Request, input); err != nil {
 		WriteBusinessError(c, JSONBindError(err))
 		return false
 	}
 
 	return true
+}
+
+// 与 Gin 的 JSON 绑定使用相同的编解码器、选项和校验器，但必须读到请求体末尾。
+func bindSingleJSON(req *http.Request, input any) error {
+	if req == nil || req.Body == nil {
+		return errors.New("请求体为空")
+	}
+	decoder := ginjson.API.NewDecoder(req.Body)
+	if binding.EnableDecoderUseNumber {
+		decoder.UseNumber()
+	}
+	if binding.EnableDecoderDisallowUnknownFields {
+		decoder.DisallowUnknownFields()
+	}
+	if err := decoder.Decode(input); err != nil {
+		return err
+	}
+	// 再解码一次可以同时检查解码器已预读的内容和底层读取错误（含请求超限）。
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("请求体只能包含一个 JSON 值")
+		}
+		return err
+	}
+	if binding.Validator != nil {
+		return binding.Validator.ValidateStruct(input)
+	}
+	return nil
 }
 
 // JSONBindError 将 JSON 绑定错误映射为框架哨兵。对外 Error() 仍是哨兵，原因链保留字段路径。

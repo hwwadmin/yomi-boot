@@ -23,6 +23,23 @@ func TestNormalReceiverWrapHandler(t *testing.T) {
 	ctx := context.Background()
 	valid := `{"eventId":"event-1","topic":"topic","payload":"payload-1"}`
 
+	t.Run("业务 panic 与返回错误一样确认且不阻塞下一条", func(t *testing.T) {
+		calls := 0
+		handle := NewNormalReceiver().WrapHandler(func(context.Context, Event) error {
+			calls++
+			if calls == 1 {
+				panic("failed")
+			}
+			return nil
+		})
+		for i := range 2 {
+			result := handle(ctx, yomikafka.Message{Offset: int64(i), Value: []byte(valid)})
+			if result != yomikafka.AckOK() || calls != i+1 {
+				t.Fatalf("offset=%d result=%v calls=%d", i, result, calls)
+			}
+		}
+	})
+
 	t.Run("action 未配置", func(t *testing.T) {
 		r := NewNormalReceiver()
 		result := r.WrapHandler(nil)(ctx, yomikafka.Message{Value: []byte(valid)})

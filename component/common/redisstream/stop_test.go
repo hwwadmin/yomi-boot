@@ -2,12 +2,57 @@ package redisstream
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 )
+
+func TestStopAllSharesDeadlineAndCloseWaitsForOrphans(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 120 * time.Millisecond
+		m := &ConsumerManager{
+			stopTimeout: budget,
+			entries:     make(map[string]*consumerEntry),
+			orphans:     make(map[string]*consumerEntry),
+		}
+		entries := make(map[string]*consumerEntry)
+		for _, id := range []string{"a", "b", "c"} {
+			ctx, cancel := context.WithCancel(context.Background())
+			e := &consumerEntry{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			entries[id], m.entries[id] = e, e
+		}
+		go func() {
+			<-entries["a"].ctx.Done()
+			m.finish("a", entries["a"])
+		}()
+		// 阻塞的两个消费者共享一个期限。再次关闭时仍需等待上轮尚未退出的实例。
+		for _, stop := range []func() error{m.StopAll, m.Close, m.Close} {
+			start := time.Now()
+			err := stop()
+			if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "[b c]") {
+				t.Fatalf("超时需要报告未退出的 ID: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed != budget {
+				t.Fatalf("总耗时=%s 预算=%s", elapsed, budget)
+			}
+			for id, e := range entries {
+				if e.ctx.Err() == nil {
+					t.Fatalf("未通知 %s 停止", id)
+				}
+			}
+		}
+		m.finish("b", entries["b"])
+		m.finish("c", entries["c"])
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
 
 func TestStopReservesIDUntilExit(t *testing.T) {
 	client, done := redistest.NewClient(t)

@@ -1,13 +1,57 @@
 package httprecord
 
 import (
+	"errors"
+	"io"
 	"net/http/httptest"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/utf8util"
 )
+
+type shortResponse struct{ *httptest.ResponseRecorder }
+
+func (w shortResponse) Write(p []byte) (int, error) {
+	n, _ := w.ResponseRecorder.Write(p[:min(5, len(p))])
+	return n, io.ErrShortWrite
+}
+
+func (w shortResponse) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestShortWriteDoesNotRecordBusinessSuccess(t *testing.T) {
+	for _, asString := range []bool{false, true} {
+		svc := &recorderService{}
+		g := newTestEngine(t, Config{MiddlewareEnabled: true, RecordResponseBody: true}, svc, newTestMaskService(t))
+		g.Use(logger.Middleware(logger.AccessConfig{RecordBody: true}))
+		g.GET("/", func(c *gin.Context) {
+			const body = `{"code":"OK","msg":"success"}`
+			var n int
+			var err error
+			if asString {
+				n, err = c.Writer.WriteString(body)
+			} else {
+				n, err = c.Writer.Write([]byte(body))
+			}
+			if n != 5 || !errors.Is(err, io.ErrShortWrite) {
+				t.Errorf("底层写入结果被改变: n=%d err=%v", n, err)
+			}
+		})
+		w := shortResponse{httptest.NewRecorder()}
+		g.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		got := waitForRecords(t, svc, 1)[0]
+		if !got.ResponseWriteFailed || got.ResponseBodyTruncated || got.ResponseBody != "" || got.BizCode != "" || got.BizMsg != "" {
+			t.Errorf("短写不能算作完整响应或采集截断: %+v", got)
+		}
+		if replay := fromWireRecord(toWireRecord(got)); replay == nil || !replay.ResponseWriteFailed {
+			t.Errorf("队列消息未保留写入失败状态: %+v", replay)
+		}
+	}
+}
 
 func newTestBodyWriter(maxSize int) *bodyRecordWriter {
 	gin.SetMode(gin.TestMode)

@@ -145,6 +145,7 @@ func (m *HttpRecordMiddleware) buildRecord(
 		RequestBodyTruncated:  requestBodyTruncated,
 		StatusCode:            c.Writer.Status(),
 		ResponseBodyTruncated: truncated,
+		ResponseWriteFailed:   blw != nil && blw.writeFailed,
 	}
 
 	if r.URL.RawQuery != "" {
@@ -160,7 +161,7 @@ func (m *HttpRecordMiddleware) buildRecord(
 
 	// 截断残片不是合法 JSON，无法按字段脱敏；为避免敏感字段原文落盘，截断时不记正文。
 	// multipart、图片、二进制不记正文，与访问日志一致
-	if blw != nil && !blw.truncated && !skipResponseBody {
+	if blw != nil && !blw.writeFailed && !blw.truncated && !skipResponseBody {
 		record.ResponseBody = m.mask.MaskJSON(blw.recordedBody())
 	}
 
@@ -252,10 +253,11 @@ func readRequestBodyForRecord(r *http.Request, maxSize int) (string, bool, error
 // bodyRecordWriter 包装 gin.ResponseWriter，在写回客户端的同时采集响应体
 type bodyRecordWriter struct {
 	gin.ResponseWriter
-	body      bytes.Buffer // body 是已采集的响应体内容
-	maxSize   int          // maxSize 是响应体记录最大采集字节数；<0 表示不截断
-	truncated bool         // truncated 表示响应体是否因超出限制被截断
-	skipped   bool         // skipped 表示按 Content-Type 跳过正文采集
+	body        bytes.Buffer // body 是已采集的响应体内容
+	maxSize     int          // maxSize 是响应体记录最大采集字节数；<0 表示不截断
+	truncated   bool         // truncated 表示响应体是否因超出限制被截断
+	skipped     bool         // skipped 表示按 Content-Type 跳过正文采集
+	writeFailed bool         // 任一写入失败后，已采集的前缀不能用作完整业务响应
 }
 
 // newBodyRecordWriter 创建带响应体采集能力的 ResponseWriter 包装器
@@ -268,14 +270,24 @@ func newBodyRecordWriter(writer gin.ResponseWriter, maxSize int) *bodyRecordWrit
 
 // Write 写入响应字节并同步采集记录内容
 func (w *bodyRecordWriter) Write(b []byte) (int, error) {
-	w.capture(b)
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	if err != nil || n != len(b) {
+		w.writeFailed = true
+	} else if !w.writeFailed {
+		w.capture(b)
+	}
+	return n, err
 }
 
 // WriteString 写入响应字符串并同步采集记录内容
 func (w *bodyRecordWriter) WriteString(s string) (int, error) {
-	w.capture([]byte(s))
-	return w.ResponseWriter.WriteString(s)
+	n, err := w.ResponseWriter.WriteString(s)
+	if err != nil || n != len(s) {
+		w.writeFailed = true
+	} else if !w.writeFailed {
+		w.capture([]byte(s))
+	}
+	return n, err
 }
 
 // capture 按 maxSize 限制采集响应体片段；maxSize < 0 表示不截断。

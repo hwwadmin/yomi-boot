@@ -2,6 +2,7 @@ package response
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,33 @@ func newTestContext(rec *httptest.ResponseRecorder) *gin.Context {
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
 	return c
+}
+
+func TestDefaultEncoderMarshalFailure(t *testing.T) {
+	enc := DefaultEncoder{}
+	for _, prefix := range []string{"", "already written"} {
+		w := httptest.NewRecorder()
+		c := newTestContext(w)
+		if prefix != "" {
+			if _, err := c.Writer.WriteString(prefix); err != nil {
+				t.Fatal(err)
+			}
+		}
+		enc.EncodeSuccess(c, math.NaN())
+		if !c.IsAborted() || c.Errors.Last() == nil {
+			t.Fatal("编码失败应保留错误并终止后续处理")
+		}
+		if prefix != "" {
+			if w.Body.String() != prefix {
+				t.Fatalf("已写出的响应不可再追加失败信封: %s", w.Body)
+			}
+			continue
+		}
+		body, ok := enc.Parse(w.Body.Bytes())
+		if !ok || w.Code != http.StatusOK || body.Code != "INTERNAL_ERROR" || strings.Contains(w.Body.String(), "NaN") {
+			t.Fatalf("应写出统一失败响应: %d %s", w.Code, w.Body)
+		}
+	}
 }
 
 // TestDefaultEncoder_SuccessAndFailure 验证成功与失败响应编码

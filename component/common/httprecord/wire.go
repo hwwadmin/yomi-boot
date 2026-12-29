@@ -26,6 +26,7 @@ type wireRecord struct {
 	StatusCode            int               `json:"statusCode"`
 	ResponseBody          string            `json:"responseBody,omitempty"`
 	ResponseBodyTruncated bool              `json:"responseBodyTruncated"`
+	ResponseWriteFailed   bool              `json:"responseWriteFailed,omitempty"`
 	BizCode               string            `json:"bizCode,omitempty"`
 	BizMsg                string            `json:"bizMsg,omitempty"`
 }
@@ -55,6 +56,7 @@ func toWireRecord(record *HttpRecord) wireRecord {
 		StatusCode:            record.StatusCode,
 		ResponseBody:          record.ResponseBody,
 		ResponseBodyTruncated: record.ResponseBodyTruncated,
+		ResponseWriteFailed:   record.ResponseWriteFailed,
 		BizCode:               record.BizCode,
 		BizMsg:                record.BizMsg,
 	}
@@ -85,6 +87,7 @@ func fromWireRecord(wire wireRecord) *HttpRecord {
 		StatusCode:            wire.StatusCode,
 		ResponseBody:          wire.ResponseBody,
 		ResponseBodyTruncated: wire.ResponseBodyTruncated,
+		ResponseWriteFailed:   wire.ResponseWriteFailed,
 		BizCode:               wire.BizCode,
 		BizMsg:                wire.BizMsg,
 	}

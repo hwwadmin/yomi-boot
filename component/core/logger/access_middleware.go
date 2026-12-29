@@ -113,7 +113,7 @@ func Middleware(cfg AccessConfig) gin.HandlerFunc {
 		if c.Writer != nil {
 			status = c.Writer.Status()
 		}
-		if !shouldKeepAccess(status, sampleRate) {
+		if !blw.writeFailed && !shouldKeepAccess(status, sampleRate) {
 			return
 		}
 
@@ -142,10 +142,11 @@ func Middleware(cfg AccessConfig) gin.HandlerFunc {
 		if respCT != "" {
 			outboundKV = append(outboundKV, "response_content_type", respCT)
 		}
-		if respBody.Bytes > 0 {
-			outboundKV = append(outboundKV, "response_bytes", respBody.Bytes)
-		} else if c.Writer != nil && c.Writer.Size() > 0 {
-			outboundKV = append(outboundKV, "response_bytes", c.Writer.Size())
+		if blw.writeFailed {
+			outboundKV = append(outboundKV, "response_write_failed", true)
+		}
+		if blw.Size() > 0 || blw.writeFailed {
+			outboundKV = append(outboundKV, "response_bytes", max(blw.Size(), 0))
 		}
 		if len(respHeaders) > 0 {
 			outboundKV = append(outboundKV, "response_headers", respHeaders)

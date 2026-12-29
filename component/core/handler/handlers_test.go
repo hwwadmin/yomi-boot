@@ -18,6 +18,42 @@ type nameInput struct {
 	Name string `json:"name"`
 }
 
+func TestBindJSONRequiresSingleDocument(t *testing.T) {
+	response.RegisterDefaultForTest(t)
+	type input struct {
+		Name string `json:"name" binding:"required"`
+	}
+	const good = `{"name":"ok"}`
+	for _, tc := range []struct {
+		body  string
+		limit int64
+		code  string
+	}{
+		{good + " \n\t", 0, "OK"},
+		{good + good, 0, "INVALID_BODY"},
+		{good + ",", 0, "INVALID_BODY"},
+		{good + " null", 0, "INVALID_BODY"},
+		{"{}", 0, "INVALID_BODY"},
+		{good + " ", int64(len(good)), "REQUEST_BODY_TOO_LARGE"},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+		if tc.limit > 0 {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, tc.limit)
+		}
+		called := false
+		handler.BindAndHandleVoid(c, func(context.Context, *input) error {
+			called = true
+			return nil
+		})
+		resp, ok := response.Enc().Parse(w.Body.Bytes())
+		if !ok || resp.Code != tc.code || called != (tc.code == "OK") {
+			t.Errorf("body=%q limit=%d: called=%t response=%s", tc.body, tc.limit, called, w.Body)
+		}
+	}
+}
+
 func TestHandlersAndHealth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	response.RegisterDefaultForTest(t)

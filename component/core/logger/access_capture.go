@@ -22,6 +22,7 @@ const (
 	omitAccessBodyDisabled      = "access_body_disabled"
 	omitContentTypeNotSupported = "content_type_not_supported"
 	omitCaptureFailed           = "capture_failed"
+	omitWriteFailed             = "write_failed"
 	truncatedPlaceholder        = "[BODY_TRUNCATED]"
 )
 
@@ -32,6 +33,23 @@ type bodyCapture struct {
 	ContentType   string // ContentType 是 Content-Type
 	Bytes         int64  // Bytes 是原始/采集字节数
 	Truncated     bool   // Truncated 表示是否因超限截断
+}
+
+// failedRequestBody 回放采集前缀及读取失败，避免日志把异常请求改成正常空正文。
+type failedRequestBody struct {
+	data []byte
+	err  error
+}
+
+func (r *failedRequestBody) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) != 0 {
+		return n, nil
+	}
+	err := r.err
+	r.err = io.EOF
+	return n, err
 }
 
 // captureRequestBody 读取并还原请求体，按 content-type 与配置决定是否省略
@@ -66,7 +84,7 @@ func captureRequestBody(r *http.Request, cfg AccessConfig, mask *masking.Service
 	recorded, err := io.ReadAll(io.LimitReader(original, int64(maxSize)+1))
 	if err != nil {
 		_ = original.Close()
-		r.Body = http.NoBody
+		r.Body = io.NopCloser(&failedRequestBody{data: recorded, err: err})
 		out.OmittedReason = omitCaptureFailed
 		return out
 	}
@@ -129,10 +147,11 @@ func collectHeaders(h http.Header, cfg AccessConfig, mask *masking.Service) map[
 // accessBodyWriter 包装 gin.ResponseWriter，在写回客户端的同时采集响应体
 type accessBodyWriter struct {
 	gin.ResponseWriter
-	body      bytes.Buffer
-	maxSize   int
-	truncated bool
-	enabled   bool
+	body        bytes.Buffer
+	writeFailed bool
+	maxSize     int
+	truncated   bool
+	enabled     bool
 }
 
 // newAccessBodyWriter 创建响应体采集包装器；enabled=false 时不采集正文
@@ -142,14 +161,24 @@ func newAccessBodyWriter(w gin.ResponseWriter, maxSize int, enabled bool) *acces
 
 // Write 写入响应并同步采集
 func (w *accessBodyWriter) Write(b []byte) (int, error) {
-	w.capture(b)
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	if err != nil || n != len(b) {
+		w.writeFailed = true
+	} else if !w.writeFailed {
+		w.capture(b)
+	}
+	return n, err
 }
 
 // WriteString 写入响应字符串并同步采集
 func (w *accessBodyWriter) WriteString(s string) (int, error) {
-	w.capture([]byte(s))
-	return w.ResponseWriter.WriteString(s)
+	n, err := w.ResponseWriter.WriteString(s)
+	if err != nil || n != len(s) {
+		w.writeFailed = true
+	} else if !w.writeFailed {
+		w.capture([]byte(s))
+	}
+	return n, err
 }
 
 // capture 按 maxSize 限制追加响应体片段
@@ -173,6 +202,11 @@ func (w *accessBodyWriter) capture(b []byte) {
 // captureResult 根据已采集缓冲与 content-type 生成 bodyCapture
 func (w *accessBodyWriter) captureResult(cfg AccessConfig, mask *masking.Service, contentType string) bodyCapture {
 	out := bodyCapture{ContentType: contentType}
+	if w.writeFailed {
+		out.OmittedReason = omitWriteFailed
+		out.Bytes = int64(max(w.Size(), 0))
+		return out
+	}
 	if !cfg.RecordBody {
 		out.OmittedReason = omitAccessBodyDisabled
 		return out

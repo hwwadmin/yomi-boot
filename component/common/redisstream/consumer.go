@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,9 +45,9 @@ type ConsumerService interface {
 	Start(parentCtx context.Context, id string, cfg GroupConfig, handler Handler) error
 	// Stop 停止并移除指定消费者；等待退出受 stop_timeout 限制，超时后登记 orphan 并返回（同 id 不可再 Start 直至协程退出）
 	Stop(id string) error
-	// StopAll 停止全部消费者
+	// StopAll 同时通知全部消费者，等待共用一次 stop_timeout，超时返回未退出的 ID
 	StopAll() error
-	// Close 停止全部消费者并标记管理器已关闭；之后 Start 将返回 error
+	// Close 禁止新启动并执行 StopAll。超时后可再次调用以等待剩余消费者退出
 	Close() error
 }
 
@@ -190,34 +192,54 @@ func (m *ConsumerManager) Stop(id string) error {
 	}
 }
 
-// StopAll 停止全部消费者
+// StopAll 停止本轮调用时已登记的全部消费者。
 func (m *ConsumerManager) StopAll() error {
-	m.mu.Lock()
-	ids := make([]string, 0, len(m.entries))
-	for id := range m.entries {
-		ids = append(ids, id)
-	}
-	m.mu.Unlock()
-
-	var joined error
-	for _, id := range ids {
-		if err := m.Stop(id); err != nil {
-			joined = errors.Join(joined, err)
-		}
-	}
-	return joined
+	return m.stopAll(false)
 }
 
-// Close 停止全部消费者并标记已关闭；幂等，之后 Start 将失败
+// Close 禁止新消费者启动，并等待所有已登记的消费者退出。
 func (m *ConsumerManager) Close() error {
+	return m.stopAll(true)
+}
+
+func (m *ConsumerManager) stopAll(permanent bool) error {
 	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil
+	if permanent {
+		m.closed = true
 	}
-	m.closed = true
+	// 以实例为单位取快照，包含并发 Stop 或上轮超时留下的协程。
+	for id, entry := range m.entries {
+		m.orphans[id] = entry
+		delete(m.entries, id)
+	}
+	waiting := maps.Clone(m.orphans)
 	m.mu.Unlock()
-	return m.StopAll()
+
+	timer := time.NewTimer(m.stopTimeout)
+	defer timer.Stop()
+	for _, entry := range waiting {
+		entry.cancel()
+	}
+	for _, entry := range waiting {
+		select {
+		case <-entry.done:
+		case <-timer.C:
+			var pending []string
+			for id, e := range waiting {
+				select {
+				case <-e.done:
+				default:
+					pending = append(pending, id)
+				}
+			}
+			if len(pending) == 0 {
+				return nil
+			}
+			slices.Sort(pending)
+			return errors.Wrap(context.DeadlineExceeded, "redisstream: 停止超时，尚未退出的消费者: %v", pending)
+		}
+	}
+	return nil
 }
 
 // finish 在消费者协程退出时清理 entries/orphans 登记并关闭 done
@@ -460,6 +482,10 @@ func (c *consumer) processMessages(
 			break
 		}
 		result := invokeHandler(ctx, handler, entry)
+		if result == HandleDead {
+			// Handler 可以原地修改 Values。仅在转死信时从原始消息重建字段。
+			entry.Values = stringifyValues(msg.Values)
+		}
 
 		shouldAck, err := c.finalizeHandleResult(ctx, entry, result)
 		if err != nil {

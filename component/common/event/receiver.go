@@ -85,6 +85,7 @@ return n
 `
 
 // WrapHandler 将业务处理函数包装为 Kafka 消费 handler。
+// 接收器必须拥有事务提交点，启动消费者时不可传入绑定了收件箱事务的上下文。
 // 业务失败次数记在 Redis，跨进程累加；达到 InboxDlqMaxRetry 后写入 t_sys_event_inbox_dlq 并 ack。
 // 所有待重试的结果由收件箱管理，Kafka 不按 MaxHandlerRetries 提前丢弃。
 func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yomikafka.ConsumeHandler {
@@ -105,6 +106,12 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		evt, ok := ParseAndValidate(msg.Value, true)
 		if !ok {
 			return yomikafka.AckDrop()
+		}
+
+		// 在抢锁和重复查询前拒绝外层事务，避免未提交的 inbox 被当成已消费。
+		if _, bound := tx.FromContext(ctx, r.inboxRepo.DB); bound || r.txExecutor.InTx(ctx) || tx.IsTransaction(r.inboxRepo.DB) {
+			logger.Error(ctx, "[消息队列事件]消费不能复用外层事务", "eventId", evt.EventID, "topic", evt.Topic)
+			return yomikafka.ConsumeRetryManaged
 		}
 
 		// 启用看门狗续期（默认 TTL 30s），覆盖长链路业务
@@ -152,7 +159,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		result := receiveFail
 		txErr := r.txExecutor.Run(runCtx, func(txCtx context.Context) error {
 			// 自定义执行器也必须绑定收件箱仓储的事务，禁止退回自动提交。
-			if db, ok := tx.FromContext(txCtx, r.inboxRepo.DB); !ok || db == nil {
+			if db, ok := tx.FromContext(txCtx, r.inboxRepo.DB); !ok || !tx.IsTransaction(db) {
 				return ErrTransactionMismatch
 			}
 			exists, existErr := r.inboxRepo.Exists(txCtx, r.cfg.ServiceName, evt.EventID)

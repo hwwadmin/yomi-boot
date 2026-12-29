@@ -3,6 +3,7 @@ package logger
 import (
 	"bytes"
 	"errors"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,41 @@ type errReadCloser struct{}
 
 func (errReadCloser) Read([]byte) (int, error) { return 0, errors.New("read") }
 func (errReadCloser) Close() error             { return nil }
+
+type partialRequest struct {
+	closed bool
+}
+
+func (*partialRequest) Read(p []byte) (int, error) {
+	return copy(p, "abc"), io.ErrUnexpectedEOF
+}
+
+func (b *partialRequest) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestAccessCapturePreservesReadFailure(t *testing.T) {
+	original := &partialRequest{}
+	req := httptest.NewRequest(http.MethodPost, "/", original)
+	captured := captureRequestBody(req, AccessConfig{RecordBody: true}, nil)
+	if !original.closed || captured.OmittedReason != omitCaptureFailed || captured.Value != "" {
+		t.Fatalf("失败时应关闭原始流且不采集残片: closed=%t capture=%+v", original.closed, captured)
+	}
+	// 下游小块读取时，所有已读字节都必须在原错误之前交付。
+	p := make([]byte, 1)
+	if n, err := req.Body.Read(p); n != 1 || err != nil || string(p) != "a" {
+		t.Fatalf("前缀: %q n=%d err=%v", p, n, err)
+	}
+	if rest, err := io.ReadAll(req.Body); string(rest) != "bc" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("尾部: %q err=%v", rest, err)
+	}
+	empty := httptest.NewRequest(http.MethodPost, "/", errReadCloser{})
+	captureRequestBody(empty, AccessConfig{RecordBody: true}, nil)
+	if _, err := io.ReadAll(empty.Body); err == nil || err.Error() != "read" {
+		t.Fatalf("读取零字节时也应保留错误: %v", err)
+	}
+}
 
 func TestCaptureRequestBody_EmptyAndImage(t *testing.T) {
 	empty := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(""))
@@ -117,6 +153,39 @@ func TestAccessBodyWriter_SecondWriteTruncates(t *testing.T) {
 	w.capture([]byte("c"))
 	if !w.truncated || w.body.Len() != 1 {
 		t.Fatalf("超出上限后应截断: truncated=%v len=%d", w.truncated, w.body.Len())
+	}
+}
+
+type failingResponseWriter struct{ gin.ResponseWriter }
+
+func (w failingResponseWriter) Write(p []byte) (int, error) {
+	n, _ := w.ResponseWriter.Write(p[:2])
+	return n, io.ErrShortWrite
+}
+
+func (w failingResponseWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestAccessCaptureDiscardsPartialResponse(t *testing.T) {
+	for _, asString := range []bool{false, true} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		w := newAccessBodyWriter(c.Writer, 128, true)
+		if _, err := w.Write([]byte(`{"code":"OK"}`)); err != nil {
+			t.Fatal(err)
+		}
+		// 已写完一个合法 JSON 后再发生短写，也不能将先前的前缀当作完整正文。
+		w.ResponseWriter = failingResponseWriter{c.Writer}
+		var err error
+		if asString {
+			_, err = w.WriteString("tail")
+		} else {
+			_, err = w.Write([]byte("tail"))
+		}
+		got := w.captureResult(AccessConfig{RecordBody: true}, nil, "application/json")
+		if !errors.Is(err, io.ErrShortWrite) || got.Value != "" || got.OmittedReason != omitWriteFailed || got.Bytes != 15 {
+			t.Fatalf("短写结果=%+v err=%v", got, err)
+		}
 	}
 }
 

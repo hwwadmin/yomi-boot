@@ -17,6 +17,7 @@
 package idempotency
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"time"
@@ -101,6 +102,7 @@ type snapshot[T any] struct {
 // DB 查证回放 → 事务抢占执行 → 回写缓存
 //
 // T 必须与 fn 的返回类型一致且可 JSON 往返，DB/Redis 重放时会反序列化到同一类型。
+// 重放到 any 字段的数字使用 json.Number 保留精度，需要固定数值类型时应使用具体字段类型。
 // txRunner 由调用方注入，且必须是本次调用的最外层事务边界：传入的 ctx 已绑定同源事务时
 // 返回 ErrNestedTx fail-fast——最外层形态的时序承诺（事务提交后才写缓存、抢占行对其他连接
 // 可见）只有自己的提交点才能兑现；已处于事务内时改用 ExecuteInTx。
@@ -318,7 +320,7 @@ func runBusinessOnce[T any](
 	if err != nil {
 		return nil, err
 	}
-	if err := g.repo.MarkCompleted(ctx, row.ID, responseData); err != nil {
+	if err := g.repo.markCompleted(ctx, row.ID, &key, responseData); err != nil {
 		return nil, err
 	}
 	return &snapshot[T]{result: fnResult, data: responseData}, nil
@@ -422,8 +424,14 @@ func unmarshalResult[T any](data []byte) (T, error) {
 		return zero, nil
 	}
 	var result T
-	if err := json.Unmarshal(data, &result); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&result); err != nil {
 		return zero, err
+	}
+	// Decode 只读取首个值，快照和原先的 Unmarshal 一样必须是完整的单个 JSON。
+	if len(bytes.Trim(data[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return zero, errors.New("幂等结果包含多余的 JSON 内容")
 	}
 	return result, nil
 }

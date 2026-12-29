@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	sharederr "github.com/hwwadmin/yomi-boot/component/core/shared/error"
 
 	"github.com/gin-gonic/gin"
+	ginjson "github.com/gin-gonic/gin/codec/json"
 )
 
 // DefaultEncoder 当前 API 风格的预制 Encoder，boot.Options.ResponseEncoder
@@ -28,7 +30,7 @@ type defaultBody struct {
 
 // EncodeSuccess 编码成功响应（code=OK）。
 // 分页等业务载荷形状由业务出参决定，随 data 落地。
-func (DefaultEncoder) EncodeSuccess(c *gin.Context, data any) {
+func (enc DefaultEncoder) EncodeSuccess(c *gin.Context, data any) {
 	body := map[string]any{
 		"code":      "OK",
 		"msg":       "success",
@@ -37,7 +39,17 @@ func (DefaultEncoder) EncodeSuccess(c *gin.Context, data any) {
 	if data != nil {
 		body["data"] = data
 	}
-	c.JSON(http.StatusOK, body)
+	// Gin 渲染失败只记录 c.Errors，不触发 Recovery。先编码，避免返回空的成功响应。
+	raw, err := ginjson.API.Marshal(body)
+	if err != nil {
+		_ = c.Error(err)
+		c.Abort()
+		if !c.Writer.Written() {
+			enc.EncodeFailure(c, sharederr.ErrInternal)
+		}
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
 }
 
 // EncodeFailure 编码失败响应；code/msg 直接来自 err。

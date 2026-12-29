@@ -35,6 +35,7 @@ type HttpRecord struct {
 	BizMsg                string // BizMsg 是标准响应体中的业务 msg
 	RequestBodyTruncated  bool   // RequestBodyTruncated 表示请求体是否因超出限制被截断
 	ResponseBodyTruncated bool   // ResponseBodyTruncated 表示响应体是否因超出限制被截断
+	ResponseWriteFailed   bool   // ResponseWriteFailed 表示采集响应时写入失败或短写
 }
 
 // RecordHandleStatus 表示访问记录业务处理结果状态

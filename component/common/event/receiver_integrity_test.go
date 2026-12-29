@@ -21,6 +21,42 @@ func (i *sequentialIDs) NextID() (int64, error) {
 	return int64(*i), nil
 }
 
+func TestReceiverRejectsOuterTransactionBeforeAck(t *testing.T) {
+	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	ctx := context.Background()
+	in, dlq := repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db)
+	runner := tx.NewLocalRunner(db)
+	ids := sequentialIDs(100)
+	r := NewReceiver(in, dlq, runner, newTestLockFactory(t), newTestRedisService(t),
+		cfg.Runtime{ServiceName: "s", InboxDlqMaxRetry: 0}, &ids)
+	calls := 0
+	handle := r.WrapHandler(func(context.Context, Event) error { calls++; return nil })
+	msg := kafka.Message{Topic: "op", Value: []byte(`{"eventId":"outer","topic":"op","payload":"v"}`)}
+	rollback := errors.New("rollback")
+	err := runner.Run(ctx, func(tc context.Context) error {
+		if result := handle(tc, msg); result != kafka.ConsumeRetryManaged || calls != 0 {
+			t.Errorf("外层事务尚未提交，不可确认或执行业务: result=%v calls=%d", result, calls)
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	if ok, err := in.Exists(ctx, "s", "outer"); err != nil || ok {
+		t.Fatalf("回滚后出现收件箱记录: ok=%t err=%v", ok, err)
+	}
+	var count int64
+	if err := db.Model(&model.SysEventInboxDlq{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("事务边界错误不应消耗死信预算: rows=%d err=%v", count, err)
+	}
+	for range 2 {
+		if result := handle(ctx, msg); result != kafka.AckOK() || calls != 1 {
+			t.Fatalf("正常投递及重复确认: result=%v calls=%d", result, calls)
+		}
+	}
+}
+
 func TestReceiverOnlyConfirmsDurableFailures(t *testing.T) {
 	for _, mode := range []string{"primary", "deleted", "session"} {
 		t.Run(mode, func(t *testing.T) {

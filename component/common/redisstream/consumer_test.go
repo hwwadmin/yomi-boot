@@ -378,7 +378,10 @@ func TestConsumer_Dead(t *testing.T) {
 		Group:    "g-dead",
 		Consumer: "w1",
 		Start:    "0",
-	}, func(_ context.Context, _ Entry) HandleResult {
+	}, func(_ context.Context, entry Entry) HandleResult {
+		entry.Values[PayloadField] = "converted"
+		delete(entry.Values, "_original_id")
+		entry.Values["scratch"] = "transient"
 		close(done)
 		return HandleDead
 	})
@@ -406,6 +409,9 @@ func TestConsumer_Dead(t *testing.T) {
 		msgs, err := client.XRange(ctx, "orders_dead", "-", "+").Result()
 		if err == nil && len(msgs) >= 1 {
 			msg := msgs[0]
+			if _, added := msg.Values["scratch"]; added || msg.Values[PayloadField] != "bad" {
+				t.Fatalf("死信被处理器修改: %v", msg.Values)
+			}
 			if got, _ := msg.Values["_original_id"].(string); got != "biz-keep" {
 				t.Fatalf("_original_id overwritten: %q", got)
 			}
