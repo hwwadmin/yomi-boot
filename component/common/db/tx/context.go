@@ -6,6 +6,7 @@ package tx
 
 import (
 	"context"
+	"database/sql"
 
 	"gorm.io/gorm"
 )
@@ -17,10 +18,36 @@ type ctxKey struct {
 
 type bindingKey struct{}
 
+// poolKey 仅用于识别共享连接池的派生句柄。事务查找仍严格按 root 匹配。
+type poolKey struct{ pool *sql.DB }
+
+func rootPool(root *gorm.DB) *sql.DB {
+	if root == nil || root.Config == nil {
+		return nil
+	}
+	pool, err := root.DB()
+	if err != nil {
+		return nil
+	}
+	return pool
+}
+
+// HasPoolBinding 判断同一连接池上是否已有事务绑定，不允许据此复用其他句柄的事务。
+func HasPoolBinding(ctx context.Context, root *gorm.DB) bool {
+	if !HasBinding(ctx) {
+		return false
+	}
+	pool := rootPool(root)
+	return pool != nil && ctx.Value(poolKey{pool}) != nil
+}
+
 // WithContext 将数据源 root 的事务实例 gtx 写入上下文
 func WithContext(ctx context.Context, root, gtx *gorm.DB) context.Context {
 	// 保留各数据源独立的查找键，同时让要求原子写入的调用者区分裸上下文与错配的事务。
 	ctx = context.WithValue(ctx, bindingKey{}, true)
+	if pool := rootPool(root); pool != nil {
+		ctx = context.WithValue(ctx, poolKey{pool}, true)
+	}
 	return context.WithValue(ctx, ctxKey{root: root}, gtx)
 }
 

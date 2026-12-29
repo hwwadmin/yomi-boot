@@ -12,6 +12,8 @@ end
 local ttlMs = tonumber(ARGV[1])
 if ttlMs > 0 then
     redis.call('PEXPIRE', KEYS[1], ttlMs)
+else
+    redis.call('PERSIST', KEYS[1])
 end
 return 1
 `

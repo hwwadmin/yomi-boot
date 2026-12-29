@@ -19,7 +19,7 @@ import (
 // TestConfig_validate 校验合法配置通过及各非法字段拒绝
 func TestConfig_validate(t *testing.T) {
 	valid := Simple("test", 200*time.Millisecond)
-	if err := valid.validate(); err != nil {
+	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid config: %v", err)
 	}
 
@@ -55,7 +55,7 @@ func TestConfig_validate(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.cfg.validate(); err == nil {
+			if err := tc.cfg.Validate(); err == nil {
 				t.Fatal("expected validation error")
 			}
 		})
@@ -441,4 +441,34 @@ func TestDurationHelpers_edges(t *testing.T) {
 		t.Fatalf("非正休眠应立即返回: %v", err)
 	}
 	stopTimer(nil)
+}
+
+type panicOnceFactory struct {
+	distlock.DistLockFactory
+	attempts atomic.Int32
+}
+
+func (f *panicOnceFactory) GetLock(key string, opts ...distlock.LockOption) distlock.Lock {
+	if f.attempts.Add(1) == 1 {
+		panic("first lock unavailable")
+	}
+	return f.DistLockFactory.GetLock(key, opts...)
+}
+
+func TestRoundRobinRetriesAfterLockPanic(t *testing.T) {
+	client, done := redistest.NewClient(t)
+	defer done()
+	real, err := distlock.NewFactory(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory := &panicOnceFactory{DistLockFactory: real}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	calls := 0
+	err = Run(ctx, Simple("recover-once", 100*time.Millisecond), func(context.Context) error { calls++; cancel(); return nil }, factory)
+	if !errors.Is(err, context.Canceled) || calls != 1 || factory.attempts.Load() != 3 || time.Since(started) < time.Second {
+		t.Fatalf("异常后未退避恢复: attempts=%d calls=%d err=%v", factory.attempts.Load(), calls, err)
+	}
 }

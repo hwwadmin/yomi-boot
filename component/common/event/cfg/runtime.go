@@ -51,7 +51,9 @@ func (c Runtime) RetryCountKey(topic string, partition int, offset int64) string
 
 // EventRetryCountKey 同时区分事件和位点。主题重建、死信重投都应获得新额度。
 func (c Runtime) EventRetryCountKey(topic string, partition int, offset int64, eventID string) string {
-	return "event:receiver:retry_v2:" + c.ServiceName + ":" + topic + ":" +
+	// 服务名和主题按字节长度分隔，末段事件 ID 可包含任意冒号。旧计数按 TTL 自然过期。
+	return "event:receiver:retry_v3:" + strconv.Itoa(len(c.ServiceName)) + ":" + c.ServiceName +
+		":" + strconv.Itoa(len(topic)) + ":" + topic + ":" +
 		strconv.Itoa(partition) + ":" + strconv.FormatInt(offset, 10) + ":" + eventID
 }
 

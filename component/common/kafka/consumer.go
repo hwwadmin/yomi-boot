@@ -151,7 +151,9 @@ func (m *consumerManager) Start(
 				logger.Error(entry.ctx, "Kafka 消费者 goroutine panic", "consumer_id", id, "panic", r)
 			}
 		}()
-		_ = instance.run(entry.ctx, handler)
+		if err := instance.run(entry.ctx, handler); err != nil && entry.ctx.Err() == nil {
+			logger.Error(entry.ctx, "Kafka 消费者异常退出", "consumer_id", id, "error", err)
+		}
 	}()
 
 	return nil
@@ -410,8 +412,9 @@ func retryWithBackoff(ctx context.Context, warnMsg string, operation func() erro
 		if err == nil {
 			return nil
 		}
-		if isConsumerContextDone(err) {
-			return err
+		// Reader 的单次请求可能使用独立的超时上下文，仅消费上下文结束时才退出。
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 
 		logger.Warn(ctx, warnMsg, "error", err, "retry_after", delay)
@@ -420,11 +423,6 @@ func retryWithBackoff(ctx context.Context, warnMsg string, operation func() erro
 		}
 		delay = nextRetryDelay(delay)
 	}
-}
-
-// isConsumerContextDone 判断错误是否由消费上下文取消或超时引起
-func isConsumerContextDone(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // waitForRetry 等待重试间隔，上下文结束时返回错误

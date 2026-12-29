@@ -611,3 +611,29 @@ func TestRedisHelper_FixedScriptsUseEvalSha(t *testing.T) {
 		t.Fatalf("固定脚本应先 EVALSHA，未缓存时再 EVAL；实际 eval=%d evalsha=%d cmds=%v", evalCount, evalShaCount, hook.names)
 	}
 }
+
+func TestHashZeroTTLCancelsPriorExpiration(t *testing.T) {
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	h := NewRedisHelper(client)
+	ctx := context.Background()
+	const key = "hash:renew"
+	for _, ttl := range []time.Duration{time.Minute, 0, time.Minute} {
+		if err := h.OpsHash4Set(ctx, key, map[string]any{"value": ttl.String()}, ttl); err != nil {
+			t.Fatal(err)
+		}
+		remaining, err := client.PTTL(ctx, key).Result()
+		if err != nil || ttl == 0 && remaining != -1 || ttl > 0 && remaining <= 0 {
+			t.Fatalf("TTL=%s 实际 PTTL=%v err=%v", ttl, remaining, err)
+		}
+		if value, found, err := h.OpsHash4Get(ctx, key, "value"); err != nil || !found || value != ttl.String() {
+			t.Fatalf("写入值不正确: %q %v", value, err)
+		}
+	}
+	if err := h.OpsHash4Set(ctx, key, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if remaining, err := client.PTTL(ctx, key).Result(); err != nil || remaining <= 0 {
+		t.Fatalf("空字段不应改变 TTL: %v %v", remaining, err)
+	}
+}

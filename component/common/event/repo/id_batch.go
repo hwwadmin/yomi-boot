@@ -49,7 +49,17 @@ func hardDeleteByIDs(ctx context.Context, db *gorm.DB, ids []int64, row any) err
 	if len(ids) == 0 {
 		return nil
 	}
-	return forEachIDChunk(ids, func(chunk []int64) error {
-		return tx.Exec(ctx, db).Unscoped().Where("id IN ?", chunk).Delete(row).Error
+	_, err := deleteMatchingIDs(tx.Exec(ctx, db), ids, row)
+	return err
+}
+
+// deleteMatchingIDs 在每片 DELETE 中保留调用方的筛选条件，按实际受影响行计数。
+func deleteMatchingIDs(query *gorm.DB, ids []int64, row any) (int64, error) {
+	var n int64
+	err := forEachIDChunk(ids, func(chunk []int64) error {
+		result := query.Session(&gorm.Session{}).Unscoped().Where("id IN ?", chunk).Delete(row)
+		n += result.RowsAffected
+		return result.Error
 	})
+	return n, err
 }

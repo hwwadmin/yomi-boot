@@ -72,7 +72,10 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 					return nil
 				}
 				if mode == "budget" && attempt == 1 {
-					return context.DeadlineExceeded
+					child, stop := context.WithTimeout(ctx, time.Millisecond)
+					defer stop()
+					<-child.Done()
+					return fmt.Errorf("业务查询超时: %w", child.Err())
 				}
 				return fmt.Errorf("failed work")
 			})
@@ -146,10 +149,8 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 				}
 				return
 			}
+			// budget 首次业务子请求超时消耗一次机会，下一次失败后必须进入死信。
 			wantCalls := int32(2)
-			if mode == "budget" {
-				wantCalls = 3
-			}
 			if d != 1 || n != 0 || called.Load() != wantCalls {
 				t.Error("消费次数或死信记录数不符")
 			}

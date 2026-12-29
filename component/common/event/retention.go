@@ -44,7 +44,7 @@ func (c *RetentionCleaner) Start(ctx context.Context, factory distlock.DistLockF
 		return errors.New("event: 分布式锁工厂未初始化")
 	}
 
-	started := false
+	// 先完成两侧的仓储和调度参数校验，避免启动一半后报错仍有清理协程在运行。
 	if c.cfg.OutboxCleanup.Enabled {
 		if c.outboxRepo == nil {
 			return errors.New("event: 发件箱仓储未初始化")
@@ -52,14 +52,7 @@ func (c *RetentionCleaner) Start(ctx context.Context, factory distlock.DistLockF
 		if err := validateCleanupRuntime("outbox", c.cfg.OutboxCleanup); err != nil {
 			return err
 		}
-		if err := startCleanupTask(
-			ctx, factory, c.cfg.RoundRobinName("MqEventOutboxCleanup"), c.cfg.OutboxCleanup, c.cleanOutbox,
-		); err != nil {
-			return err
-		}
-		started = true
 	}
-
 	if c.cfg.InboxCleanup.Enabled {
 		if c.inboxRepo == nil {
 			return errors.New("event: 收件箱仓储未初始化")
@@ -67,15 +60,18 @@ func (c *RetentionCleaner) Start(ctx context.Context, factory distlock.DistLockF
 		if err := validateCleanupRuntime("inbox", c.cfg.InboxCleanup); err != nil {
 			return err
 		}
-		if err := startCleanupTask(
-			ctx, factory, c.cfg.RoundRobinName("MqEventInboxCleanup"), c.cfg.InboxCleanup, c.cleanInbox,
-		); err != nil {
+	}
+	if c.cfg.OutboxCleanup.Enabled {
+		if err := startCleanupTask(ctx, factory, c.cfg.RoundRobinName("MqEventOutboxCleanup"), c.cfg.OutboxCleanup, c.cleanOutbox); err != nil {
 			return err
 		}
-		started = true
 	}
-
-	if !started {
+	if c.cfg.InboxCleanup.Enabled {
+		if err := startCleanupTask(ctx, factory, c.cfg.RoundRobinName("MqEventInboxCleanup"), c.cfg.InboxCleanup, c.cleanInbox); err != nil {
+			return err
+		}
+	}
+	if !c.cfg.OutboxCleanup.Enabled && !c.cfg.InboxCleanup.Enabled {
 		logger.InfoWithoutCtx("[消息队列事件]发件箱/收件箱清理未启用")
 	}
 	return nil
@@ -108,8 +104,8 @@ func (c *RetentionCleaner) cleanOutbox(ctx context.Context) error {
 		func(ctx context.Context, cutoff time.Time, limit int) ([]int64, error) {
 			return c.outboxRepo.ListSentSuccessBefore(ctx, c.cfg.ServiceName, cutoff, limit)
 		},
-		func(ctx context.Context, ids []int64) error {
-			return c.outboxRepo.DeleteBatch(ctx, ids)
+		func(ctx context.Context, cutoff time.Time, ids []int64) (int64, error) {
+			return c.outboxRepo.DeleteSentSuccessBefore(ctx, c.cfg.ServiceName, cutoff, ids)
 		},
 	)
 }
@@ -120,8 +116,8 @@ func (c *RetentionCleaner) cleanInbox(ctx context.Context) error {
 		func(ctx context.Context, cutoff time.Time, limit int) ([]int64, error) {
 			return c.inboxRepo.ListConsumedBefore(ctx, c.cfg.ServiceName, cutoff, limit)
 		},
-		func(ctx context.Context, ids []int64) error {
-			return c.inboxRepo.DeleteBatch(ctx, ids)
+		func(ctx context.Context, cutoff time.Time, ids []int64) (int64, error) {
+			return c.inboxRepo.DeleteConsumedBefore(ctx, c.cfg.ServiceName, cutoff, ids)
 		},
 	)
 }
@@ -132,10 +128,10 @@ func (c *RetentionCleaner) clean(
 	name string,
 	cleanup cfg.CleanupRuntime,
 	list func(context.Context, time.Time, int) ([]int64, error),
-	deleteRows func(context.Context, []int64) error,
+	deleteRows func(context.Context, time.Time, []int64) (int64, error),
 ) error {
 	cutoff := time.Now().Add(-cleanup.Retention)
-	deleted := 0
+	var deleted int64
 	for batch := 0; batch < cleanup.MaxBatches; batch++ {
 		ids, err := list(ctx, cutoff, cleanup.BatchSize)
 		if err != nil {
@@ -144,10 +140,11 @@ func (c *RetentionCleaner) clean(
 		if len(ids) == 0 {
 			break
 		}
-		if err := deleteRows(ctx, ids); err != nil {
+		n, err := deleteRows(ctx, cutoff, ids)
+		if err != nil {
 			return err
 		}
-		deleted += len(ids)
+		deleted += n
 		if len(ids) < cleanup.BatchSize {
 			break
 		}
@@ -159,7 +156,7 @@ func (c *RetentionCleaner) clean(
 			"retentionDays", cleanupRetentionDays(cleanup.Retention),
 		)
 	}
-	if deleted == cleanup.MaxBatches*cleanup.BatchSize {
+	if deleted == int64(cleanup.MaxBatches)*int64(cleanup.BatchSize) {
 		logger.Warn(ctx, "[消息队列事件]本轮清理达到最大批数，可能仍有数据待下一轮处理",
 			"table", name, "deleted", deleted)
 	}
@@ -180,7 +177,7 @@ func validateCleanupRuntime(name string, cleanup cfg.CleanupRuntime) error {
 	if cleanup.MaxBatches <= 0 {
 		return errors.Newf("event: %s cleanup max_batches 必须大于 0", name)
 	}
-	return nil
+	return roundrobin.Simple(name, cleanup.Frequency).Validate()
 }
 
 // cleanupRetentionDays 将保留时长转换为天数，仅用于日志

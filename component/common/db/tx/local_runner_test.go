@@ -317,3 +317,31 @@ func TestLocalRunner_RunAutonomous_NilStatement(t *testing.T) {
 		t.Fatal("未绑定连接池应返回错误")
 	}
 }
+
+func TestPoolBindingRecognizesAliasesWithoutSharingTransactions(t *testing.T) {
+	root, done := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	defer done()
+	other, closeOther := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	defer closeOther()
+	alias := root.Session(&gorm.Session{PrepareStmt: true})
+	ctx := context.Background()
+	if HasPoolBinding(ctx, root) {
+		t.Fatal("裸上下文不应有绑定")
+	}
+	if err := NewLocalRunner(root).Run(ctx, func(outer context.Context) error {
+		if !HasPoolBinding(outer, alias) || HasPoolBinding(outer, other) {
+			t.Fatal("派生句柄与独立连接池判定错误")
+		}
+		if _, ok := FromContext(outer, alias); ok {
+			t.Fatal("不应按池共享事务")
+		}
+		return NewLocalRunner(other).Run(outer, func(inner context.Context) error {
+			if !HasPoolBinding(inner, alias) || !HasPoolBinding(inner, other) {
+				t.Fatal("多数据源绑定互相覆盖")
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -356,3 +356,15 @@ func (r *OutboxRepo) DeleteBatch(ctx context.Context, ids []int64) error {
 	}
 	return nil
 }
+
+// DeleteSentSuccessBefore 仅清理删除时仍已发送、已过保留期且无活动死信的记录。
+func (r *OutboxRepo) DeleteSentSuccessBefore(ctx context.Context, serviceName string, cutoff time.Time, ids []int64) (int64, error) {
+	query := tx.Exec(ctx, r.DB).
+		Where("service_name = ? AND status = ? AND sent_time <= ? AND delete_time IS NULL", serviceName, model.OutboxStatusSentSuccess, cutoff).
+		Where(`NOT EXISTS (
+    SELECT 1 FROM t_sys_event_outbox_dlq d
+    WHERE d.event_outbox_id = t_sys_event_outbox.id
+      AND d.delete_time IS NULL
+ )`)
+	return deleteMatchingIDs(query, ids, &model.SysEventOutbox{})
+}

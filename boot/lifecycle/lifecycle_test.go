@@ -342,3 +342,66 @@ func TestReadyCancellationSkipsLaterHooksAndDrains(t *testing.T) {
 		t.Fatalf("取消后的生命周期顺序错误: %v", steps)
 	}
 }
+
+func TestDrainingRejectsNewRequestsBeforeHooksFinish(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addr := make(chan string, 1)
+	draining, finish := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	server := &http.Server{
+		Addr:        "127.0.0.1:0",
+		BaseContext: func(l net.Listener) context.Context { addr <- l.Addr().String(); return context.Background() },
+		Handler:     http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); w.WriteHeader(http.StatusNoContent) }),
+	}
+	app := &App{HTTPServer: server, StopTimeout: 3 * time.Second, OnDraining: []Hook{func(stop context.Context) error {
+		close(draining)
+		select {
+		case <-finish:
+			return nil
+		case <-stop.Done():
+			return stop.Err()
+		}
+	}}}
+	done := make(chan error, 1)
+	go func() { done <- RunContext(ctx, func(context.Context) *App { return app }) }()
+	var url string
+	select {
+	case host := <-addr:
+		url = "http://" + host + "/business"
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	client := &http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	get := func() int {
+		t.Helper()
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	for get() == http.StatusServiceUnavailable {
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-draining:
+	case err := <-done:
+		t.Fatalf("排空阶段提前结束: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("未进入排空阶段")
+	}
+	status := get()
+	close(finish)
+	if err := <-done; err != nil || status != http.StatusServiceUnavailable || calls.Load() != 1 {
+		t.Fatalf("排空时仍接单: status=%d calls=%d err=%v", status, calls.Load(), err)
+	}
+}

@@ -180,6 +180,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		defer stop()
 
 		result := receiveFail
+		businessTimeout := false
 		txErr := r.txExecutor.Run(runCtx, func(txCtx context.Context) error {
 			// 自定义执行器也必须绑定收件箱仓储的事务，禁止退回自动提交。
 			if db, ok := tx.FromContext(txCtx, r.inboxRepo.DB); !ok || !tx.IsTransaction(db) {
@@ -209,6 +210,8 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 				return err
 			}
 			if err := invokeEventHandler(fn, txCtx, evt); err != nil {
+				// 业务子请求超时仍受收件箱重试预算约束。停机、失锁和事务自身的超时不消耗额度。
+				businessTimeout = txCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
 				return err
 			}
 			result = receiveSuccess
@@ -217,10 +220,10 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		if txErr != nil {
 			logger.Error(ctx, "[消息队列事件]接收失败",
 				"eventId", evt.EventID, "topic", evt.Topic, "error", txErr)
-			// 停机/锁丢失/下游超时属于可恢复的上下文错误，不参与死信计数
-			if !trackRetries || errors.Is(txErr, ErrTransactionMismatch) ||
+			// 消费本身中断时保留消息，只有业务处理器内独立发生的超时才按业务失败计数。
+			if !trackRetries || runCtx.Err() != nil || errors.Is(txErr, ErrTransactionMismatch) ||
 				errors.Is(txErr, context.Canceled) ||
-				errors.Is(txErr, context.DeadlineExceeded) {
+				(errors.Is(txErr, context.DeadlineExceeded) && !businessTimeout) {
 				return yomikafka.ConsumeRetryManaged
 			}
 			retryCount, countErr := r.incrementInboxRetry(ctx, retryKey)

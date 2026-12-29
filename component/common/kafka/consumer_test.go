@@ -506,3 +506,50 @@ func TestStopReservesIDUntilConsumerExits(t *testing.T) {
 		t.Fatalf("停止期间同名消费者仍应保留登记，err=%v", err)
 	}
 }
+
+type transientTimeoutReader struct {
+	scriptedReader
+	steps    []string
+	cancel   context.CancelFunc
+	timedOut bool
+}
+
+func (r *transientTimeoutReader) FetchMessage(ctx context.Context) (kafkago.Message, error) {
+	r.steps = append(r.steps, "fetch")
+	if len(r.steps) == 1 {
+		return kafkago.Message{}, errors.Join(errors.New("fetch"), context.DeadlineExceeded)
+	}
+	if len(r.steps) > 2 {
+		r.cancel()
+		return kafkago.Message{}, ctx.Err()
+	}
+	return kafkago.Message{Topic: "orders", Offset: 12}, nil
+}
+
+func (r *transientTimeoutReader) CommitMessages(_ context.Context, msgs ...kafkago.Message) error {
+	if len(msgs) != 1 || msgs[0].Offset != 12 {
+		r.steps = append(r.steps, "wrong-offset")
+	}
+	r.steps = append(r.steps, "commit")
+	if !r.timedOut {
+		r.timedOut = true
+		return errors.Join(errors.New("commit"), context.DeadlineExceeded)
+	}
+	return nil
+}
+
+func TestReaderTimeoutRetriesSameOperationWhileParentActive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		r := &transientTimeoutReader{cancel: cancel}
+		c := &consumer{reader: r}
+		err := c.run(ctx, func(context.Context, Message) ConsumeResult {
+			r.steps = append(r.steps, "handle")
+			return AckOK()
+		})
+		if !errors.Is(err, context.Canceled) || strings.Join(r.steps, ",") != "fetch,fetch,handle,commit,commit,fetch" {
+			t.Fatalf("局部超时应重试同一操作，不能提前退出、跳读或重新处理: %v %v", r.steps, err)
+		}
+	})
+}

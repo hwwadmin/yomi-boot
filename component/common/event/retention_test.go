@@ -7,13 +7,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
+	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
+	"gorm.io/gorm"
 )
 
 // TestRetentionCleanerCleanOutbox 验证只删除过期的发送成功且无死信引用的记录
@@ -385,8 +389,72 @@ func TestRetentionGuardsAndCleanErrors(t *testing.T) {
 	}
 	if err := cleaner.clean(ctx, "outbox", cleanup,
 		func(context.Context, time.Time, int) ([]int64, error) { return []int64{1}, nil },
-		func(context.Context, []int64) error { return errors.New("delete") },
+		func(context.Context, time.Time, []int64) (int64, error) { return 0, errors.New("delete") },
 	); err == nil {
 		t.Fatal("删除失败应返回错误")
 	}
+}
+
+func TestRetentionRechecksDeadLettersBeforeDelete(t *testing.T) {
+	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	ctx := context.Background()
+	inbox, dlq := repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db)
+	old := time.Now().Add(-48 * time.Hour)
+	row := model.SysEventInbox{ID: 90, ServiceName: "svc", EventID: "processed", Topic: "orders", CreateTime: old}
+	if err := inbox.Insert(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	// 候选查询完成后、真正删除前，在另一个事务提交引用。
+	inserted := false
+	if err := db.Callback().Delete().Before("gorm:begin_transaction").Register("test:add-reference", func(_ *gorm.DB) {
+		if inserted {
+			return
+		}
+		inserted = true
+		if err := dlq.Insert(ctx, &model.SysEventInboxDlq{ID: 91, ServiceName: row.ServiceName, EventID: row.EventID, Topic: row.Topic}); err != nil {
+			t.Fatal(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runtime := cfg.Runtime{ServiceName: "svc", InboxCleanup: cfg.CleanupRuntime{Retention: 24 * time.Hour, BatchSize: 10, MaxBatches: 1}, InboxDlqSize: 10}
+	if err := NewRetentionCleaner(runtime, nil, inbox).cleanInbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := inbox.Exists(ctx, row.ServiceName, row.EventID); err != nil || !inserted || !present {
+		t.Fatalf("清理误删消费凭证: inserted=%v present=%v err=%v", inserted, present, err)
+	}
+	pub := &stubPublisher{}
+	if err := NewInboxDlqHandler(runtime, dlq, inbox, pub).processDlq(ctx); err != nil || pub.calls != 0 {
+		t.Fatalf("已消费事件被重投: calls=%d err=%v", pub.calls, err)
+	}
+}
+
+type retentionStartProbe struct{ calls atomic.Int32 }
+
+func (p *retentionStartProbe) GetLock(string, ...distlock.LockOption) distlock.Lock {
+	p.calls.Add(1)
+	return nil
+}
+
+func TestRetentionRejectsAllBeforeStartingAnyTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		factory := &retentionStartProbe{}
+		policy := cfg.CleanupRuntime{Enabled: true, Retention: time.Hour, Frequency: time.Second, BatchSize: 1, MaxBatches: 1}
+		runtime := cfg.Runtime{ServiceName: "svc", OutboxCleanup: policy, InboxCleanup: policy}
+		if err := NewRetentionCleaner(runtime, &repo.OutboxRepo{}, nil).Start(ctx, factory); err == nil {
+			t.Fatal("应拒绝缺少入箱仓储")
+		}
+		runtime.InboxCleanup.BatchSize = 0
+		if err := NewRetentionCleaner(runtime, &repo.OutboxRepo{}, &repo.InboxRepo{}).Start(ctx, factory); err == nil {
+			t.Fatal("应拒绝非法入箱参数")
+		}
+		synctest.Wait()
+		if n := factory.calls.Load(); n != 0 {
+			t.Fatalf("校验失败后仍有清理协程抢锁: %d", n)
+		}
+	})
 }

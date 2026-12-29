@@ -35,8 +35,9 @@ const (
 
 // deadMeta 是写入死信独立 meta 字段的 JSON 结构
 type deadMeta struct {
-	OriginalID string `json:"original_id"` // OriginalID 是原 stream 中的 entry id
-	Stream     string `json:"stream"`      // Stream 是逻辑 stream 名
+	OriginalID string `json:"original_id"`      // OriginalID 是原 stream 中的 entry id
+	Stream     string `json:"stream"`           // Stream 是逻辑 stream 名
+	Packed     bool   `json:"packed,omitempty"` // 扩展字段使用 DeadFieldsField 存放
 }
 
 // ConsumerService 表示 Redis Stream 消费者管理能力
@@ -623,9 +624,14 @@ func nextAckRetryDelay(current time.Duration) time.Duration {
 
 // moveToDead 原子地转存并确认当前投递。XADD 失败时不会执行 XACK。
 func (c *consumer) moveToDead(ctx context.Context, entry Entry, attempt int64) error {
+	// Lua unpack 的返回值受栈容量限制。将一次 XADD 的字段数限制在安全范围内，
+	// 保持转存与 XACK 在同一脚本内，历史消息和外部发布的消息也能转存。
+	const maxInlineDeadFields = 3000
+	packed := len(entry.Values) > maxInlineDeadFields
 	metaRaw, err := json.Marshal(deadMeta{
 		OriginalID: entry.ID,
 		Stream:     entry.Stream,
+		Packed:     packed,
 	})
 	if err != nil {
 		return errors.Wrap(err, "序列化死信 meta 失败")
@@ -635,6 +641,7 @@ func (c *consumer) moveToDead(ctx context.Context, entry Entry, attempt int64) e
 		args = append(args, "MAXLEN", "~", c.runtime.DefaultMaxLen)
 	}
 	args = append(args, "*", DeadMetaField, string(metaRaw))
+	var pairs [][2][]byte
 	for key, value := range entry.Values {
 		if key == DeadMetaField {
 			if _, exists := entry.Values[DeadOriginField]; exists {
@@ -642,7 +649,19 @@ func (c *consumer) moveToDead(ctx context.Context, entry Entry, attempt int64) e
 			}
 			key = DeadOriginField
 		}
+		if packed && key != PayloadField && key != DeadOriginField {
+			// 键和值都可能含非 UTF-8 字节，不能按 JSON 字符串编码。
+			pairs = append(pairs, [2][]byte{[]byte(key), []byte(value)})
+			continue
+		}
 		args = append(args, key, value)
+	}
+	if packed {
+		data, err := json.Marshal(pairs)
+		if err != nil {
+			return errors.Wrap(err, "序列化死信字段失败")
+		}
+		args = append(args, DeadFieldsField, data)
 	}
 	keys := []string{c.cfg.streamKey, c.cfg.deadStreamKey}
 	if err := deadLetter.Run(ctx, c.client, keys, args...).Err(); err != nil {
@@ -671,6 +690,16 @@ func stringifyValues(values map[string]any) map[string]string {
 	out := make(map[string]string, len(values))
 	for k, v := range values {
 		out[k] = valueToString(v)
+	}
+	if data, ok := out[DeadFieldsField]; ok {
+		var meta deadMeta
+		var pairs [][2][]byte
+		if json.Unmarshal([]byte(out[DeadMetaField]), &meta) == nil && meta.Packed && json.Unmarshal([]byte(data), &pairs) == nil {
+			delete(out, DeadFieldsField)
+			for _, pair := range pairs {
+				out[string(pair[0])] = string(pair[1])
+			}
+		}
 	}
 	return out
 }

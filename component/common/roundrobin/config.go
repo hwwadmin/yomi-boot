@@ -38,8 +38,8 @@ func Simple(name string, frequency time.Duration) Config {
 	}
 }
 
-// validate 校验轮询配置
-func (cfg Config) validate() error {
+// Validate 校验轮询配置，允许多任务启动前先统一检查。
+func (cfg Config) Validate() error {
 	if cfg.Name == "" {
 		return errors.New("roundrobin.name 不能为空")
 	}

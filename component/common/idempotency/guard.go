@@ -175,6 +175,11 @@ func execute[T any](
 	if !nested && txRunner.InTx(ctx) {
 		return zero, errors.Sentinel(ErrNestedTx)
 	}
+	// 同一池的 Session 可能绑定了外层事务，但 InTx 只认精确句柄。
+	// 此时另开事务会使幂等结果早于业务提交。
+	if !nested && tx.HasPoolBinding(ctx, g.repo.DB) {
+		return zero, errors.Sentinel(ErrTransactionMismatch)
+	}
 	if nested && !txRunner.InTx(ctx) {
 		return zero, errors.Sentinel(ErrNotInTx)
 	}

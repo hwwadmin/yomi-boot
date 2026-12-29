@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -846,5 +848,68 @@ func TestDeadLetterPreservesFirstAndCurrentSource(t *testing.T) {
 			t.Fatal(err)
 		}
 		msg = readPendingMessage(t, c)
+	}
+}
+
+func TestWideDeadLetterPreservesBinaryFieldsAcrossHops(t *testing.T) {
+	c, client, done := newTestConsumer(t)
+	defer done()
+	ctx := context.Background()
+	if err := c.ensureGroup(ctx, "0"); err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{PayloadField: "body", "binary\xff": "\x00\xff\xfe"}
+	for i := 0; i < 4100; i++ {
+		values["attr-"+strconv.Itoa(i)] = strconv.Itoa(i)
+	}
+	if _, err := NewPublisher(client, RuntimeConfig{}).Add(ctx, "s", values); err != nil {
+		t.Fatal(err)
+	}
+	msg := readPendingMessage(t, c)
+	var origin string
+	for _, dest := range []string{"dead1", "dead2"} {
+		c.cfg.deadStreamKey = dest
+		called := false
+		err := c.processMessages(ctx, func(_ context.Context, e Entry) HandleResult {
+			called = true
+			delete(e.Values, DeadMetaField)
+			delete(e.Values, DeadOriginField)
+			if !maps.Equal(e.Values, values) {
+				t.Fatalf("转存前后字段不一致: got=%d want=%d", len(e.Values), len(values))
+			}
+			e.Values["attr-0"] = "mutated"
+			return HandleDead
+		}, []redisv9.XMessage{msg})
+		if err != nil || !called {
+			t.Fatalf("消费失败: called=%v err=%v", called, err)
+		}
+		if p, err := client.XPending(ctx, c.cfg.streamKey, "g").Result(); err != nil || p.Count != 0 {
+			t.Fatalf("转存后待确认记录未清空: %+v %v", p, err)
+		}
+		if n := streamLen(t, client, dest); n != 1 {
+			t.Fatalf("期望恰好 1 条死信，实际 %d", n)
+		}
+		c.cfg.streamKey, c.cfg.logicalStream = dest, dest
+		if err := c.ensureGroup(ctx, "0"); err != nil {
+			t.Fatal(err)
+		}
+		msg = readPendingMessage(t, c)
+		if msg.Values[DeadFieldsField] == nil || msg.Values[PayloadField] != "body" {
+			t.Fatal("大消息缺少扩展字段或正文")
+		}
+		fields := stringifyValues(msg.Values)
+		if fields[DeadMetaField] == "" {
+			t.Fatal("当前死信缺少来源")
+		}
+		if origin == "" {
+			origin = fields[DeadMetaField]
+		} else if fields[DeadOriginField] != origin {
+			t.Fatal("首跳来源丢失")
+		}
+		delete(fields, DeadMetaField)
+		delete(fields, DeadOriginField)
+		if !maps.Equal(fields, values) {
+			t.Fatalf("%s 转存丢失原始字段", dest)
+		}
 	}
 }

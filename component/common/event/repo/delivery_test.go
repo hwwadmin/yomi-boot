@@ -235,3 +235,46 @@ func TestPostgresInboxDlqRecovery(t *testing.T) {
 	}
 	check(2, "new")
 }
+
+func TestPostgresRetentionRechecksBothQueues(t *testing.T) {
+	db := newPostgresEventDB(t)
+	ctx := context.Background()
+	old := time.Now().Add(-48 * time.Hour)
+	cutoff := time.Now().Add(-24 * time.Hour)
+	in, out := repo.NewInboxRepo(db), repo.NewOutboxRepo(db)
+	for i := int64(1); i <= 2; i++ {
+		id := fmt.Sprintf("e%d", i)
+		if err := in.Insert(ctx, &model.SysEventInbox{ID: i, ServiceName: "svc", EventID: id, Topic: "orders", CreateTime: old}); err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Insert(ctx, &model.SysEventOutbox{ID: i, ServiceName: "svc", EventID: id, Topic: "orders", SentTime: &old, Status: model.OutboxStatusSentSuccess}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	candidates, err := in.ListConsumedBefore(ctx, "svc", cutoff, 10)
+	if err != nil || len(candidates) != 2 {
+		t.Fatal(candidates, err)
+	}
+	sent, err := out.ListSentSuccessBefore(ctx, "svc", cutoff, 10)
+	if err != nil || len(sent) != 2 {
+		t.Fatal(sent, err)
+	}
+	if err := repo.NewInboxDlqRepo(db).Insert(ctx, &model.SysEventInboxDlq{ID: 11, ServiceName: "svc", EventID: "e1", Topic: "orders"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.NewOutboxDlqRepo(db).Insert(ctx, &model.SysEventOutboxDlq{ID: 12, ServiceName: "svc", EventOutboxID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := in.DeleteConsumedBefore(ctx, "svc", cutoff, candidates); err != nil || n != 1 {
+		t.Fatalf("收件箱清理行数=%d err=%v", n, err)
+	}
+	if n, err := out.DeleteSentSuccessBefore(ctx, "svc", cutoff, sent); err != nil || n != 1 {
+		t.Fatalf("发件箱清理行数=%d err=%v", n, err)
+	}
+	if exists, err := in.Exists(ctx, "svc", "e1"); err != nil || !exists {
+		t.Fatal(exists, err)
+	}
+	if rows, err := out.FindByIDs(ctx, sent); err != nil || len(rows) != 1 || rows[0].ID != 2 {
+		t.Fatal(rows, err)
+	}
+}

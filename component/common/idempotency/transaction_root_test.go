@@ -75,3 +75,50 @@ func TestGuardRejectsMismatchedRootBeforeClaimOrReplay(t *testing.T) {
 		t.Fatalf("缓存回放前应拒绝错配根句柄: %v", err)
 	}
 }
+
+func TestGuardRejectsOuterSessionOnSamePool(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.cleanup()
+	ctx := context.Background()
+	key := testKey("session-rollback")
+	session := env.db.Session(&gorm.Session{})
+	if err := env.db.Exec("CREATE TABLE test_orders (id BIGINT PRIMARY KEY)").Error; err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	order := func(c context.Context) (string, error) {
+		calls++
+		return "placed", tx.Exec(c, session).Exec("INSERT INTO test_orders VALUES (1)").Error
+	}
+	rollback := errors.New("outer rollback")
+	err := tx.NewLocalRunner(session).Run(ctx, func(outer context.Context) error {
+		if _, err := Execute(env.guard, env.runner, outer, key, order); !errors.Is(err, ErrTransactionMismatch) {
+			t.Errorf("未识别派生句柄上的外层事务: %v", err)
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	var n int64
+	if err := env.db.Table("test_orders").Count(&n).Error; err != nil || n != 0 || calls != 0 {
+		t.Fatalf("订单写入不应开始: rows=%d calls=%d err=%v", n, calls, err)
+	}
+	if row, err := env.guard.repo.FindByKey(ctx, key.BizID, key.BizSubID); err != nil || row != nil {
+		t.Fatalf("残留幂等记录: %+v %v", row, err)
+	}
+	if count, err := env.client.Exists(ctx, env.guard.resultRedisKey(key)).Result(); err != nil || count != 0 {
+		t.Fatalf("残留成功缓存: %d %v", count, err)
+	}
+	// 即使后续有了有效缓存，也要在回放之前拒绝相同的错误接线。
+	if _, err := Execute(env.guard, env.runner, ctx, key, func(context.Context) (string, error) { return "ok", nil }); err != nil {
+		t.Fatal(err)
+	}
+	err = tx.NewLocalRunner(session).Run(ctx, func(outer context.Context) error {
+		_, err := Execute(env.guard, env.runner, outer, key, order)
+		return err
+	})
+	if !errors.Is(err, ErrTransactionMismatch) {
+		t.Fatalf("不能通过缓存绕过事务检查: %v", err)
+	}
+}

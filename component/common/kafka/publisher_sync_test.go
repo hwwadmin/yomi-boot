@@ -77,9 +77,12 @@ func TestRetryWithBackoff(t *testing.T) {
 
 	t.Run("上下文取消立即返回", func(t *testing.T) {
 		calls := 0
-		err := retryWithBackoff(context.Background(), "测试重试", func() error {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		err := retryWithBackoff(ctx, "测试重试", func() error {
 			calls++
-			return context.Canceled
+			cancel()
+			return ctx.Err()
 		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("上下文错误应原样返回: %v", err)

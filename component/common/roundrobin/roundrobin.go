@@ -58,7 +58,7 @@ func Run(ctx context.Context, cfg Config, task Task, factory distlock.DistLockFa
 
 // validateStartArgs 校验 Start / Run 的入参合法性
 func validateStartArgs(cfg Config, task Task, factory distlock.DistLockFactory) error {
-	if err := cfg.validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return err
 	}
 	if task == nil {
@@ -81,7 +81,7 @@ func runLoop(ctx context.Context, cfg Config, task Task, factory distlock.DistLo
 			return err
 		}
 
-		executed, err := tick(ctx, cfg, task, factory, nil)
+		executed, err := runTick(ctx, cfg, task, factory)
 		if err != nil {
 			// 仅当调度 ctx 本身已结束时停机。tick/Unlock 冒泡的 DeadlineExceeded
 			//（如 Redis 解锁超时）不得当作永久退出，否则解析引擎会假死而 HTTP 仍存活。
@@ -275,4 +275,14 @@ func stopTimer(timer *time.Timer) {
 		default:
 		}
 	}
+}
+
+// runTick 将锁工厂、抢锁和延迟释放的 panic 限制在本轮，并沿用失败退避。
+func runTick(ctx context.Context, cfg Config, task Task, factory distlock.DistLockFactory) (executed bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = errors.Newf("轮询 %s 调度异常: %v\n%s", cfg.Name, r, debug.Stack())
+		}
+	}()
+	return tick(ctx, cfg, task, factory, nil)
 }

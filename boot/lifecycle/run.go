@@ -109,6 +109,8 @@ func RunContext(ctx context.Context, factory func(context.Context) *App) (runErr
 		logger.InfoWithoutCtx(name + " 收到退出请求")
 	}
 
+	// 排空钩子可能开始关闭业务依赖。先拒绝新请求，让已进入的请求继续完成。
+	ready.Store(false)
 	return errors.Join(runErr, shutdown(name, app, stopTimeout))
 }
 

@@ -58,6 +58,19 @@ func (r *InboxRepo) DeleteBatch(ctx context.Context, ids []int64) error {
 	return nil
 }
 
+// DeleteConsumedBefore 删除时再次核对保留条件，不能删除刚被死信引用的消费凭证。
+func (r *InboxRepo) DeleteConsumedBefore(ctx context.Context, serviceName string, cutoff time.Time, ids []int64) (int64, error) {
+	query := tx.Exec(ctx, r.DB).
+		Where("service_name = ? AND create_time <= ? AND delete_time IS NULL", serviceName, cutoff).
+		Where(`NOT EXISTS (
+    SELECT 1 FROM t_sys_event_inbox_dlq d
+    WHERE d.service_name = t_sys_event_inbox.service_name
+      AND d.event_id = t_sys_event_inbox.event_id
+      AND d.delete_time IS NULL
+ )`)
+	return deleteMatchingIDs(query, ids, &model.SysEventInbox{})
+}
+
 // Exists 判断指定服务下事件 ID 是否已存在
 func (r *InboxRepo) Exists(ctx context.Context, serviceName, eventID string) (bool, error) {
 	if serviceName == "" || eventID == "" {

@@ -40,7 +40,7 @@ type RedisService interface {
 	OpsStr4Get(ctx context.Context, key string) (value string, exists bool, err error)
 	// OpsStr4GetJSON 读取 Redis String 中的 JSON 值并反序列化到目标对象
 	OpsStr4GetJSON(ctx context.Context, key string, target any) (exists bool, err error)
-	// OpsHash4Set 写入 Redis Hash 字段，并按需设置过期时间；TTL 小于 0 时返回错误
+	// OpsHash4Set 写入 Redis Hash 字段并设置整键 TTL。0 取消过期，负值返回错误，空字段跳过写入。
 	OpsHash4Set(ctx context.Context, key string, fields map[string]any, ttl time.Duration) error
 	// OpsHash4Get 读取 Redis Hash 的单个字段值
 	OpsHash4Get(ctx context.Context, key string, field string) (value string, exists bool, err error)
@@ -198,7 +198,7 @@ func (h *RedisHelper) OpsStr4GetJSON(ctx context.Context, key string, target any
 	return true, nil
 }
 
-// OpsHash4Set 写入 Redis Hash 字段，并按需设置过期时间；TTL 小于 0 时返回错误
+// OpsHash4Set 写入 Redis Hash 字段并设置整键 TTL。0 取消过期，负值返回错误，空字段跳过写入。
 func (h *RedisHelper) OpsHash4Set(ctx context.Context, key string, fields map[string]any, ttl time.Duration) error {
 	if ttl < 0 {
 		return errors.Newf("TTL 不能小于 0: %v", ttl)

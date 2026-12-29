@@ -68,7 +68,7 @@ func TestInboxRetryCountInRedis(t *testing.T) {
 	}
 	msg := yomikafka.Message{Topic: "topic", Partition: 1, Offset: 10}
 	key := receiver.cfg.EventRetryCountKey(msg.Topic, msg.Partition, msg.Offset, "event-1")
-	if key != "event:receiver:retry_v2:svc:topic:1:10:event-1" {
+	if key != "event:receiver:retry_v3:3:svc:5:topic:1:10:event-1" {
 		t.Fatalf("重试计数键不符: %s", key)
 	}
 
@@ -245,7 +245,7 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 	if inboxCount != 0 {
 		t.Fatalf("业务事务应回滚，inbox 期望 0 条，实际 %d 条", inboxCount)
 	}
-	exists, err := client.Exists(ctx, "event:receiver:retry_v2:svc:topic:0:1:event-1").Result()
+	exists, err := client.Exists(ctx, receiver.cfg.EventRetryCountKey(msg.Topic, msg.Partition, msg.Offset, "event-1")).Result()
 	if err != nil {
 		t.Fatalf("检查重试计数键失败: %v", err)
 	}
@@ -408,7 +408,7 @@ func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
 	if result := handler(ctx, msg); result != yomikafka.ConsumeRetryManaged {
 		t.Fatalf("上下文取消应重试，实际 %s", result)
 	}
-	exists, err := client.Exists(ctx, "event:receiver:retry_v2:svc:topic:0:9:event-cancel").Result()
+	exists, err := client.Exists(ctx, receiver.cfg.EventRetryCountKey(msg.Topic, msg.Partition, msg.Offset, "event-cancel")).Result()
 	if err != nil {
 		t.Fatalf("检查重试计数键失败: %v", err)
 	}
@@ -505,5 +505,61 @@ func TestReceiver_GuardBranches(t *testing.T) {
 	}
 	if err := receiver.moveToInboxDlq(context.Background(), Event{}, errors.New("x"), 1); err == nil {
 		t.Fatal("缺少死信仓储应失败")
+	}
+}
+
+func TestEventRetryKeysIsolateServiceTopicAndEventBoundaries(t *testing.T) {
+	client, done := redistest.NewClient(t)
+	defer done()
+	ctx := context.Background()
+	r := &Receiver{redis: yomiredis.NewRedisHelper(client)}
+	a := (cfg.Runtime{ServiceName: "ship:orders"}).EventRetryCountKey("0", 1, 2, "abc")
+	b := (cfg.Runtime{ServiceName: "ship"}).EventRetryCountKey("orders", 0, 1, "2:abc")
+	for _, key := range []string{a, b} {
+		if n, err := r.incrementInboxRetry(ctx, key); err != nil || n != 0 {
+			t.Fatalf("首次失败应有独立计数: %s %d %v", key, n, err)
+		}
+	}
+	r.resetInboxRetry(ctx, a)
+	if n, err := r.incrementInboxRetry(ctx, b); err != nil || n != 1 {
+		t.Fatalf("清理 A 不应重置 B: %d %v", n, err)
+	}
+}
+
+func TestReceiverChildTimeoutHonorsZeroRetryBudget(t *testing.T) {
+	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
+	defer done()
+	client, cleanup := redistest.NewClient(t)
+	defer cleanup()
+	factory, err := distlock.NewFactory(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewReceiver(repo.NewInboxRepo(db), repo.NewInboxDlqRepo(db), tx.NewLocalRunner(db), factory, yomiredis.NewRedisHelper(client), cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 0}, snowflake.MustNewGenerator(2))
+	h := r.WrapHandler(func(ctx context.Context, e Event) error {
+		if e.EventID == "next" {
+			return nil
+		}
+		req, cancel := context.WithTimeout(ctx, time.Millisecond)
+		defer cancel()
+		<-req.Done()
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		return fmt.Errorf("查询订单: %w", req.Err())
+	})
+	ctx := context.Background()
+	for i, id := range []string{"slow", "next"} {
+		msg := yomikafka.Message{Topic: "orders", Offset: int64(i), Value: []byte(fmt.Sprintf(`{"eventId":%q,"topic":"orders"}`, id))}
+		if got := h(ctx, msg); got != yomikafka.AckOK() {
+			t.Fatalf("%s 应完成消费或死信持久化: %v", id, got)
+		}
+	}
+	var dead model.SysEventInboxDlq
+	if err := db.First(&dead).Error; err != nil || dead.EventID != "slow" || dead.RetryCount != 0 {
+		t.Fatalf("超时事件死信错误: %+v %v", dead, err)
+	}
+	if exists, err := r.inboxRepo.Exists(ctx, "svc", "next"); err != nil || !exists {
+		t.Fatalf("后续消息未入库: %v %v", exists, err)
 	}
 }
