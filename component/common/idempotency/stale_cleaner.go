@@ -139,3 +139,9 @@ func staleCleanerRoundRobinName(serviceName string) string {
 	}
 	return staleCleanerRoundRobinPrefix + "_" + name
 }
+
+// Schedule 登记清理任务，由调用方控制执行期与退出等待。
+func (c *StaleCleaner) Schedule(schedule roundrobin.Schedule, f distlock.DistLockFactory) error {
+	name := staleCleanerRoundRobinName(c.cfg.ServiceName)
+	return schedule(roundrobin.Simple(name, c.cfg.ScanInterval), c.doTask, f)
+}

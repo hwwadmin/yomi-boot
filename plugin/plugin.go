@@ -1,57 +1,127 @@
-// Package plugin 提供插件生命周期、统一插件插槽与进程阶段 hook。
-//
-// 插件实现 Plugin 接口，自包含其创建的资源；需要参与进程阶段的插件按需实现
-// ReadyHook / DrainHook，由 lifecycle 在对应阶段统一调用。
-//
-// @author zwei
+// Package plugin 定义应用装配契约。能力在 Init 期间绑定，生命周期由 boot/app 驱动。
 package plugin
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 
-	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/component/core/task"
+
+	"github.com/hwwadmin/yomi-boot/component/core/config"
 )
 
-// ErrDisabled 表示插件未启用或依赖未满足；Init 返回该值时插件被标记为跳过，
-// 不参与 Ready / Drain hook，也不会被 Close。
-var ErrDisabled = errors.NewNoStack("plugin: disabled")
-
-// Plugin 是插件生命周期接口；插件自包含其创建的资源。
-type Plugin interface {
-	// Name 返回插件名称，同一插件链内唯一。
-	Name() string
-	// Init 初始化插件；失败时返回 error，ctx 取消时返回 ctx.Err()。
-	// ctx 只约束启动操作；需要长期运行的后台任务使用 slot.RuntimeContext()。
-	// 失败前须自行清理本次申请的资源；未启用时返回 ErrDisabled。
-	Init(ctx context.Context, slot *PluginSlot) error
-	// Close 释放插件资源；须尊重 ctx，可重复调用。
-	Close(ctx context.Context) error
-}
-
-// ReadyHook 在 HTTP 监听成功、服务宣告就绪前执行；失败会导致启动失败。
-type ReadyHook interface {
-	OnReady(ctx context.Context) error
-}
-
-// DrainHook 在 HTTP 停止接收流量前执行；逆序调用，失败只记录日志。
-type DrainHook interface {
-	OnDraining(ctx context.Context) error
-}
-
-// Base 提供插件名称，供插件嵌入复用。
-type Base struct {
+// Port 同时标识能力名称和静态类型。相同类型的不同数据源使用不同名称。
+type Port struct {
 	name string
+	typ  reflect.Type
 }
 
-// NewBase 创建插件名称基类。
-func NewBase(name string) Base {
-	return Base{name: name}
-}
+func (p Port) Name() string   { return p.name }
+func (p Port) Valid() bool    { return p.typ != nil && p.name != "" }
+func (p Port) String() string { return fmt.Sprintf("%s (%v)", p.name, p.typ) }
 
-// Name 返回插件名称。
-func (b *Base) Name() string {
-	if b == nil {
-		return ""
+// Accepts 同时拒绝未初始化的接口和装有 nil 指针的接口。
+func (p Port) Accepts(v any) bool {
+	if v == nil || !p.Valid() {
+		return false
 	}
-	return b.name
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		if rv.IsNil() {
+			return false
+		}
+	}
+	return rv.Type().AssignableTo(p.typ)
 }
+
+type Key[T any] struct{ port Port }
+
+func Define[T any](name string) Key[T] { return Key[T]{Port{name, reflect.TypeFor[T]()}} }
+func (k Key[T]) Port() Port            { return k.port }
+
+// Definition 只声明选择逻辑。Decide 和 New 不得获取资源。
+type Definition struct {
+	ID     string
+	Decide func(*config.Config) (Spec, error)
+}
+
+type Spec struct {
+	Enabled  bool
+	Reason   string
+	Provides []Port
+	Requires []Port
+	Optional []Port
+	After    []string
+	New      func() Unit
+}
+
+func Fixed(id string, spec Spec) Definition {
+	return Definition{ID: id, Decide: func(*config.Config) (Spec, error) { return spec, nil }}
+}
+
+func Disabled(reason string) Spec { return Spec{Reason: reason} }
+
+// Scope 只在本节点的 Init 有效。依赖由构造函数传给业务对象。
+type Scope interface {
+	Lookup(Port) (any, bool, error)
+	Publish(Port, any) error
+}
+
+func Find[T any](s Scope, k Key[T]) (T, bool, error) {
+	var zero T
+	v, found, err := s.Lookup(k.port)
+	if err != nil || !found {
+		return zero, false, err
+	}
+	value, ok := v.(T)
+	if !ok {
+		return zero, false, fmt.Errorf("能力类型不匹配: %v", k.port)
+	}
+	return value, true, nil
+}
+
+func Get[T any](s Scope, k Key[T]) (T, error) {
+	v, ok, err := Find(s, k)
+	if err == nil && !ok {
+		err = fmt.Errorf("缺少能力: %v", k.port)
+	}
+	return v, err
+}
+
+// MustGet 仅用于 Init。在计划已声明的必需依赖缺失时中止装配。
+func MustGet[T any](s Scope, k Key[T]) T {
+	v, err := Get(s, k)
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func Provide[T any](s Scope, k Key[T], v T) error { return s.Publish(k.port, v) }
+
+// Unit 从进入 Init 起就可能被 Close，包括 Init 返回错误的场景。
+type Unit interface {
+	Init(context.Context, Scope) error
+	Close(context.Context) error
+}
+
+type Starter interface {
+	Start(context.Context, Tasks) error
+}
+type (
+	Checker interface{ Check(context.Context) error }
+	Drainer interface{ Drain(context.Context) error }
+	Stopper interface{ Stop(context.Context) error }
+)
+
+// Tasks.Serve 立即启动监听，Loop 在应用就绪后才放行。常驻任务退出会通知应用。
+type Tasks interface {
+	Active() context.Context
+	Serve(string, func(Work) error) error
+	Loop(string, func(Work) error) error
+}
+
+// Work 的 Intake 用于领取任务，Active 用于已接收任务。成功准入后必须调用 done。
+type Work = task.Work

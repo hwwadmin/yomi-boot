@@ -72,6 +72,10 @@ func validateStartArgs(cfg Config, task Task, factory distlock.DistLockFactory) 
 
 // runLoop 轮询主循环：抢锁、执行任务、jitter 或退避，直至调度 ctx 取消
 func runLoop(ctx context.Context, cfg Config, task Task, factory distlock.DistLockFactory) error {
+	return loop(ctx, cfg, func() (bool, error) { return runTick(ctx, cfg, task, factory) })
+}
+
+func loop(ctx context.Context, cfg Config, next func() (bool, error)) error {
 	logger.Info(ctx, fmt.Sprintf("RoundRobin[%s] task started.", cfg.Name))
 
 	consecutiveErrors := 0
@@ -81,7 +85,7 @@ func runLoop(ctx context.Context, cfg Config, task Task, factory distlock.DistLo
 			return err
 		}
 
-		executed, err := runTick(ctx, cfg, task, factory)
+		executed, err := next()
 		if err != nil {
 			// 仅当调度 ctx 本身已结束时停机。tick/Unlock 冒泡的 DeadlineExceeded
 			//（如 Redis 解锁超时）不得当作永久退出，否则解析引擎会假死而 HTTP 仍存活。

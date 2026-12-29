@@ -10,6 +10,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
+	"github.com/hwwadmin/yomi-boot/component/core/task"
 
 	kafkago "github.com/segmentio/kafka-go"
 )
@@ -42,6 +43,8 @@ type kafkaReader interface {
 
 // consumer 封装单个 Kafka 消费者实例
 type consumer struct {
+	work *task.Work
+
 	reader            kafkaReader // reader 是底层 Kafka 消费者
 	maxHandlerRetries int         // maxHandlerRetries 是 handler 返回 Retry 时的最大重试次数，-1 表示无限
 	closeMu           sync.Mutex  // closeMu 保护 closed 并发调用
@@ -57,6 +60,48 @@ type consumerManager struct {
 	mu         sync.Mutex                // mu 保护 entries 并发访问
 	entries    map[string]*consumerEntry // entries 是按标识管理的消费者实例
 	closed     bool                      // 和 entries 共用 mu，关闭后不再接受 Start
+}
+
+type Subscriptions interface {
+	Subscribe(context.Context, task.Loops, string, ConsumerConfig, ConsumeHandler) error
+}
+
+type Manager interface {
+	ConsumerService
+	Subscriptions
+	CloseContext(context.Context) error
+}
+
+// Subscribe 在启动阶段校验参数，应用就绪后才创建 reader。任务返回即已关闭 reader。
+func (m *consumerManager) Subscribe(ctx context.Context, g task.Loops, id string, cfg ConsumerConfig, handler ConsumeHandler) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if handler == nil || id == "" {
+		return errors.New("kafka: 缺少订阅标识或处理器")
+	}
+	if err := validateConsumerConfig(cfg); err != nil {
+		return err
+	}
+	if _, err := effectiveMaxHandlerRetries(cfg); err != nil {
+		return err
+	}
+	return g.Loop(id, func(w task.Work) (result error) {
+		instance, entry, err := m.register(w.Intake, id, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := m.finish(id, entry); err != nil {
+				if errors.Is(result, context.Canceled) {
+					result = nil
+				}
+				result = errors.Join(result, err)
+			}
+		}()
+		instance.work = &w
+		return instance.run(entry.ctx, handler)
+	})
 }
 
 // ConsumerService 表示 Kafka 消费者管理能力接口
@@ -82,7 +127,7 @@ type consumerEntry struct {
 }
 
 // NewConsumerManager 根据消费者管理器配置创建消费者管理器；ctx 约束连接验证，消费者在 Start 时才建立连接
-func NewConsumerManager(ctx context.Context, cfg ConsumerManagerConfig) (ConsumerService, error) {
+func NewConsumerManager(ctx context.Context, cfg ConsumerManagerConfig) (Manager, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -145,7 +190,11 @@ func (m *consumerManager) Start(
 	}
 
 	go func() {
-		defer m.finish(id, entry)
+		defer func() {
+			if err := m.finish(id, entry); err != nil {
+				logger.Error(entry.ctx, "关闭 Kafka 消费者失败", "consumer_id", id, "error", err)
+			}
+		}()
 		defer func() {
 			if r := recover(); r != nil {
 				logger.Error(entry.ctx, "Kafka 消费者 goroutine panic", "consumer_id", id, "panic", r)
@@ -253,16 +302,17 @@ func (m *consumerManager) register(
 }
 
 // finish 在消费者协程退出时清理登记信息并关闭资源
-func (m *consumerManager) finish(id string, entry *consumerEntry) {
+func (m *consumerManager) finish(id string, entry *consumerEntry) error {
 	// 连接释放期间仍保留登记，确保 Close 能等待它，且同名订阅不会提前启动。
 	entry.cancel()
-	_ = entry.consumer.close()
+	err := entry.consumer.close()
 	m.mu.Lock()
 	if current, ok := m.entries[id]; ok && current == entry {
 		delete(m.entries, id)
 	}
 	close(entry.done)
 	m.mu.Unlock()
+	return err
 }
 
 // newConsumer 根据运行时配置与消费参数创建消费者实例
@@ -295,11 +345,22 @@ func (c *consumer) run(ctx context.Context, handler ConsumeHandler) error {
 			return err
 		}
 
-		msg := fromKafkaMessage(kafkaMsg)
-		if err := c.processMessageWithRetry(ctx, handler, msg, kafkaMsg); err != nil {
+		if err := c.processFetched(ctx, handler, kafkaMsg); err != nil {
 			return err
 		}
 	}
+}
+
+func (c *consumer) processFetched(ctx context.Context, handler ConsumeHandler, msg kafkago.Message) error {
+	if c.work != nil {
+		done, ok := c.work.Admit()
+		if !ok {
+			return context.Canceled
+		}
+		defer done()
+		ctx = c.work.Active
+	}
+	return c.processMessageWithRetry(ctx, handler, fromKafkaMessage(msg), msg)
 }
 
 // processMessageWithRetry 处理单条消息。重试时在同一条消息上退避，成功或丢弃时提交偏移量
@@ -309,6 +370,10 @@ func (c *consumer) processMessageWithRetry(
 	msg Message,
 	kafkaMsg kafkago.Message,
 ) error {
+	retryCtx := ctx
+	if c.work != nil {
+		retryCtx = c.work.Intake
+	}
 	retries := 0
 	delay := jitterDelay(consumerRetryInitialDelay)
 	for {
@@ -333,6 +398,9 @@ func (c *consumer) processMessageWithRetry(
 			return nil
 		}
 
+		if err := retryCtx.Err(); err != nil {
+			return err
+		}
 		if result != ConsumeRetryManaged && c.maxHandlerRetries >= 0 && retries >= c.maxHandlerRetries {
 			if err := c.commitMessageWithRetry(ctx, kafkaMsg); err != nil {
 				logConsumeCommitFailed(ctx, msg, err)
@@ -346,7 +414,10 @@ func (c *consumer) processMessageWithRetry(
 		if result != ConsumeRetryManaged {
 			retries++
 		}
-		if err := waitForRetry(ctx, delay); err != nil {
+		if err := waitForRetry(retryCtx, delay); err != nil {
+			return err
+		}
+		if err := retryCtx.Err(); err != nil {
 			return err
 		}
 		delay = nextRetryDelay(delay)

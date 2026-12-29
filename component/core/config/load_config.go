@@ -10,6 +10,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 )
@@ -52,7 +53,7 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	for i, s := range reg.sections {
 		key := sectionKey(s.Key())
 		target := cloneSetting(reg.defaults[i]).Interface()
-		if err := v.UnmarshalKey(key, target); err != nil {
+		if err := v.UnmarshalKey(key, target, func(dc *mapstructure.DecoderConfig) { dc.ErrorUnused = true }); err != nil {
 			return nil, errors.Wrap(err, "解析配置段失败: %s", s.Key())
 		}
 		cfg.sections[key] = target

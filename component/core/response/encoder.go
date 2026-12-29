@@ -16,7 +16,7 @@ type Response struct {
 // Encoder 负责业务 HTTP 响应的 JSON 组装与解析。
 // 只关心信封本身（成败与 data 载荷），分页等业务载荷形状由业务出参决定。
 // 字段形状、成败语义与 HTTP 状态码均由实现决定；脚手架只调用本接口。
-// 常规启动经 boot.Options.ResponseEncoder 指定，为空时 boot 注册 DefaultEncoder；
+// 可在 main 中调用 MustRegister 自定义编码器，标准 HTTP 预设默认使用 DefaultEncoder。
 // 低层启动路径须自行 MustRegister，禁止包 init 静默注册。
 type Encoder interface {
 	EncodeSuccess(c *gin.Context, data any)

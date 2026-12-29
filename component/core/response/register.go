@@ -9,7 +9,7 @@ var (
 )
 
 // MustRegister 注册 Encoder，进程内仅允许调用一次。
-// 常规启动由 boot.Options.ResponseEncoder 完成（为空时注册 DefaultEncoder）；
+// 使用标准 HTTP 预设时可在启动前调用本函数，否则预设自动注册 DefaultEncoder。
 // 低层启动路径可在 main 中显式调用本函数。enc 为 nil 或重复注册时 panic。禁止在包 init 中调用。
 func MustRegister(enc Encoder) {
 	if enc == nil {
@@ -25,7 +25,7 @@ func MustRegister(enc Encoder) {
 }
 
 // MustReady 断言 Encoder 已完成注册。
-// 建议在 MustBuildApp 等启动路径调用，使未注册在启动期失败而非首个请求时 panic。
+// 自行装配 HTTP 服务时可在初始化阶段调用，提前发现未注册的编码器。
 func MustReady() {
 	registerMu.RLock()
 	defer registerMu.RUnlock()

@@ -51,7 +51,7 @@ func (p *Publisher) Publish(ctx context.Context, evt Event) error {
 
 // PublishInTx 仅在发件箱根句柄已绑定真实事务时发布，缺少或错配事务均拒绝写入。
 func (p *Publisher) PublishInTx(ctx context.Context, evt Event) error {
-	if bound, ok := tx.FromContext(ctx, p.repo.DB); !ok || !tx.IsTransaction(bound) {
+	if _, err := tx.Require(ctx, p.repo.DB); err != nil {
 		return ErrTransactionMismatch
 	}
 	return p.publish(ctx, evt)

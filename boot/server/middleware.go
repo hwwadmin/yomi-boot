@@ -12,32 +12,45 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
 	"github.com/hwwadmin/yomi-boot/plugin"
-	appctxplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/appctx"
 	corsplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/cors"
 	httprecordplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/httprecord"
 	loggerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/logger"
-	maskingplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/masking"
 	routerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/router"
 	tokenplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/token"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/auth"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/base"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/records"
 
 	"github.com/gin-gonic/gin"
 )
 
-// DefaultMiddlewares 返回通用 HTTP 中间件链
-func DefaultMiddlewares(slot *plugin.PluginSlot) []gin.HandlerFunc {
-	corsCfg := config.MustSection[corsplugin.BootConfig](slot.Config, corsplugin.SectionKey).ToConfig()
-	httpCfg := config.MustSection[routerplugin.BootConfig](slot.Config, routerplugin.SectionKey).ToConfig()
-	httpRecordCfg := config.MustSection[httprecordplugin.BootConfig](slot.Config, httprecordplugin.SectionKey).ToConfig()
-	tokenCfg := config.MustSection[tokenplugin.BootConfig](slot.Config, tokenplugin.SectionKey).ToConfig()
-	logCfg := config.MustSection[loggerplugin.BootConfig](slot.Config, loggerplugin.SectionKey).ToConfig()
-
-	return []gin.HandlerFunc{
-		cors.Middleware(corsCfg),
-		traceid.Middleware(),
-		httprecord.Middleware(httprecordplugin.From(slot).Service(), httpRecordCfg, appctxplugin.From(slot).AppCtx(), maskingplugin.From(slot).Service()),
-		logger.Middleware(logCfg.Access),
-		handler.Recovery(),
-		httpguard.Middleware(httpCfg),
-		token.Middleware(tokenplugin.From(slot).Service(), tokenCfg),
+func dependencies(c *config.Config) []plugin.Port {
+	deps := []plugin.Port{Routes.Port(), base.App.Port(), base.Masking.Port()}
+	if config.MustSection[httprecordplugin.BootConfig](c, httprecordplugin.SectionKey).EnabledOrDefault() {
+		deps = append(deps, records.Service.Port())
 	}
+	if config.MustSection[tokenplugin.BootConfig](c, tokenplugin.SectionKey).EnabledOrDefault() {
+		deps = append(deps, auth.Token.Port())
+	}
+	return deps
+}
+
+func middlewares(c *config.Config, s plugin.Scope, r Routing) []gin.HandlerFunc {
+	corsCfg := config.MustSection[corsplugin.BootConfig](c, corsplugin.SectionKey).ToConfig()
+	httpCfg := config.MustSection[routerplugin.BootConfig](c, routerplugin.SectionKey).ToConfig()
+	rec := config.MustSection[httprecordplugin.BootConfig](c, httprecordplugin.SectionKey).ToConfig()
+	tok := config.MustSection[tokenplugin.BootConfig](c, tokenplugin.SectionKey).ToConfig()
+	logCfg := config.MustSection[loggerplugin.BootConfig](c, loggerplugin.SectionKey).ToConfig()
+	chain := []gin.HandlerFunc{cors.Middleware(corsCfg), traceid.Middleware()}
+	if rec.MiddlewareEnabled {
+		chain = append(chain, httprecord.Middleware(plugin.MustGet(s, records.Service), rec, plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking)))
+	}
+	chain = append(chain, logger.Middleware(logCfg.Access), handler.Recovery(), httpguard.Middleware(httpCfg))
+	if tok.MiddlewareEnabled {
+		if r.AnonymousPaths != nil {
+			tok.SkipValidatePaths = r.AnonymousPaths
+		}
+		chain = append(chain, token.Middleware(plugin.MustGet(s, auth.Token), tok))
+	}
+	return append(chain, r.Middlewares...)
 }

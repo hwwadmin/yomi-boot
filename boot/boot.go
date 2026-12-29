@@ -1,147 +1,53 @@
-// Package boot 提供项目启动入口与基础设施初始化。
-//
-// MustInit 负责配置与插件链；Run / RunWithOptions 负责编码器注册、路由装配、
-// HTTP 服务构建与 lifecycle 编排。
-//
-// @author zwei
+// Package boot 提供标准 HTTP 应用预设。纯 Worker 和精简服务直接使用 boot/app。
 package boot
 
 import (
 	"context"
-	"time"
+	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/hwwadmin/yomi-boot/boot/lifecycle"
+	"github.com/hwwadmin/yomi-boot/boot/app"
+	"github.com/hwwadmin/yomi-boot/boot/banner"
 	"github.com/hwwadmin/yomi-boot/boot/server"
-	"github.com/hwwadmin/yomi-boot/component/core/config"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
-	"github.com/hwwadmin/yomi-boot/component/core/router"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/builtin"
-
-	"github.com/gin-gonic/gin"
 )
 
-const defaultInitTimeout = 30 * time.Second
-
-// WireFunc 在插件初始化后装配路由。
-type WireFunc func(slot *plugin.PluginSlot) []router.Registrar
-
-// MiddlewareFactory 基于插件插槽构建 HTTP 中间件链。
-type MiddlewareFactory func(slot *plugin.PluginSlot) []gin.HandlerFunc
-
-// Options 是启动选项。
-type Options struct {
-	ConfigPath      string               // 配置文件路径，为空时使用 config.ResolvePath()
-	Plugin          plugin.PluginOptions // 默认插件链的扩展项；PluginSet 优先
-	PluginSet       *PluginSet           // 完全自定义插件链与配置段；设置后优先于默认链
-	InitTimeout     time.Duration        // 启动预算，0 时使用 30s；ctx 已带 deadline 时以 ctx 为准
-	Middlewares     MiddlewareFactory    // 中间件工厂，为空时使用 server.DefaultMiddlewares
-	ResponseEncoder response.Encoder     // 响应编码器，为空时使用 DefaultEncoder（已注册则沿用）
+// New 返回尚未冻结的标准装配。应用须提供 server.Routes，其他节点按需替换或移除。
+func New(opts app.Options) (*app.Builder, error) {
+	b := app.New(opts)
+	if err := b.Section(builtin.DefaultConfigs()...); err != nil {
+		return nil, err
+	}
+	if err := b.Use(builtin.Definitions()...); err != nil {
+		return nil, err
+	}
+	if err := b.Use(server.Engine(), server.Listener()); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
-// initTimeoutOrDefault 返回启动预算，未配置时使用 30s。
-func (o Options) initTimeoutOrDefault() time.Duration {
-	if o.InitTimeout <= 0 {
-		return defaultInitTimeout
+// Run 在进程入口监听退出信号，启动失败、常驻任务退出和清理错误均返回调用方。
+func Run(defs ...plugin.Definition) error {
+	b, err := New(app.Options{})
+	if err != nil {
+		return err
 	}
-	return o.InitTimeout
+	if err = b.Use(defs...); err != nil {
+		return err
+	}
+	return Serve(b)
 }
 
-// PluginSet 是完全自定义插件链的装配集合，设置后只使用其 Plugins 与 Configs。
-type PluginSet struct {
-	// Plugins 是完整插件链，按给定顺序 Init、逆序 Close。
-	Plugins []plugin.Plugin
-	// Configs 是完整配置段；为空表示不注册任何配置段。
-	Configs []config.Section
-}
-
-// Run 使用默认配置和默认中间件启动 HTTP 服务，阻塞至进程退出。
-func Run(wire WireFunc) {
-	RunWithOptions(Options{}, wire)
-}
-
-// RunWithOptions 按 opts 初始化基础设施并启动 HTTP 服务，阻塞至进程退出。
-// 未指定中间件时使用默认中间件链。
-func RunWithOptions(opts Options, wire WireFunc) {
-	if wire == nil {
-		panic("boot: WireFunc 不能为空")
+func Serve(b *app.Builder) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	r, err := b.Build(ctx)
+	if err != nil {
+		return err
 	}
-
-	// 注册响应编码器
-	registerResponseEncoder(opts.ResponseEncoder)
-
-	// 解析配置文件路径
-	if opts.ConfigPath == "" {
-		opts.ConfigPath = config.ResolvePath()
-	}
-
-	lifecycle.Run(func(ctx context.Context) *lifecycle.App {
-		// 初始化基础设施：注册配置段、加载校验、按序执行插件
-		slot := MustInit(ctx, opts)
-		defer func() {
-			if r := recover(); r != nil {
-				_ = slot.Close(context.Background())
-				panic(r)
-			}
-		}()
-
-		// 装配路由
-		registrars := wire(slot)
-
-		// 构建中间件链
-		var middlewares []gin.HandlerFunc
-		if opts.Middlewares != nil {
-			middlewares = opts.Middlewares(slot)
-		} else {
-			middlewares = server.DefaultMiddlewares(slot)
-		}
-
-		// 构建 HTTP 服务
-		return server.MustBuildApp(slot, registrars, middlewares)
-	})
-}
-
-// registerResponseEncoder 注册响应编码器；未显式指定时复用已注册实现或注册 DefaultEncoder。
-func registerResponseEncoder(enc response.Encoder) {
-	if enc != nil {
-		response.MustRegister(enc)
-		return
-	}
-	if !response.Registered() {
-		response.MustRegister(response.DefaultEncoder{})
-	}
-}
-
-// MustInit 初始化配置与插件链并返回插件插槽，初始化失败时 panic。
-// PluginSet 非空时使用自定义插件与配置段，否则使用内置默认链并追加 Plugin 扩展。
-func MustInit(ctx context.Context, opts Options) *plugin.PluginSlot {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.initTimeoutOrDefault())
-		defer cancel()
-	}
-
-	reg := config.NewRegistry()
-	var plugins []plugin.Plugin
-	if opts.PluginSet != nil {
-		reg.Register(opts.PluginSet.Configs...)
-		plugins = opts.PluginSet.Plugins
-	} else {
-		reg.Register(builtin.DefaultConfigs()...)
-		reg.Register(opts.Plugin.CustomConfigs()...)
-		plugins = append(builtin.DefaultPlugins(), opts.Plugin.CustomPlugins()...)
-	}
-
-	// 加载配置文件
-	cfg := config.MustLoadConfig(opts.ConfigPath, reg)
-
-	// 创建插件插槽并初始化插件
-	slot := plugin.NewPluginSlot(cfg, plugins)
-	if err := slot.Init(ctx); err != nil {
-		panic(err)
-	}
-	return slot
+	banner.Banner()
+	return r.Run(ctx)
 }

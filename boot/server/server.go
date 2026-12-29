@@ -1,69 +1,58 @@
-// HTTP 服务与生命周期描述构建。
-
 package server
 
 import (
+	"context"
 	"net/http"
 
-	"github.com/hwwadmin/yomi-boot/boot/lifecycle"
+	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/response"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
 	"github.com/hwwadmin/yomi-boot/plugin"
-	appctxplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/appctx"
 	routerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/router"
 
 	"github.com/gin-gonic/gin"
 )
 
-// MustBuildApp 构建 HTTP 服务与生命周期描述，失败时 panic
-func MustBuildApp(slot *plugin.PluginSlot, registrars []router.Registrar, middlewares []gin.HandlerFunc) *lifecycle.App {
-	if slot == nil {
-		panic("server: PluginSlot 不能为空")
-	}
-
-	// 检查响应编码器注册
-	response.MustReady()
-	// 获取 HTTP 配置
-	httpCfg := config.MustSection[routerplugin.BootConfig](slot.Config, routerplugin.SectionKey).ToConfig()
-	// 配置 Gin 日志
-	logger.SetupGin()
-
-	// 创建路由引擎
-	engine := router.MustNewRouter(
-		httpCfg.RouterPrefixClean(),
-		registrars,
-		middlewares,
-		httpCfg.TrustedProxies,
-	)
-
-	// 创建 HTTP 服务
-	server := &http.Server{
-		Addr:              httpCfg.ListenAddr(),
-		Handler:           engine,
-		ReadTimeout:       httpCfg.ReadTimeout(),
-		WriteTimeout:      httpCfg.WriteTimeout(),
-		ReadHeaderTimeout: httpCfg.ReadHeaderTimeout(),
-		IdleTimeout:       httpCfg.IdleTimeout(),
-	}
-
-	return &lifecycle.App{
-		Name:           serviceName(slot),
-		HTTPServer:     server,
-		OnReady:        slot.ReadyHooks(),
-		OnDraining:     slot.DrainHooks(),
-		StopTimeout:    httpCfg.ShutdownTimeout(),
-		ReleaseTimeout: httpCfg.ShutdownTimeout(),
-		Release:        slot.Close,
-	}
+type Routing struct {
+	Registrars     []router.Registrar
+	Middlewares    []gin.HandlerFunc
+	AnonymousPaths []string
 }
 
-// serviceName 返回服务名；app 插件未初始化时返回空串
-func serviceName(slot *plugin.PluginSlot) string {
-	app := appctxplugin.From(slot).AppCtx()
-	if app == nil {
-		return ""
-	}
-	return app.Name()
+var Routes = plugin.Define[Routing]("http.routes")
+
+// Wire 将业务装配纳入依赖图，路由构建失败与其他 Init 使用同一条回滚路径。
+func Wire(needs []plugin.Port, wire func(context.Context, plugin.Scope) (Routing, error)) plugin.Definition {
+	return plugin.Fixed("routes", plugin.Value(Routes, needs, wire, nil))
+}
+
+func Engine() plugin.Definition {
+	return plugin.Definition{ID: "http.engine", Decide: func(c *config.Config) (plugin.Spec, error) {
+		cfg := config.MustSection[routerplugin.BootConfig](c, routerplugin.SectionKey).ToConfig()
+		return plugin.Value(httpserver.Handler, dependencies(c), func(_ context.Context, s plugin.Scope) (http.Handler, error) {
+			if !response.Registered() {
+				response.MustRegister(response.DefaultEncoder{})
+			}
+			logger.SetupGin()
+			routing := plugin.MustGet(s, Routes)
+			return router.NewRouter(cfg.RouterPrefixClean(), routing.Registrars, middlewares(c, s, routing), cfg.TrustedProxies)
+		}, nil), nil
+	}}
+}
+
+func Listener() plugin.Definition {
+	return plugin.Configured("http.listen", routerplugin.SectionKey, func(c *routerplugin.BootConfig) plugin.Spec {
+		cfg := c.ToConfig()
+		return httpserver.Spec(func() *http.Server {
+			return &http.Server{
+				Addr:              cfg.ListenAddr(),
+				ReadTimeout:       cfg.ReadTimeout(),
+				WriteTimeout:      cfg.WriteTimeout(),
+				ReadHeaderTimeout: cfg.ReadHeaderTimeout(),
+				IdleTimeout:       cfg.IdleTimeout(),
+			}
+		})
+	})
 }

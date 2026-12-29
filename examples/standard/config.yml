@@ -1,0 +1,13 @@
+app:
+  name: demo
+  env: local
+  timezone: UTC
+log:
+  dir: ./logs
+  rotation:
+    max_size_mb: 10
+    retention_days: 1
+    max_backups: 2
+    max_total_mb: 50
+http:
+  port: 8081

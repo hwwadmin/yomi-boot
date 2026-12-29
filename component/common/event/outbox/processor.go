@@ -218,8 +218,7 @@ func (p *Processor) publishClaimed(ctx context.Context, row model.SysEventOutbox
 			"eventId", row.EventID, "topic", row.Topic, "error", err)
 		if txErr := p.txExecutor.Run(ctx, func(txCtx context.Context) error {
 			// 自定义执行器也必须绑定真实事务，两个仓储不能各自回退到自动提交。
-			bound, ok := tx.FromContext(txCtx, p.outboxRepo.DB)
-			if !ok || !tx.IsTransaction(bound) || p.dlq.dlqRepo.DB != p.outboxRepo.DB {
+			if _, err := tx.Require(txCtx, p.outboxRepo.DB); err != nil || p.dlq.dlqRepo.DB != p.outboxRepo.DB {
 				return ErrTransactionMismatch
 			}
 			updated, updateErr := p.outboxRepo.MarkSentFail(txCtx, row.ID, row.FetchToken)

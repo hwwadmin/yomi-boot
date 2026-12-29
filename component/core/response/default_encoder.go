@@ -12,8 +12,7 @@ import (
 	ginjson "github.com/gin-gonic/gin/codec/json"
 )
 
-// DefaultEncoder 当前 API 风格的预制 Encoder，boot.Options.ResponseEncoder
-// 为空时由 boot 默认注册。
+// DefaultEncoder 当前 API 风格的预制 Encoder。标准 HTTP 预设在未指定编码器时注册它。
 // 写出：{code,msg,timestamp,data}；HTTP 固定 200。
 // 失败：code/msg 直接取自 err（*BizError 取其 Code/Message，其余取 Error()）。
 type DefaultEncoder struct{}

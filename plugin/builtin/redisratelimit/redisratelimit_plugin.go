@@ -1,66 +1,36 @@
-// Package redisratelimitplugin 限流插件
-//
-// @author zwei
 package redisratelimitplugin
 
 import (
 	"context"
 
 	"github.com/hwwadmin/yomi-boot/component/common/redisratelimit"
-	"github.com/hwwadmin/yomi-boot/component/core/config"
-	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/plugin"
-	redisplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/redis"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/auth"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/cache"
 )
 
 const Name = "redisratelimit"
 
-// RedisRateLimit 限流插件；自包含限流器，未启用时为 Noop
-type RedisRateLimit struct {
-	plugin.Base
-
-	limiter redisratelimit.LimitService
-}
-
-var _ plugin.Plugin = (*RedisRateLimit)(nil)
-
-// NewRedisRateLimit 创建限流生命周期插件
-func NewRedisRateLimit() *RedisRateLimit {
-	return &RedisRateLimit{Base: plugin.NewBase(Name)}
-}
-
-// From 从插件插槽中取出限流插件；未注册时返回 nil
-func From(slot *plugin.PluginSlot) *RedisRateLimit {
-	if slot == nil {
-		return nil
-	}
-	p, _ := slot.Plugin(Name)
-	rateLimitPlugin, _ := p.(*RedisRateLimit)
-	return rateLimitPlugin
-}
-
-// Init 初始化限流器；未启用时使用 Noop
-func (p *RedisRateLimit) Init(_ context.Context, slot *plugin.PluginSlot) error {
-	bootCfg := config.MustSection[BootConfig](slot.Config, SectionKey)
-	if !bootCfg.EnabledOrDefault() {
-		p.limiter = redisratelimit.NewNoop()
-		return nil
-	}
-	redis := redisplugin.From(slot)
-	if redis.Service() == nil {
-		return errors.New("redisratelimit: 需要 redis 插件（redis.enabled=true）")
-	}
-	p.limiter = redisratelimit.New(redis.Service(), bootCfg.ToConfig())
-	return nil
-}
-
-// Close 限流器无资源需要释放
-func (p *RedisRateLimit) Close(context.Context) error { return nil }
-
-// Limiter 返回限流服务；未初始化时返回 Noop
-func (p *RedisRateLimit) Limiter() redisratelimit.LimitService {
-	if p == nil || p.limiter == nil {
-		return redisratelimit.NewNoop()
-	}
-	return p.limiter
+func Definition() plugin.Definition {
+	return plugin.Configured(Name, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.EnabledOrDefault() {
+			return plugin.Value(auth.Limit, nil, func(context.Context, plugin.Scope) (redisratelimit.LimitService, error) {
+				return redisratelimit.NewNoop(), nil
+			}, nil)
+		}
+		return plugin.Spec{
+			Enabled:  true,
+			Requires: []plugin.Port{cache.Service.Port()},
+			Provides: []plugin.Port{auth.Limit.Port(), auth.Enforced.Port()},
+			New: func() plugin.Unit {
+				return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
+					service := redisratelimit.New(plugin.MustGet(s, cache.Service), c.ToConfig())
+					if err := plugin.Provide(s, auth.Limit, service); err != nil {
+						return err
+					}
+					return plugin.Provide(s, auth.Enforced, service)
+				}}
+			},
+		}
+	})
 }

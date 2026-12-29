@@ -248,7 +248,7 @@ func execute[T any](
 		// （嵌套形态复用外层事务，回滚由最外层执行）
 		if err := txRunner.Run(runCtx, func(txCtx context.Context) error {
 			// 自定义 Runner 也必须绑定仓储的根句柄，避免 tx.Exec 回退到事务外。
-			if bound, ok := tx.FromContext(txCtx, g.repo.DB); !ok || !tx.IsTransaction(bound) {
+			if _, err := tx.Require(txCtx, g.repo.DB); err != nil {
 				return errors.Sentinel(ErrTransactionMismatch)
 			}
 			var innerErr error

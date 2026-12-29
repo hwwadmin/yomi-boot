@@ -17,6 +17,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
+	"github.com/hwwadmin/yomi-boot/component/core/task"
 
 	redisv9 "github.com/redis/go-redis/v9"
 )
@@ -132,23 +133,10 @@ func (m *ConsumerManager) Start(
 		return err
 	}
 
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return errors.New("redisstream: ConsumerManager 已关闭")
+	entry, err := m.register(parentCtx, id)
+	if err != nil {
+		return err
 	}
-	if _, exists := m.entries[id]; exists {
-		m.mu.Unlock()
-		return errors.Newf("redisstream: 消费者已存在: %s", id)
-	}
-	if _, exists := m.orphans[id]; exists {
-		m.mu.Unlock()
-		return errors.Newf("redisstream: 消费者仍在停止中: %s", id)
-	}
-	ctx, cancel := appctx.WithCancel(parentCtx)
-	entry := &consumerEntry{cancel: cancel, done: make(chan struct{}), ctx: ctx}
-	m.entries[id] = entry
-	m.mu.Unlock()
 
 	go func() {
 		defer m.finish(id, entry)
@@ -331,6 +319,8 @@ type resolvedGroupConfig struct {
 
 // consumer 表示单个消费组订阅的运行实例
 type consumer struct {
+	work *task.Work
+
 	client  *redisv9.Client     // client 是底层 Redis 客户端
 	runtime RuntimeConfig       // runtime 是运行时默认参数
 	cfg     resolvedGroupConfig // cfg 是已解析的订阅参数
@@ -471,6 +461,10 @@ func (c *consumer) processMessages(
 	if len(messages) == 0 {
 		return nil
 	}
+	intake := ctx
+	if c.work != nil {
+		ctx = c.work.Active
+	}
 	attempts, err := c.deliveryAttempts(ctx, messages)
 	if err != nil {
 		logger.Warn(ctx, "读取 Redis Stream 投递次数失败，保留在 PEL", "stream", c.cfg.logicalStream, "error", err)
@@ -487,8 +481,16 @@ func (c *consumer) processMessages(
 			Values: stringifyValues(msg.Values),
 		}
 		// 已收到 Stop 时不能启动新的业务调用。
-		if ctx.Err() != nil {
+		if intake.Err() != nil || ctx.Err() != nil {
 			break
+		}
+		if c.work != nil {
+			done, ok := c.work.Admit()
+			if !ok {
+				break
+			}
+			// 批次最终确认或死信写入后才释放计数。
+			defer done()
 		}
 		result := invokeHandler(ctx, handler, entry)
 		if result == HandleDead {
@@ -749,4 +751,54 @@ func nextRetryDelay(current time.Duration) time.Duration {
 		next = consumerRetryMaxDelay
 	}
 	return jitterDelay(next)
+}
+
+func (m *ConsumerManager) register(parentCtx context.Context, id string) (*consumerEntry, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("redisstream: ConsumerManager 已关闭")
+	}
+	if _, exists := m.entries[id]; exists {
+		m.mu.Unlock()
+		return nil, errors.Newf("redisstream: 消费者已存在: %s", id)
+	}
+	if _, exists := m.orphans[id]; exists {
+		m.mu.Unlock()
+		return nil, errors.Newf("redisstream: 消费者仍在停止中: %s", id)
+	}
+	ctx, cancel := appctx.WithCancel(parentCtx)
+	entry := &consumerEntry{cancel: cancel, done: make(chan struct{}), ctx: ctx}
+	m.entries[id] = entry
+	m.mu.Unlock()
+	return entry, nil
+}
+
+type Subscriptions interface {
+	Subscribe(context.Context, task.Loops, string, GroupConfig, Handler) error
+}
+
+// Subscribe 准备消费组后登记任务。退出凭据包括最后一批确认。
+func (m *ConsumerManager) Subscribe(ctx context.Context, g task.Loops, id string, cfg GroupConfig, handler Handler) error {
+	if handler == nil || strings.TrimSpace(id) == "" {
+		return errors.New("redisstream: 缺少订阅标识或处理器")
+	}
+	resolved, err := m.resolveGroupConfig(cfg)
+	if err != nil {
+		return err
+	}
+	c := &consumer{client: m.client, runtime: m.runtime, cfg: resolved}
+	if err = c.ensureGroup(ctx, resolved.start); err != nil {
+		return err
+	}
+	return g.Loop(id, func(w task.Work) error {
+		entry, err := m.register(w.Intake, id)
+		if err != nil {
+			return err
+		}
+		defer m.finish(id, entry)
+		defer entry.cancel()
+		c.work = &w
+		return c.run(entry.ctx, handler)
+	})
 }

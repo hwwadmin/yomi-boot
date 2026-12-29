@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
+	"github.com/hwwadmin/yomi-boot/plugin"
 
 	kafkago "github.com/segmentio/kafka-go"
 )
@@ -292,5 +294,79 @@ func TestConsumerE2EStopInterruptsConsume(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Stop 应在有限时间内返回")
+	}
+}
+
+type managedConsumer struct {
+	manager    kafka.Manager
+	config     kafka.ConsumerConfig
+	handler    kafka.ConsumeHandler
+	connection kafka.ConsumerManagerConfig
+}
+
+func (c *managedConsumer) Init(ctx context.Context, _ plugin.Scope) error {
+	m, err := kafka.NewConsumerManager(ctx, c.connection)
+	if err == nil {
+		c.manager = m
+	}
+	return err
+}
+
+func (c *managedConsumer) Start(ctx context.Context, tasks plugin.Tasks) error {
+	return c.manager.Subscribe(ctx, tasks, "orders", c.config, c.handler)
+}
+
+func (c *managedConsumer) Close(ctx context.Context) error {
+	if c.manager == nil {
+		return nil
+	}
+	return c.manager.CloseContext(ctx)
+}
+
+// 第一次处理要求重投，第二次处理成功。两次都在处理器内触发停机，用同一消费组重启并核对实际位点。
+func TestManagedConsumerRestart(t *testing.T) {
+	const topic = "managed-restart"
+	broker := kafkatest.NewMockBroker(t, kafkatest.SeedTopics(1, topic))
+	publishRaw(t, broker, topic, "order")
+	probe := &kafkago.Client{Addr: kafkago.TCP(broker.Addr()), Timeout: 3 * time.Second}
+	cfg := broker.ConsumerConfig([]string{topic}, "managed-recovery")
+	for _, outcome := range []kafka.ConsumeResult{kafka.ConsumeRetry, kafka.ConsumeOK} {
+		var r *app.Runtime
+		calls := 0
+		b := app.New(app.Options{})
+		consumer := &managedConsumer{connection: broker.ConsumerManagerConfig(), config: cfg, handler: func(ctx context.Context, m kafka.Message) kafka.ConsumeResult {
+			calls++
+			r.RequestStop(nil)
+			if ctx.Err() != nil || m.Offset != 0 || string(m.Value) != "order" {
+				t.Errorf("unexpected message: offset=%d value=%q ctx=%v", m.Offset, m.Value, ctx.Err())
+			}
+			return outcome
+		}}
+		if err := b.Use(plugin.Fixed("kafka", plugin.Spec{Enabled: true, New: func() plugin.Unit { return consumer }})); err != nil {
+			t.Fatal(err)
+		}
+		runtime, err := b.Build(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r = runtime
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		err = r.Run(ctx)
+		cancel()
+		if err != nil || calls != 1 {
+			t.Fatalf("%s calls=%d err=%v", outcome, calls, err)
+		}
+		res, err := probe.OffsetFetch(t.Context(), &kafkago.OffsetFetchRequest{GroupID: cfg.GroupID, Topics: map[string][]int{topic: {0}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Error != nil || len(res.Topics[topic]) != 1 {
+			t.Fatalf("offset response: %+v", res)
+		}
+		part := res.Topics[topic][0]
+		if part.Error != nil || (outcome == kafka.ConsumeRetry && part.CommittedOffset > 0) || (outcome == kafka.ConsumeOK && part.CommittedOffset != 1) {
+			t.Fatalf("%s offset=%d err=%v", outcome, part.CommittedOffset, part.Error)
+		}
+		t.Logf("%s committed offset=%d", outcome, part.CommittedOffset)
 	}
 }

@@ -20,9 +20,6 @@ func TestConfigTimeoutDefaults(t *testing.T) {
 	if got := cfg.IdleTimeout(); got != 90*time.Second {
 		t.Fatalf("IdleTimeout = %v, want 90s", got)
 	}
-	if got := cfg.ShutdownTimeout(); got != 10*time.Second {
-		t.Fatalf("ShutdownTimeout = %v, want 10s", got)
-	}
 	if got := cfg.RequestTimeout(); got != 13*time.Second {
 		t.Fatalf("RequestTimeout = %v, want 13s（默认写超时 15s - 2s）", got)
 	}
@@ -36,7 +33,6 @@ func TestConfigTimeoutExplicit(t *testing.T) {
 		WriteTimeoutSeconds:      20,
 		ReadHeaderTimeoutSeconds: 2,
 		IdleTimeoutSeconds:       30,
-		ShutdownTimeoutSeconds:   3,
 	}
 	if got := cfg.ReadTimeout(); got != 8*time.Second {
 		t.Fatalf("ReadTimeout = %v, want 8s", got)
@@ -49,9 +45,6 @@ func TestConfigTimeoutExplicit(t *testing.T) {
 	}
 	if got := cfg.IdleTimeout(); got != 30*time.Second {
 		t.Fatalf("IdleTimeout = %v, want 30s", got)
-	}
-	if got := cfg.ShutdownTimeout(); got != 3*time.Second {
-		t.Fatalf("ShutdownTimeout = %v, want 3s", got)
 	}
 	if got := cfg.RequestTimeout(); got != 18*time.Second {
 		t.Fatalf("RequestTimeout = %v, want 18s", got)
@@ -68,9 +61,6 @@ func TestConfigNegativeTimeouts(t *testing.T) {
 	}
 	if err := (Config{Port: 8080, IdleTimeoutSeconds: -1}).Validate(); err == nil {
 		t.Fatal("负的 idle_timeout_seconds 应校验失败")
-	}
-	if err := (Config{Port: 8080, ShutdownTimeoutSeconds: -1}).Validate(); err == nil {
-		t.Fatal("负的 shutdown_timeout_seconds 应校验失败")
 	}
 	if err := (Config{Port: 8080, ReadHeaderTimeoutSeconds: -1}).Validate(); err == nil {
 		t.Fatal("负的 read_header_timeout_seconds 应校验失败")

@@ -1,101 +1,48 @@
-// Package redisplugin Redis 插件
-//
-// @author zwei
 package redisplugin
 
 import (
 	"context"
 
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
-	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
-	"github.com/hwwadmin/yomi-boot/component/core/config"
+	"github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/plugin"
-
-	redisv9 "github.com/redis/go-redis/v9"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/cache"
 )
 
 const Name = "redis"
 
-// Redis Redis 插件；自包含客户端、RedisService 与分布式锁工厂
-type Redis struct {
-	plugin.Base
-
-	client   *redisv9.Client
-	service  yomiredis.RedisService
-	distLock distlock.DistLockFactory
-}
-
-var _ plugin.Plugin = (*Redis)(nil)
-
-// NewRedis 创建 Redis 生命周期插件
-func NewRedis() *Redis {
-	return &Redis{Base: plugin.NewBase(Name)}
-}
-
-// From 从插件插槽中取出 Redis 插件；未注册时返回 nil
-func From(slot *plugin.PluginSlot) *Redis {
-	if slot == nil {
-		return nil
-	}
-	p, _ := slot.Plugin(Name)
-	redisPlugin, _ := p.(*Redis)
-	return redisPlugin
-}
-
-// Init 初始化 Redis 客户端、RedisService 与分布式锁工厂
-func (p *Redis) Init(ctx context.Context, slot *plugin.PluginSlot) error {
-	bootCfg := config.MustSection[BootConfig](slot.Config, SectionKey)
-	if !bootCfg.EnabledOrDefault() {
-		return plugin.ErrDisabled
-	}
-	cfg := bootCfg.ToConfig()
-	client, err := yomiredis.NewClient(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	distLock, err := distlock.NewFactory(client)
-	if err != nil {
-		_ = client.Close()
-		return err
-	}
-	p.client = client
-	p.service = yomiredis.NewRedisHelper(client, yomiredis.WithCommandTimeout(cfg.CommandTimeout()))
-	p.distLock = distLock
-	return nil
-}
-
-// Close 关闭 Redis 连接资源
-func (p *Redis) Close(context.Context) error {
-	if p.client == nil {
-		return nil
-	}
-	err := p.client.Close()
-	p.client = nil
-	p.service = nil
-	p.distLock = nil
-	return err
-}
-
-// Client 返回 Redis 原始客户端，仅供插件初始化期复用；业务层应使用 Service
-func (p *Redis) Client() *redisv9.Client {
-	if p == nil {
-		return nil
-	}
-	return p.client
-}
-
-// Service 返回 Redis 访问服务；未启用时返回 nil
-func (p *Redis) Service() yomiredis.RedisService {
-	if p == nil {
-		return nil
-	}
-	return p.service
-}
-
-// DistLockFactory 返回分布式锁工厂；未启用时返回 nil
-func (p *Redis) DistLockFactory() distlock.DistLockFactory {
-	if p == nil {
-		return nil
-	}
-	return p.distLock
+func Definition() plugin.Definition {
+	return plugin.Configured(Name, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.EnabledOrDefault() {
+			return plugin.Disabled(SectionKey + ".enabled=false")
+		}
+		cfg := c.ToConfig()
+		return plugin.Spec{
+			Enabled:  true,
+			Provides: []plugin.Port{cache.Client.Port(), cache.Service.Port(), cache.Locks.Port()},
+			New: func() plugin.Unit {
+				r := &plugin.Resource{}
+				r.Open = func(ctx context.Context, s plugin.Scope) error {
+					client, err := redis.NewClient(ctx, cfg)
+					if err != nil {
+						return err
+					}
+					r.Release = func(context.Context) error { return client.Close() }
+					locks, err := distlock.NewFactory(client)
+					if err != nil {
+						return err
+					}
+					if err = plugin.Provide(s, cache.Client, client); err != nil {
+						return err
+					}
+					var service redis.RedisService = redis.NewRedisHelper(client, redis.WithCommandTimeout(cfg.CommandTimeout()))
+					if err = plugin.Provide(s, cache.Service, service); err != nil {
+						return err
+					}
+					return plugin.Provide(s, cache.Locks, locks)
+				}
+				return r
+			},
+		}
+	})
 }

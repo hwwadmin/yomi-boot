@@ -75,6 +75,10 @@ func Sync() error {
 	if hub == nil {
 		return nil
 	}
+	return hub.sync()
+}
+
+func (hub *logHub) sync() error {
 	flushErr := hub.Flush(defaultFlushTimeout)
 	var errs []error
 	for _, r := range hub.rotators {
@@ -103,7 +107,8 @@ func InitLogger(serviceName, env string, logCfg Config, maskSvc *masking.Service
 	defaultHub.Store(hub)
 
 	cleanup := func() error {
-		syncErr := Sync()
+		defaultHub.CompareAndSwap(hub, nil)
+		syncErr := hub.sync()
 		var closeErrs []error
 		for _, s := range hub.sinks {
 			s.Stop()

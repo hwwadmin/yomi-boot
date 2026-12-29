@@ -1,0 +1,16 @@
+// Package task 提供可由轮询、消息和 HTTP 共同使用的工作上下文。
+package task
+
+import "context"
+
+// Work 将停止领取和中断在途工作分开。成功 Admit 后调用方必须释放计数。
+type Work struct {
+	Intake context.Context
+	Active context.Context
+	Admit  func() (done func(), ok bool)
+}
+
+// Loops 登记常驻循环。由上层控制开门、取消与退出等待。
+type Loops interface {
+	Loop(string, func(Work) error) error
+}

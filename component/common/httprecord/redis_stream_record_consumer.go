@@ -68,7 +68,12 @@ func StartRedisStreamRecordConsumer(
 		Stream:   cfg.Stream,
 		Group:    cfg.Group,
 		Consumer: cfg.Consumer,
-	}, func(ctx context.Context, entry redisstream.Entry) redisstream.HandleResult {
+	}, RedisStreamHandler(handler))
+}
+
+// RedisStreamHandler 复用消息解码和结果映射。
+func RedisStreamHandler(handler RecordHandler) redisstream.Handler {
+	return func(ctx context.Context, entry redisstream.Entry) redisstream.HandleResult {
 		payload := entry.Payload()
 		if len(payload) == 0 {
 			logger.Warn(ctx, "HTTP 访问记录 Redis Stream 消息无 payload，已丢弃",
@@ -98,7 +103,7 @@ func StartRedisStreamRecordConsumer(
 		}
 
 		return mapRecordHandlerResultToRedisStream(handler(ctx, record))
-	})
+	}
 }
 
 // mapRecordHandlerResultToRedisStream 将共用 RecordHandleResult 映射为 Redis Stream HandleResult

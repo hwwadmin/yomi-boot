@@ -10,7 +10,6 @@ import (
 
 const (
 	defaultMaxRequestBodyBytes      int64 = 1 << 20 // 1MB
-	defaultShutdownTimeoutSeconds         = 10
 	defaultReadTimeoutSeconds             = 10
 	defaultWriteTimeoutSeconds            = 15
 	defaultReadHeaderTimeoutSeconds       = 5
@@ -25,7 +24,6 @@ type Config struct {
 	WriteTimeoutSeconds      int      // WriteTimeoutSeconds 是写超时秒数，未配置默认 15
 	ReadHeaderTimeoutSeconds int      // ReadHeaderTimeoutSeconds 是读请求头超时秒数，未配置默认 5
 	IdleTimeoutSeconds       int      // IdleTimeoutSeconds 是空闲连接超时秒数，未配置默认 90
-	ShutdownTimeoutSeconds   int      // ShutdownTimeoutSeconds 是停机超时秒数，未配置默认 10
 	MaxRequestBodyBytes      int64    // MaxRequestBodyBytes 是请求体最大字节数，未配置或 <=0 时默认 1MB
 	RouterPrefix             string   // RouterPrefix 是路由组前缀，如 /admin/api 或 /app/api
 	TrustedProxies           []string // TrustedProxies 是可信反向代理 IP/CIDR，空则仅信任 RemoteAddr
@@ -50,9 +48,6 @@ func (c Config) Validate() error {
 	}
 	if c.IdleTimeoutSeconds < 0 {
 		return errors.New("http.idle_timeout_seconds 不能为负数")
-	}
-	if c.ShutdownTimeoutSeconds < 0 {
-		return errors.New("http.shutdown_timeout_seconds 不能为负数")
 	}
 	if c.RouterPrefix != strings.TrimSpace(c.RouterPrefix) {
 		return errors.New("http.router_prefix 不能含首尾空格")
@@ -102,15 +97,6 @@ func (c Config) IdleTimeout() time.Duration {
 	seconds := c.IdleTimeoutSeconds
 	if seconds <= 0 {
 		seconds = defaultIdleTimeoutSeconds
-	}
-	return time.Duration(seconds) * time.Second
-}
-
-// ShutdownTimeout 返回优雅停机超时，未配置时默认 10 秒
-func (c Config) ShutdownTimeout() time.Duration {
-	seconds := c.ShutdownTimeoutSeconds
-	if seconds <= 0 {
-		seconds = defaultShutdownTimeoutSeconds
 	}
 	return time.Duration(seconds) * time.Second
 }

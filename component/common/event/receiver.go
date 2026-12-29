@@ -183,7 +183,7 @@ func (r *Receiver) WrapHandler(fn func(ctx context.Context, evt Event) error) yo
 		businessTimeout := false
 		txErr := r.txExecutor.Run(runCtx, func(txCtx context.Context) error {
 			// 自定义执行器也必须绑定收件箱仓储的事务，禁止退回自动提交。
-			if db, ok := tx.FromContext(txCtx, r.inboxRepo.DB); !ok || !tx.IsTransaction(db) {
+			if _, err := tx.Require(txCtx, r.inboxRepo.DB); err != nil {
 				return ErrTransactionMismatch
 			}
 			exists, existErr := r.inboxRepo.Exists(txCtx, r.cfg.ServiceName, evt.EventID)

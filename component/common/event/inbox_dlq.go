@@ -43,6 +43,10 @@ func NewInboxDlqHandler(
 
 // Start 启动收件箱死信重投轮询；启动失败时返回错误
 func (d *InboxDlqHandler) Start(ctx context.Context, factory distlock.DistLockFactory) error {
+	return d.Schedule(roundrobin.Background(ctx), factory)
+}
+
+func (d *InboxDlqHandler) Schedule(schedule roundrobin.Schedule, factory distlock.DistLockFactory) error {
 	if d == nil || d.dlqRepo == nil || d.inboxRepo == nil {
 		return errors.New("event: 收件箱死信仓储未初始化")
 	}
@@ -54,7 +58,7 @@ func (d *InboxDlqHandler) Start(ctx context.Context, factory distlock.DistLockFa
 		return err
 	}
 	name := d.cfg.RoundRobinName("MqEventInboxDlqReplay")
-	if err := roundrobin.Start(ctx, roundrobin.Simple(name, d.cfg.InboxDlqFrequency), d.processDlq, factory); err != nil {
+	if err := schedule(roundrobin.Simple(name, d.cfg.InboxDlqFrequency), d.processDlq, factory); err != nil {
 		return errors.Wrap(err, "event: 启动收件箱死信重投失败(%s)", name)
 	}
 	logger.InfoWithoutCtx("[消息队列事件]收件箱死信重投服务名", "name", name)

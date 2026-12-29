@@ -1,58 +1,38 @@
-// Package dbplugin 事务执行器插件
-//
-// @author zwei
 package dbplugin
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
+	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
 	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/database"
 )
 
 const TxName = "tx"
 
-// Tx 事务执行器插件；自包含事务执行器，依赖前序 db 插件
-type Tx struct {
-	plugin.Base
-
-	executor tx.Executor
+func TxDefinition() plugin.Definition {
+	return plugin.Configured(TxName, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.EnabledOrDefault() {
+			return plugin.Disabled(SectionKey + ".enabled=false")
+		}
+		return LocalTx()
+	})
 }
 
-var _ plugin.Plugin = (*Tx)(nil)
-
-// NewTx 创建事务执行器生命周期插件
-func NewTx() *Tx {
-	return &Tx{Base: plugin.NewBase(TxName)}
-}
-
-// FromTx 从插件插槽中取出事务执行器插件；未注册时返回 nil
-func FromTx(slot *plugin.PluginSlot) *Tx {
-	if slot == nil {
-		return nil
-	}
-	p, _ := slot.Plugin(TxName)
-	txPlugin, _ := p.(*Tx)
-	return txPlugin
-}
-
-// Init 基于前序 db 插件创建事务执行器
-func (p *Tx) Init(_ context.Context, slot *plugin.PluginSlot) error {
-	dbPlugin := FromDB(slot)
-	if dbPlugin.DB() == nil {
-		return plugin.ErrDisabled
-	}
-	p.executor = tx.NewLocalRunner(dbPlugin.DB())
-	return nil
-}
-
-// Close 事务执行器无资源需要释放
-func (p *Tx) Close(context.Context) error { return nil }
-
-// Executor 返回事务执行器；未启用时返回 nil
-func (p *Tx) Executor() tx.Executor {
-	if p == nil {
-		return nil
-	}
-	return p.executor
+// LocalTx 为自定义数据源创建本地事务执行器。数据源所有者负责管理连接池。
+func LocalTx() plugin.Spec {
+	return plugin.Value(database.Tx, []plugin.Port{database.Primary.Port()}, func(_ context.Context, s plugin.Scope) (tx.Executor, error) {
+		src := plugin.MustGet(s, database.Primary)
+		root := src.Root
+		if root == nil || root.Config == nil || root.Statement == nil ||
+			root.Dialector == nil || root.Statement.ConnPool == nil || tx.IsTransaction(root) {
+			return nil, fmt.Errorf("tx: invalid database root")
+		}
+		if (src.Dialect != enums.MySQL && src.Dialect != enums.Postgres) || root.Name() != string(src.Dialect) {
+			return nil, fmt.Errorf("tx: declared dialect %q does not match supported source %q", src.Dialect, root.Name())
+		}
+		return tx.NewLocalRunner(root), nil
+	}, nil)
 }

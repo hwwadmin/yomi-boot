@@ -239,3 +239,57 @@ func TestMemoryQueueSnapshotsReusedRecordAndHeaders(t *testing.T) {
 		t.Fatalf("消费记录应保留各自入队时的值: %+v", got)
 	}
 }
+
+// 让第一条处理阻塞，确保第二条在队列、第三条因队列满被拒绝。
+func TestMemoryRecordAccounting(t *testing.T) {
+	for _, force := range []bool{true, false} {
+		svc := NewMemoryHttpRecordService(1)
+		entered, release := make(chan struct{}), make(chan struct{})
+		if err := StartMemoryRecordConsumer(t.Context(), svc, MemoryRecordConsumerConfig{Workers: 1}, func(ctx context.Context, record *HttpRecord) RecordHandleResult {
+			if record.Path == "/first" {
+				close(entered)
+				<-release
+				return HandleRetry()
+			}
+			return HandleOK()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		svc.Handle(ctx, &HttpRecord{Path: "/first"})
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			cancel()
+			t.Fatal(ctx.Err())
+		}
+		svc.Handle(ctx, &HttpRecord{Path: "/second"})
+		svc.Handle(ctx, &HttpRecord{Path: "/third"})
+		if got := svc.Stats(); got.Pending != 1 || got.Processing != 1 || got.RejectedFull != 1 {
+			t.Error(got)
+		}
+		if force {
+			svc.Close()
+		}
+		close(release)
+		if force {
+			if err := svc.Wait(ctx); err != nil {
+				t.Error(err)
+			}
+		} else if err := svc.Drain(ctx); err != nil {
+			t.Error(err)
+		}
+		svc.Handle(ctx, &HttpRecord{})
+		cancel()
+		svc.Close()
+		expected := MemoryStats{Accepted: 2, RejectedFull: 1, RejectedClosed: 1, Failed: 1}
+		if force {
+			expected.Discarded = 1
+		} else {
+			expected.Succeeded = 1
+		}
+		if got := svc.Stats(); got != expected {
+			t.Errorf("got %+v want %+v", got, expected)
+		}
+	}
+}

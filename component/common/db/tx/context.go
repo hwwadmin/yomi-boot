@@ -7,6 +7,7 @@ package tx
 import (
 	"context"
 	"database/sql"
+	"errors"
 
 	"gorm.io/gorm"
 )
@@ -69,6 +70,20 @@ func IsTransaction(db *gorm.DB) bool {
 func FromContext(ctx context.Context, root *gorm.DB) (*gorm.DB, bool) {
 	gtx, ok := ctx.Value(ctxKey{root: root}).(*gorm.DB)
 	return gtx, ok
+}
+
+var ErrTransactionRequired = errors.New("tx: 需要当前根句柄绑定的真实事务")
+
+// Require 供必须原子提交的写入使用，不能回退到普通连接或同池的派生句柄。
+func Require(ctx context.Context, root *gorm.DB) (*gorm.DB, error) {
+	if ctx == nil || root == nil || root.Statement == nil || IsTransaction(root) {
+		return nil, ErrTransactionRequired
+	}
+	db, ok := FromContext(ctx, root)
+	if !ok || !IsTransaction(db) {
+		return nil, ErrTransactionRequired
+	}
+	return db.WithContext(ctx), nil
 }
 
 // Exec 返回数据源 root 当前可用的 GORM 实例：事务内返回事务实例，否则返回根句柄；

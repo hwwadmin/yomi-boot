@@ -12,6 +12,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
+
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
@@ -328,7 +330,7 @@ func TestRetentionCleanerCleanError(t *testing.T) {
 
 // TestStartCleanupTask_RejectsBlankName 验证空任务名不会启动清理轮询
 func TestStartCleanupTask_RejectsBlankName(t *testing.T) {
-	err := startCleanupTask(context.Background(), stubDistLockFactory{}, "", cfg.CleanupRuntime{
+	err := startCleanupTask(roundrobin.Background(context.Background()), stubDistLockFactory{}, "", cfg.CleanupRuntime{
 		Frequency: time.Second,
 	}, func(context.Context) error { return nil })
 	if err == nil {

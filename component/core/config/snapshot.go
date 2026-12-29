@@ -2,6 +2,15 @@ package config
 
 import "reflect"
 
+// Clone 为各插件提供独立的配置树，避免选择阶段的修改影响其他节点。
+func (c *Config) Clone() *Config {
+	out := &Config{order: c.Keys(), sections: make(map[string]any, len(c.sections))}
+	for k, v := range c.sections {
+		out.sections[k] = cloneSetting(reflect.ValueOf(v)).Interface()
+	}
+	return out
+}
+
 // cloneSetting 复制 YAML 配置树中的可写字段，避免解码器重用上次的指针、容器和默认值。
 // time.Time 等含私有字段的值类型先整体复制，私有字段不参与配置绑定。
 func cloneSetting(v reflect.Value) reflect.Value {

@@ -1,52 +1,51 @@
-// Package pprofplugin pprof 性能剖析插件
-//
-// @author zwei
 package pprofplugin
 
 import (
 	"context"
 
-	componentpprof "github.com/hwwadmin/yomi-boot/component/common/pprof"
-	"github.com/hwwadmin/yomi-boot/component/core/config"
+	"github.com/hwwadmin/yomi-boot/component/common/pprof"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
 const Name = "pprof"
 
-// Pprof pprof 性能剖析插件；自包含剖析服务
-type Pprof struct {
-	plugin.Base
-
-	server *componentpprof.Server
+func Definition() plugin.Definition {
+	return plugin.Configured(Name, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.EnabledOrDefault() {
+			return plugin.Disabled(SectionKey + ".enabled=false")
+		}
+		return plugin.Spec{
+			Enabled: true,
+			New:     func() plugin.Unit { return &unit{cfg: c.ToConfig()} },
+		}
+	})
 }
 
-var _ plugin.Plugin = (*Pprof)(nil)
-
-// NewPprof 创建 pprof 生命周期插件
-func NewPprof() *Pprof {
-	return &Pprof{Base: plugin.NewBase(Name)}
+type unit struct {
+	cfg    pprof.Config
+	server *pprof.Server
 }
 
-// Init 初始化 pprof 性能剖析服务
-func (p *Pprof) Init(_ context.Context, slot *plugin.PluginSlot) error {
-	bootCfg := config.MustSection[BootConfig](slot.Config, SectionKey)
-	if !bootCfg.EnabledOrDefault() {
-		return plugin.ErrDisabled
-	}
-	server, err := componentpprof.Start(bootCfg.ToConfig())
+func (u *unit) Init(context.Context, plugin.Scope) error { return nil }
+func (u *unit) Start(ctx context.Context, g plugin.Tasks) error {
+	srv, err := pprof.Listen(ctx, u.cfg)
 	if err != nil {
 		return err
 	}
-	p.server = server
-	return nil
+	u.server = srv
+	return g.Serve("pprof", func(plugin.Work) error { return srv.Serve() })
 }
 
-// Close 优雅停止 pprof 服务
-func (p *Pprof) Close(ctx context.Context) error {
-	if p.server == nil {
+func (u *unit) Stop(ctx context.Context) error {
+	if u.server == nil {
 		return nil
 	}
-	err := p.server.Stop(ctx)
-	p.server = nil
-	return err
+	return u.server.Stop(ctx)
+}
+
+func (u *unit) Close(context.Context) error {
+	if u.server == nil {
+		return nil
+	}
+	return u.server.Close()
 }

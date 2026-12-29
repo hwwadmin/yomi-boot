@@ -61,7 +61,12 @@ func StartKafkaRecordConsumer(
 		Topics:            cfg.Topics,
 		GroupID:           cfg.GroupID,
 		MaxHandlerRetries: &maxRetries,
-	}, func(ctx context.Context, msg yomikafka.Message) yomikafka.ConsumeResult {
+	}, KafkaHandler(handler))
+}
+
+// KafkaHandler 复用消息解码和结果映射。
+func KafkaHandler(handler RecordHandler) yomikafka.ConsumeHandler {
+	return func(ctx context.Context, msg yomikafka.Message) yomikafka.ConsumeResult {
 		var wire wireRecord
 		if err := json.Unmarshal(msg.Value, &wire); err != nil {
 			logger.Warn(ctx, "HTTP 访问记录消息反序列化失败，已丢弃",
@@ -84,7 +89,7 @@ func StartKafkaRecordConsumer(
 		}
 
 		return mapRecordHandlerResultToKafka(handler(ctx, record))
-	})
+	}
 }
 
 // mapRecordHandlerResultToKafka 将共用 RecordHandleResult 映射为 Kafka ConsumeResult

@@ -37,6 +37,10 @@ func NewRetentionCleaner(
 
 // Start 启动已启用的清理任务；启动失败时返回错误
 func (c *RetentionCleaner) Start(ctx context.Context, factory distlock.DistLockFactory) error {
+	return c.Schedule(roundrobin.Background(ctx), factory)
+}
+
+func (c *RetentionCleaner) Schedule(schedule roundrobin.Schedule, factory distlock.DistLockFactory) error {
 	if c == nil {
 		return nil
 	}
@@ -62,12 +66,12 @@ func (c *RetentionCleaner) Start(ctx context.Context, factory distlock.DistLockF
 		}
 	}
 	if c.cfg.OutboxCleanup.Enabled {
-		if err := startCleanupTask(ctx, factory, c.cfg.RoundRobinName("MqEventOutboxCleanup"), c.cfg.OutboxCleanup, c.cleanOutbox); err != nil {
+		if err := startCleanupTask(schedule, factory, c.cfg.RoundRobinName("MqEventOutboxCleanup"), c.cfg.OutboxCleanup, c.cleanOutbox); err != nil {
 			return err
 		}
 	}
 	if c.cfg.InboxCleanup.Enabled {
-		if err := startCleanupTask(ctx, factory, c.cfg.RoundRobinName("MqEventInboxCleanup"), c.cfg.InboxCleanup, c.cleanInbox); err != nil {
+		if err := startCleanupTask(schedule, factory, c.cfg.RoundRobinName("MqEventInboxCleanup"), c.cfg.InboxCleanup, c.cleanInbox); err != nil {
 			return err
 		}
 	}
@@ -79,13 +83,13 @@ func (c *RetentionCleaner) Start(ctx context.Context, factory distlock.DistLockF
 
 // startCleanupTask 启动单个过期数据清理任务
 func startCleanupTask(
-	ctx context.Context,
+	schedule roundrobin.Schedule,
 	factory distlock.DistLockFactory,
 	name string,
 	cleanup cfg.CleanupRuntime,
 	task roundrobin.Task,
 ) error {
-	if err := roundrobin.Start(ctx, roundrobin.Simple(name, cleanup.Frequency), task, factory); err != nil {
+	if err := schedule(roundrobin.Simple(name, cleanup.Frequency), task, factory); err != nil {
 		return errors.Wrap(err, "event: 启动过期数据清理失败(%s)", name)
 	}
 	logger.InfoWithoutCtx("[消息队列事件]过期数据清理已启动",

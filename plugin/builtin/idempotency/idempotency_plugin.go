@@ -1,89 +1,49 @@
-// Package idempotencyplugin 幂等 Processing 超时清理插件
-//
-// @author zwei
 package idempotencyplugin
 
 import (
 	"context"
 
+	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/idempotency"
-	"github.com/hwwadmin/yomi-boot/component/core/config"
-	"github.com/hwwadmin/yomi-boot/component/core/errors"
+	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 	"github.com/hwwadmin/yomi-boot/plugin"
-	appctxplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/appctx"
-	dbplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/db"
-	redisplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/redis"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/base"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/cache"
+	"github.com/hwwadmin/yomi-boot/plugin/contract/database"
 )
 
 const Name = "idempotency"
 
-// Idempotency 幂等 Processing 超时清理插件；自包含清理器
-type Idempotency struct {
-	plugin.Base
-
-	cleaner *idempotency.StaleCleaner
+func Definition() plugin.Definition {
+	return plugin.Configured(Name, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.EnabledOrDefault() {
+			return plugin.Disabled(SectionKey + ".stale_cleaner_enabled=false")
+		}
+		return plugin.Spec{
+			Enabled:  true,
+			Requires: []plugin.Port{base.App.Port(), database.Primary.Port(), cache.Locks.Port()},
+			New: func() plugin.Unit {
+				return &cleaner{cfg: c.ToConfig()}
+			},
+		}
+	})
 }
 
-var _ plugin.Plugin = (*Idempotency)(nil)
-
-// NewIdempotency 创建幂等 Processing 超时清理生命周期插件
-func NewIdempotency() *Idempotency {
-	return &Idempotency{Base: plugin.NewBase(Name)}
+type cleaner struct {
+	cfg     idempotency.Config
+	service *idempotency.StaleCleaner
+	locks   distlock.DistLockFactory
 }
 
-// From 从插件插槽中取出幂等清理插件；未注册时返回 nil
-func From(slot *plugin.PluginSlot) *Idempotency {
-	if slot == nil {
-		return nil
-	}
-	p, _ := slot.Plugin(Name)
-	idempotencyPlugin, _ := p.(*Idempotency)
-	return idempotencyPlugin
-}
-
-// Init 初始化幂等超时清理器
-func (p *Idempotency) Init(_ context.Context, slot *plugin.PluginSlot) error {
-	bootCfg := config.MustSection[BootConfig](slot.Config, SectionKey)
-	if !bootCfg.EnabledOrDefault() {
-		return plugin.ErrDisabled
-	}
-	app := appctxplugin.From(slot).AppCtx()
-	if app == nil {
-		return errors.New("idempotency: 需要 app 插件")
-	}
-	db := dbplugin.FromDB(slot)
-	if db.DB() == nil {
-		return errors.New("idempotency: 需要 db 插件（db.enabled=true）")
-	}
-	redis := redisplugin.From(slot)
-	if redis.DistLockFactory() == nil {
-		return errors.New("idempotency: 需要 redis 插件提供 DistLockFactory")
-	}
-	cleaner := idempotency.NewStaleCleaner(
-		idempotency.NewRepository(db.DB()),
-		idempotency.StaleCleanerConfigFrom(bootCfg.ToConfig(), app.Name()),
-	)
-	if err := cleaner.Start(slot.RuntimeContext(), redis.DistLockFactory()); err != nil {
-		return err
-	}
-	p.cleaner = cleaner
+func (u *cleaner) Init(_ context.Context, s plugin.Scope) error {
+	info := plugin.MustGet(s, base.App)
+	src := plugin.MustGet(s, database.Primary)
+	u.locks = plugin.MustGet(s, cache.Locks)
+	u.service = idempotency.NewStaleCleaner(idempotency.NewRepository(src.Root), idempotency.StaleCleanerConfigFrom(u.cfg, info.Name()))
 	return nil
 }
 
-// Close 关闭幂等超时清理资源
-func (p *Idempotency) Close(context.Context) error {
-	if p.cleaner == nil {
-		return nil
-	}
-	err := p.cleaner.Close()
-	p.cleaner = nil
-	return err
+func (u *cleaner) Start(_ context.Context, g plugin.Tasks) error {
+	return u.service.Schedule(roundrobin.Managed(g), u.locks)
 }
-
-// Cleaner 返回幂等超时清理器；未启用时返回 nil
-func (p *Idempotency) Cleaner() *idempotency.StaleCleaner {
-	if p == nil {
-		return nil
-	}
-	return p.cleaner
-}
+func (u *cleaner) Close(context.Context) error { return nil }

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
+
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
@@ -184,7 +186,7 @@ func (c *Components) Start(parentCtx context.Context) error {
 		return errors.New("event: 分布式锁工厂未初始化")
 	}
 	c.runCtx, c.cancel = context.WithCancel(parentCtx)
-	if err := c.startTasks(c.runCtx); err != nil {
+	if err := c.scheduleTasks(c.runCtx, roundrobin.Background(c.runCtx)); err != nil {
 		c.stopLocked()
 		return err
 	}
@@ -203,7 +205,35 @@ func (c *Components) Start(parentCtx context.Context) error {
 	return nil
 }
 
-func (c *Components) startTasks(runCtx context.Context) error {
+// Prepare 登记受应用管理的任务。调用方须在所有轮询退出后关闭组件。
+func (c *Components) Prepare(active context.Context, schedule roundrobin.Schedule) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.started || c.closed {
+		return errors.New("event: 已启动或已关闭")
+	}
+	if c.lockFactory == nil {
+		return errors.New("event: 分布式锁工厂未初始化")
+	}
+	c.runCtx, c.cancel = context.WithCancel(active)
+	if err := c.scheduleTasks(c.runCtx, schedule); err != nil {
+		c.stopLocked()
+		return err
+	}
+	c.started = true
+	return nil
+}
+
+// Drain 在停止轮询和完成在途抓取后等待发送与状态回写。
+func (c *Components) Drain() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.processor != nil {
+		c.processor.Close()
+	}
+}
+
+func (c *Components) scheduleTasks(runCtx context.Context, schedule roundrobin.Schedule) error {
 	if c.cfg.OutboxEnabled {
 		if c.processor == nil {
 			processor, err := outbox.NewProcessor(
@@ -216,16 +246,16 @@ func (c *Components) startTasks(runCtx context.Context) error {
 		}
 
 		fetcher := outbox.NewFetcher(c.cfg, c.outboxRepo, c.processor)
-		if err := fetcher.Start(runCtx, c.lockFactory); err != nil {
+		if err := fetcher.Schedule(schedule, c.lockFactory); err != nil {
 			return err
 		}
 
 		fetchTimeout := outbox.NewFetchTimeout(c.cfg, c.outboxRepo)
-		if err := fetchTimeout.Start(runCtx, c.lockFactory); err != nil {
+		if err := fetchTimeout.Schedule(schedule, c.lockFactory); err != nil {
 			return err
 		}
 
-		if err := c.dlqHandler.Start(runCtx, c.lockFactory); err != nil {
+		if err := c.dlqHandler.Schedule(schedule, c.lockFactory); err != nil {
 			return err
 		}
 	} else {
@@ -236,13 +266,13 @@ func (c *Components) startTasks(runCtx context.Context) error {
 		if c.inboxDlqHandler == nil {
 			return errors.New("event: 收件箱死信处理器未初始化")
 		}
-		if err := c.inboxDlqHandler.Start(runCtx, c.lockFactory); err != nil {
+		if err := c.inboxDlqHandler.Schedule(schedule, c.lockFactory); err != nil {
 			return err
 		}
 	}
 
 	if c.retentionCleaner != nil {
-		if err := c.retentionCleaner.Start(runCtx, c.lockFactory); err != nil {
+		if err := c.retentionCleaner.Schedule(schedule, c.lockFactory); err != nil {
 			return err
 		}
 	}

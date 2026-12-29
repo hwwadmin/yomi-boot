@@ -33,8 +33,12 @@ func NewFetchTimeout(runtime cfg.Runtime, outboxRepo *repo.OutboxRepo) *FetchTim
 
 // Start 启动超时回收轮询；启动失败时返回错误
 func (f *FetchTimeout) Start(ctx context.Context, factory distlock.DistLockFactory) error {
+	return f.Schedule(roundrobin.Background(ctx), factory)
+}
+
+func (f *FetchTimeout) Schedule(schedule roundrobin.Schedule, factory distlock.DistLockFactory) error {
 	name := f.cfg.RoundRobinName("MqEventPublisherFetchTimeout")
-	if err := roundrobin.Start(ctx, roundrobin.Simple(name, f.cfg.FetchFrequency), f.doTask, factory); err != nil {
+	if err := schedule(roundrobin.Simple(name, f.cfg.FetchFrequency), f.doTask, factory); err != nil {
 		return errors.Wrap(err, "event: 启动发件箱超时回收器失败(%s)", name)
 	}
 	logger.InfoWithoutCtx("[消息队列事件]FETCHED 超时回收器服务名", "name", name)

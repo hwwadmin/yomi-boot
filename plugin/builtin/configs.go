@@ -24,24 +24,24 @@ import (
 )
 
 // DefaultConfigs 按注册顺序返回全部内置配置段。
-func DefaultConfigs() []config.Section {
-	return []config.Section{
-		appctxplugin.ConfigSection(),
-		maskingplugin.ConfigSection(),
-		routerplugin.ConfigSection(),
-		loggerplugin.ConfigSection(),
-		dbplugin.ConfigSection(),
-		redisplugin.ConfigSection(),
-		kafkaplugin.ConfigSection(),
-		redisstreamplugin.ConfigSection(),
-		tokenplugin.ConfigSection(),
-		corsplugin.ConfigSection(),
-		httprecordplugin.ConfigSection(),
-		eventplugin.ConfigSection(),
-		snowflakeplugin.ConfigSection(),
-		idempotencyplugin.ConfigSection(),
-		redisratelimitplugin.ConfigSection(),
-		ossplugin.ConfigSection(),
-		pprofplugin.ConfigSection(),
+func DefaultConfigs() []func() config.Section {
+	return []func() config.Section{
+		appctxplugin.ConfigSection,
+		maskingplugin.ConfigSection,
+		routerplugin.ConfigSection,
+		loggerplugin.ConfigSection,
+		dbplugin.ConfigSection,
+		redisplugin.ConfigSection,
+		kafkaplugin.ConfigSection,
+		redisstreamplugin.ConfigSection,
+		tokenplugin.ConfigSection,
+		corsplugin.ConfigSection,
+		httprecordplugin.ConfigSection,
+		eventplugin.ConfigSection,
+		snowflakeplugin.ConfigSection,
+		idempotencyplugin.ConfigSection,
+		redisratelimitplugin.ConfigSection,
+		ossplugin.ConfigSection,
+		pprofplugin.ConfigSection,
 	}
 }

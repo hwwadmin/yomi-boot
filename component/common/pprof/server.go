@@ -24,6 +24,20 @@ type Server struct {
 
 // Start 启动 pprof 服务并返回句柄。
 func Start(cfg Config) (*Server, error) {
+	s, err := Listen(context.Background(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		if err := s.Serve(); err != nil {
+			logger.ErrorWithoutCtx("pprof 服务运行失败", "error", err)
+		}
+	}()
+	return s, nil
+}
+
+// Listen 只绑定端口，调用方负责驱动 Serve 与 Stop。
+func Listen(ctx context.Context, cfg Config) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -32,7 +46,7 @@ func Start(cfg Config) (*Server, error) {
 	mux := http.NewServeMux()
 	registerRoutes(mux)
 
-	listener, err := net.Listen("tcp", addr)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, errors.Wrap(err, "pprof 监听失败")
 	}
@@ -41,15 +55,23 @@ func Start(cfg Config) (*Server, error) {
 		Handler:           mux,
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
-	go func() {
-		serveErr := server.Serve(listener)
-		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			logger.ErrorWithoutCtx("pprof 服务运行失败", "addr", listener.Addr().String(), "error", serveErr)
-		}
-	}()
-
-	logger.InfoWithoutCtx("pprof 服务启动完成", "addr", listener.Addr().String())
 	return &Server{server: server, listener: listener}, nil
+}
+
+func (s *Server) Serve() error {
+	err := s.server.Serve(s.listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (s *Server) Close() error {
+	err := s.listener.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 // MustStart 启动 pprof 服务并返回句柄；启动失败时 log + panic
