@@ -34,6 +34,7 @@ func (r *Runtime) shutdown() {
 func (r *Runtime) reverse(state State, end time.Time, fn func(context.Context, *node) error) {
 	r.mu.Lock()
 	r.state = state
+	r.stages = append(r.stages, StageTiming{Stage: state, StartedAt: time.Now(), Deadline: end})
 	r.mu.Unlock()
 	ctx, cancel := context.WithDeadline(r.meter.Bind(context.Background()), end)
 	defer cancel()
@@ -65,6 +66,7 @@ func (r *Runtime) reverse(state State, end time.Time, fn func(context.Context, *
 	}
 	group.Wait()
 	r.mu.Lock()
+	r.stages[len(r.stages)-1].FinishedAt = time.Now()
 	for _, err := range results {
 		if err != nil {
 			r.result = errors.Join(r.result, err)
@@ -85,18 +87,9 @@ func (r *Runtime) drain(ctx context.Context, n *node) error {
 	}
 	if d, ok := n.unit.(plugin.Drainer); ok {
 		err := r.call(ctx, n, "drain", func() error { return d.Drain(n.bind(ctx)) })
-		return n.drainResult(err)
+		return n.lifecycle.drainResult(err)
 	}
 	return nil
-}
-
-// 单独的排空占用可以由成功 Stop 和任务退出共同消除，合并的其他错误始终保留。
-func (n *node) drainResult(err error) error {
-	if errors.Is(err, ErrBusy) {
-		n.drainBusy = err
-		return nil
-	}
-	return err
 }
 
 func (r *Runtime) await(ctx context.Context, n *node, phase string, ch <-chan struct{}) error {
@@ -126,77 +119,71 @@ func waitFor(ctx context.Context, ch <-chan struct{}) error {
 }
 
 func (r *Runtime) stop(ctx context.Context, n *node) error {
-	var errs []error
 	if err := r.await(ctx, n, "stop.health", n.monitorDone); err != nil {
 		return r.block(n, "stop.health", err)
 	}
-	if n.pending != nil {
-		start := time.Now()
-		select {
-		case err := <-n.pending:
-			n.pending = nil
-			if n.pendingPhase == "drain" {
-				err = n.drainResult(err)
-			}
-			if err != nil && !onlyCanceled(err) {
-				errs = append(errs, &LifecycleError{ErrPhase, "cleanup", n.id, err})
-			}
-		case <-ctx.Done():
-			r.record(n, "stop.pending", start, WaitTimeout, ctx.Err())
-			return r.block(n, "stop.pending", ctx.Err())
+	pendingErr := r.settlePending(ctx, n)
+	if r.resource(n) == Protected {
+		return errors.Join(pendingErr, n.lifecycle.drainBusy)
+	}
+
+	var stopErr error
+	confirmed := false
+	if s, ok := n.unit.(plugin.Stopper); ok && r.resource(n) == Acquired {
+		stopErr = r.call(ctx, n, "stop", func() error { return s.Stop(n.bind(ctx)) })
+		if n.lifecycle.pending != nil || uncertain(ctx, stopErr) {
+			return errors.Join(pendingErr, n.lifecycle.drainBusy, r.block(n, "stop", stopErr))
 		}
+		confirmed = stopErr == nil
 	}
-	if r.blocked(n) {
-		return errors.Join(append(errs, n.drainBusy)...)
-	}
-	stopConfirmed := false
-	if s, ok := n.unit.(plugin.Stopper); ok && n.startEntered {
-		if err := r.call(ctx, n, "stop", func() error { return s.Stop(n.bind(ctx)) }); err != nil {
-			if n.pending != nil || uncertain(ctx, err) {
-				errs = append(errs, n.drainBusy, r.block(n, "stop", err))
-				return errors.Join(errs...)
-			}
-			errs = append(errs, err)
-		} else {
-			stopConfirmed = true
-		}
-	}
+	return errors.Join(pendingErr, stopErr, r.joinWork(ctx, n, confirmed))
+}
+
+func (r *Runtime) joinWork(ctx context.Context, n *node, confirmed bool) error {
 	r.mu.Lock()
 	joined, idle := n.joined, n.idle
 	r.mu.Unlock()
-	if err := r.await(ctx, n, "stop.tasks", joined); err != nil {
-		errs = append(errs, n.drainBusy, r.block(n, "stop.tasks", err))
-	} else if err := r.await(ctx, n, "stop.idle", idle); err != nil {
-		errs = append(errs, n.drainBusy, r.block(n, "stop.idle", err))
-	} else {
-		r.mu.Lock()
-		taskBusy := n.taskBusy
-		r.mu.Unlock()
-		if taskBusy {
-			errs = append(errs, r.block(n, "task", ErrBusy))
-		}
-		if n.drainBusy != nil && (!stopConfirmed || !onlyCause(n.drainBusy, ErrBusy)) {
-			errs = append(errs, r.block(n, "drain", n.drainBusy))
+	for _, wait := range []struct {
+		phase string
+		done  <-chan struct{}
+	}{
+		{"stop.tasks", joined}, {"stop.idle", idle},
+	} {
+		if err := r.await(ctx, n, wait.phase, wait.done); err != nil {
+			return errors.Join(n.lifecycle.drainBusy, r.block(n, wait.phase, err))
 		}
 	}
-	return errors.Join(errs...)
+	r.mu.Lock()
+	busy := n.lifecycle.taskBusy
+	r.mu.Unlock()
+	if busy {
+		return errors.Join(n.lifecycle.drainBusy, r.block(n, "task", ErrBusy))
+	}
+	if err := n.lifecycle.drainBusy; err != nil {
+		if !confirmed || !onlyCause(err, ErrBusy) {
+			return r.block(n, "drain", err)
+		}
+		r.markRecovered(n, "drain")
+	}
+	return nil
 }
 
 func (r *Runtime) release(ctx context.Context, n *node) error {
-	if r.blocked(n) || !n.entered {
+	switch r.resource(n) {
+	case Acquiring, Acquired:
+	default:
 		return nil
 	}
 	err := r.call(ctx, n, "close", func() error { return n.unit.Close(n.bind(ctx)) })
-	if n.pending != nil || uncertain(ctx, err) {
+	if n.lifecycle.pending != nil || uncertain(ctx, err) {
 		return r.block(n, "close", err)
 	}
+	if err != nil {
+		r.setResource(n, ReleaseFailed)
+	} else {
+		r.setResource(n, Released)
+	}
 	return err
-}
-
-func (r *Runtime) blocked(n *node) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(n.blockers) > 0
 }
 
 // 每个阻塞源只记录一条到各依赖的最短路径。After 仅约束顺序。
@@ -211,7 +198,8 @@ func (r *Runtime) block(n *node, phase string, cause error) error {
 		e := queue[0]
 		queue = queue[1:]
 		current := r.byEntry[e]
-		current.blockers = append(current.blockers, Blocker{PluginID: n.id, Phase: phase, Reason: reason, Chain: paths[e]})
+		current.lifecycle.resource = Protected
+		current.lifecycle.blockers = append(current.lifecycle.blockers, Blocker{PluginID: n.id, Phase: phase, Reason: reason, Chain: paths[e]})
 		names = append(names, e.id)
 		for _, d := range e.resources {
 			if _, ok := paths[d]; !ok {

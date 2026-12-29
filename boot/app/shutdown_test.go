@@ -253,6 +253,11 @@ func TestBusySignalsAcrossStages(t *testing.T) {
 			if !errors.Is(err, tc.want) || errors.Is(err, ErrBusy) != tc.busy || errors.Is(s.Err, ErrBusy) != tc.busy || (len(s.Busy) > 0) != tc.busy || closed.Load() == tc.busy {
 				t.Fatalf("closed=%t err=%v busy=%v", closed.Load(), err, s.Busy)
 			}
+			if tc.name == "confirmed" {
+				if !slices.ContainsFunc(s.History, func(h PhaseResult) bool { return h.Phase == "drain" && h.Failed && h.Recovered }) || s.Resources["worker"] != Released || s.Resources["db"] != Released || len(s.Shutdown.Stages) != 3 || s.Shutdown.FinishedAt.IsZero() || s.Shutdown.Remaining <= 0 {
+					t.Fatal(s)
+				}
+			}
 			if len(s.TaskDetails) != 1 {
 				t.Fatal(s.TaskDetails)
 			}

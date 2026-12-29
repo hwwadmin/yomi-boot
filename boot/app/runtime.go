@@ -22,6 +22,7 @@ type PhaseResult struct {
 	PluginID, Phase string
 	Duration        time.Duration
 	Failed          bool
+	Recovered       bool
 }
 
 const (
@@ -65,6 +66,9 @@ const (
 )
 
 type Snapshot struct {
+	Resources     map[string]ResourceState
+	Shutdown      ShutdownStatus
+	Admitting     bool
 	Health        map[string]HealthStatus
 	Degraded      bool
 	TaskDetails   []TaskStatus
@@ -96,6 +100,9 @@ type Runtime struct {
 	mu            sync.Mutex
 	state         State
 	stopAt        time.Time
+	finishedAt    time.Time
+	stages        []StageTiming
+	resume        chan struct{}
 	cancelStart   context.CancelFunc
 	result        error
 	history       []PhaseResult
@@ -104,23 +111,18 @@ type Runtime struct {
 
 type node struct {
 	*entry
-	unit                  plugin.Unit
-	binders               []plugin.ContextBinder
-	intake, active        context.Context
-	entered, startEntered bool
-	pending               <-chan error
-	pendingPhase          string
-	monitorDone           chan struct{}
-	drainBusy             error
+	unit           plugin.Unit
+	binders        []plugin.ContextBinder
+	intake, active context.Context
+	lifecycle      lifecycle
+	monitorDone    chan struct{}
 	// 以下运行期字段在 Runtime.mu 下读写。
 	phase       string
 	inflight    int
 	idle        chan struct{}
 	tasks       int
 	joined      chan struct{}
-	blockers    []Blocker
 	taskDetails []*TaskStatus
-	taskBusy    bool
 	health      HealthStatus
 }
 
@@ -131,7 +133,7 @@ func newRuntime(o Options, g graph) *Runtime {
 	r.active, r.cancel = context.WithCancel(base)
 	r.byEntry = make(map[*entry]*node)
 	for _, e := range g.order {
-		n := &node{entry: e}
+		n := &node{entry: e, lifecycle: lifecycle{resource: NotAcquired}}
 		r.byEntry[e] = n
 		r.nodes = append(r.nodes, n)
 	}
@@ -153,6 +155,9 @@ func (r *Runtime) Snapshot() Snapshot {
 	defer r.mu.Unlock()
 	s := Snapshot{
 		Components:    stats,
+		Resources:     make(map[string]ResourceState, len(r.nodes)),
+		Shutdown:      r.shutdownStatus(time.Now()),
+		Admitting:     r.state == Running && r.resume == nil,
 		Health:        make(map[string]HealthStatus),
 		State:         r.state,
 		Ready:         r.state == Running,
@@ -171,14 +176,15 @@ func (r *Runtime) Snapshot() Snapshot {
 				s.Ready = false
 			}
 		}
+		s.Resources[n.id] = n.lifecycle.resource
 		s.Inflight[n.id] = n.inflight
 		s.Tasks[n.id] = n.tasks
 		for _, detail := range n.taskDetails {
 			s.TaskDetails = append(s.TaskDetails, *detail)
 		}
 		s.Phases[n.id] = n.phase
-		if len(n.blockers) > 0 {
-			for _, b := range n.blockers {
+		if len(n.lifecycle.blockers) > 0 {
+			for _, b := range n.lifecycle.blockers {
 				b.Chain = slices.Clone(b.Chain)
 				s.Blockers = append(s.Blockers, b)
 			}
@@ -224,6 +230,7 @@ func (r *Runtime) requestStop(cause error) {
 }
 
 func (r *Runtime) finish() {
+	r.finishedAt = time.Now()
 	r.state = Stopped
 	if r.result != nil {
 		r.state = Failed
@@ -286,17 +293,18 @@ func (r *Runtime) start(ctx context.Context) error {
 			}
 		}
 		s := &scope{spec: n.spec, inputs: values, outputs: make(map[plugin.Port]any)}
-		err := r.call(ctx, n, "init", func() error {
+		err := r.startHook(ctx, n, "init", func() error {
 			n.intake, n.active = n.bind(r.intake), n.bind(r.active)
 			ctx := n.bind(ctx)
 			n.unit = n.spec.New()
 			if n.unit == nil {
 				return fmt.Errorf("%w: nil unit", ErrContract)
 			}
-			n.entered = true
+			r.setResource(n, Acquiring)
 			if err := n.unit.Init(ctx, s); err != nil {
 				return err
 			}
+			r.setResource(n, Acquired)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -314,8 +322,8 @@ func (r *Runtime) start(ctx context.Context) error {
 	for _, n := range r.nodes {
 		if starter, ok := n.unit.(plugin.Starter); ok {
 			group := &tasks{r: r, n: n, names: make(map[string]bool)}
-			err := r.call(ctx, n, "start", func() error {
-				n.startEntered = true
+			err := r.startHook(ctx, n, "start", func() error {
+
 				return starter.Start(n.bind(ctx), group)
 			})
 			count += group.seal()
@@ -329,7 +337,7 @@ func (r *Runtime) start(ctx context.Context) error {
 	}
 	for _, n := range r.nodes {
 		if c, ok := n.unit.(plugin.Checker); ok {
-			if err := r.call(ctx, n, "check", func() error { return c.Check(n.bind(ctx)) }); err != nil {
+			if err := r.startHook(ctx, n, "check", func() error { return c.Check(n.bind(ctx)) }); err != nil {
 				return err
 			}
 		}
@@ -388,8 +396,7 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 		return err
 	case <-ctx.Done():
 		outcome = HookInterrupted
-		n.pendingPhase = phase
-		n.pending = done
+		n.lifecycle.pending = &pendingHook{phase: phase, result: done}
 		return ctx.Err()
 	}
 }

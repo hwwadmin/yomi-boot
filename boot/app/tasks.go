@@ -110,7 +110,7 @@ func (r *Runtime) runTask(n *node, detail *TaskStatus, fn func(plugin.Work) erro
 		}
 		detail.State = TaskFailed
 		detail.Err = err
-		n.taskBusy = n.taskBusy || busy
+		n.lifecycle.taskBusy = n.lifecycle.taskBusy || busy
 		r.requestStop(&LifecycleError{ErrTaskExited, detail.Name, n.id, err})
 	}
 	n.tasks--

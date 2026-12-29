@@ -188,7 +188,8 @@ type (
 	HealthChecker interface{ Health(context.Context) error }
 	Checker       interface{ Check(context.Context) error }
 	Drainer       interface{ Drain(context.Context) error }
-	Stopper       interface{ Stop(context.Context) error }
+	// Stopper 在 Init 成功后参与停止或启动回滚，无需同时实现 Starter。
+	Stopper interface{ Stop(context.Context) error }
 )
 
 // Tasks.Serve 立即启动监听，Loop 在应用就绪后才放行。常驻任务退出会通知应用。

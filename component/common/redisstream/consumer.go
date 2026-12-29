@@ -320,11 +320,27 @@ type resolvedGroupConfig struct {
 
 // consumer 表示单个消费组订阅的运行实例
 type consumer struct {
-	work *task.Work
+	work    *task.Work
+	polling *redisv9.Client // 仅用于忽略 context 截止时间的外部客户端，共享原连接池
 
 	client  *redisv9.Client     // client 是底层 Redis 客户端
 	runtime RuntimeConfig       // runtime 是运行时默认参数
 	cfg     resolvedGroupConfig // cfg 是已解析的订阅参数
+}
+
+func (c *consumer) reader() *redisv9.Client {
+	if c.polling != nil {
+		return c.polling
+	}
+	return c.client
+}
+
+// intakeContext 约束完整的网络往返。Redis 的 BLOCK 只限制服务端等待消息的时间。
+func (c *consumer) intakeContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if c.work == nil || c.work.MaxIntakeBlock <= 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, 2*c.work.MaxIntakeBlock)
 }
 
 // readWindow 给定离下一次认领的间隔，返回 Redis BLOCK 和空读后等待时长。
@@ -336,7 +352,7 @@ func (c *consumer) readWindow(remaining time.Duration) (block, pause time.Durati
 	}
 	if c.work != nil && c.work.MaxIntakeBlock > 0 {
 		limit := c.work.MaxIntakeBlock
-		if limit < 100*time.Millisecond {
+		if c.polling != nil || limit < 100*time.Millisecond {
 			return -1, min(max(time.Millisecond, block), 25*time.Millisecond)
 		}
 		block = min(block, limit)
@@ -367,15 +383,20 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 			nextClaim = time.Now().Add(interval)
 		}
 		block, pause := c.readWindow(time.Until(nextClaim))
-		streams, err := c.client.XReadGroup(ctx, &redisv9.XReadGroupArgs{
+		readCtx, cancel := c.intakeContext(ctx)
+		streams, err := c.reader().XReadGroup(readCtx, &redisv9.XReadGroupArgs{
 			Group:    c.cfg.group,
 			Consumer: c.cfg.consumer,
 			Streams:  []string{c.cfg.streamKey, ">"},
 			Count:    c.cfg.count,
 			Block:    block,
 		}).Result()
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if c.work == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				return err
 			}
 			if errors.Is(err, redisv9.Nil) {
@@ -390,7 +411,9 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 			}
 			if redisv9.HasErrorPrefix(err, "NOGROUP") {
 				// 运行中丢失进度时使用最早保留记录，不能用首次建组的 $ 跳过故障期间的写入。
-				err = c.ensureGroup(ctx, "0")
+				setup, cancel := c.intakeContext(ctx)
+				err = c.ensureGroup(setup, "0")
+				cancel()
 				if err == nil {
 					logger.Warn(ctx, "Redis Stream 消费组丢失，已恢复，可能重放保留消息", "stream", c.cfg.logicalStream, "group", c.cfg.group)
 					delay = jitterDelay(consumerRetryInitialDelay)
@@ -419,7 +442,7 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 
 // ensureGroup 仅建组，遇到其他实例已创建的组时不能重置其进度。
 func (c *consumer) ensureGroup(ctx context.Context, start string) error {
-	err := c.client.XGroupCreateMkStream(ctx, c.cfg.streamKey, c.cfg.group, start).Err()
+	err := c.reader().XGroupCreateMkStream(ctx, c.cfg.streamKey, c.cfg.group, start).Err()
 	if err == nil || isBusyGroup(err) {
 		return nil
 	}
@@ -439,7 +462,8 @@ func (c *consumer) claimPending(ctx context.Context, handler Handler) {
 		if ctx.Err() != nil {
 			return
 		}
-		messages, next, err := c.client.XAutoClaim(ctx, &redisv9.XAutoClaimArgs{
+		claimCtx, cancel := c.intakeContext(ctx)
+		messages, next, err := c.reader().XAutoClaim(claimCtx, &redisv9.XAutoClaimArgs{
 			Stream:   c.cfg.streamKey,
 			Group:    c.cfg.group,
 			Consumer: c.cfg.consumer,
@@ -447,6 +471,10 @@ func (c *consumer) claimPending(ctx context.Context, handler Handler) {
 			Start:    start,
 			Count:    c.cfg.count,
 		}).Result()
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if !errors.Is(err, redisv9.Nil) && !errors.Is(err, context.Canceled) {
 				logger.Warn(ctx, "Redis Stream XAUTOCLAIM 失败",
@@ -484,7 +512,9 @@ func (c *consumer) processMessages(
 	if c.work != nil {
 		ctx = c.work.Active
 	}
-	attempts, err := c.deliveryAttempts(ctx, messages)
+	lookup, cancel := c.intakeContext(intake)
+	attempts, err := c.deliveryAttempts(lookup, messages)
+	cancel()
 	if err != nil {
 		logger.Warn(ctx, "读取 Redis Stream 投递次数失败，保留在 PEL", "stream", c.cfg.logicalStream, "error", err)
 		return ctx.Err()
@@ -831,6 +861,10 @@ func (m *ConsumerManager) Subscribe(ctx context.Context, g task.Gate, id string,
 			return err
 		}
 		c.work = &w
+		// WithTimeout 沿用连接池与钩子。禁用 BLOCK，避免驱动额外放宽套接字读时限。
+		if w.MaxIntakeBlock > 0 && !c.client.Options().ContextTimeoutEnabled {
+			c.polling = c.client.WithTimeout(w.MaxIntakeBlock)
+		}
 		return c.run(entry.ctx, handler)
 	})
 	if err != nil {
