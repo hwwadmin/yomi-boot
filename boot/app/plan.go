@@ -21,7 +21,22 @@ type Plan struct {
 	Skipped      []Skip
 }
 type Budget struct {
-	StartupTimeout, ShutdownTimeout, StopReserve, CloseReserve time.Duration
+	StartupTimeout  time.Duration
+	ShutdownTimeout time.Duration
+	StopReserve     time.Duration
+	CloseReserve    time.Duration
+	MaxIntakeBlock  time.Duration
+}
+
+func (o Options) budget() Budget {
+	// 领取从停止信号开始退出。为服务端唤醒、网络往返和收尾预留时间。
+	return Budget{
+		StartupTimeout:  o.StartupTimeout,
+		ShutdownTimeout: o.ShutdownTimeout,
+		StopReserve:     o.StopReserve,
+		CloseReserve:    o.CloseReserve,
+		MaxIntakeBlock:  max(time.Nanosecond, (o.ShutdownTimeout-o.CloseReserve)/3),
+	}
 }
 
 // Edge 区分能力依赖和顺序约束。同一提供者可以满足多个输入。
@@ -38,6 +53,7 @@ type Step struct {
 	Edges       []Edge
 	ID          string
 	DependsOn   []string
+	CloseBefore []string
 	Provides    []string
 	Requires    []string
 	Optional    []string
@@ -45,17 +61,19 @@ type Step struct {
 type Skip struct{ ID, Reason string }
 
 type entry struct {
-	id        string
-	spec      plugin.Spec
-	deps      []*entry
-	edges     []Edge
-	resources []*entry
-	bindings  []plugin.Port
+	id          string
+	spec        plugin.Spec
+	deps        []*entry
+	edges       []Edge
+	resources   []*entry
+	releaseDeps []*entry
+	bindings    []plugin.Port
 }
 
 type graph struct {
-	order   []*entry
-	skipped []Skip
+	order        []*entry
+	releaseOrder []*entry
+	skipped      []Skip
 }
 
 func (g graph) plan(opts Options) Plan {
@@ -63,15 +81,18 @@ func (g graph) plan(opts Options) Plan {
 		Skipped:      slices.Clone(g.skipped),
 		Providers:    make(map[string]string),
 		Contributors: make(map[string][]string),
-		Budget:       Budget{opts.StartupTimeout, opts.ShutdownTimeout, opts.StopReserve, opts.CloseReserve},
+		Budget:       opts.budget(),
 	}
-	for i := len(g.order) - 1; i >= 0; i-- {
-		p.CloseOrder = append(p.CloseOrder, g.order[i].id)
+	for _, e := range g.releaseOrder {
+		p.CloseOrder = append(p.CloseOrder, e.id)
 	}
 	for _, e := range g.order {
 		s := Step{ID: e.id, Constraints: slices.Clone(e.spec.Constraints), Fallback: e.spec.Fallback, Entry: e.spec.Entry, Edges: slices.Clone(e.edges)}
 		for _, d := range e.deps {
 			s.DependsOn = append(s.DependsOn, d.id)
+		}
+		for _, d := range e.releaseDeps {
+			s.CloseBefore = append(s.CloseBefore, d.id)
 		}
 		for _, k := range e.spec.Provides {
 			s.Provides = append(s.Provides, k.Name())
@@ -105,7 +126,7 @@ func decide(d plugin.Definition, cfg *config.Config) (plugin.Spec, error) {
 	return spec, nil
 }
 
-func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) (graph, error) {
+func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config, budget Budget) (graph, error) {
 	var g graph
 	var nodes []*entry
 	byID := make(map[string]*entry)
@@ -123,6 +144,9 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 			g.skipped = append(g.skipped, Skip{d.ID, spec.Reason})
 			continue
 		}
+		if spec.IntakeBlock < 0 || spec.IntakeBlock >= budget.ShutdownTimeout-budget.CloseReserve {
+			return graph{}, fmt.Errorf("%w: %s intake block %s must be shorter than stop deadline %s", ErrConfig, d.ID, spec.IntakeBlock, budget.ShutdownTimeout-budget.CloseReserve)
+		}
 		if spec.New == nil {
 			return graph{}, fmt.Errorf("%w: %s has no factory", ErrDefinition, d.ID)
 		}
@@ -130,6 +154,7 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 		spec.Requires = slices.Clone(spec.Requires)
 		spec.Optional = slices.Clone(spec.Optional)
 		spec.After = slices.Clone(spec.After)
+		spec.CloseBefore = slices.Clone(spec.CloseBefore)
 		spec.Constraints = slices.Clone(spec.Constraints)
 		for _, key := range d.Context {
 			port := key.Port()
@@ -157,9 +182,32 @@ func compile(ctx context.Context, defs []plugin.Definition, cfg *config.Config) 
 			return graph{}, err
 		}
 	}
-	order, err := sortEntries(nodes)
+	order, err := sortEntries(nodes, false)
+	if err != nil {
+		return graph{}, err
+	}
+	for _, e := range order {
+		// 只继承资源依赖显式引入的上下文，菱形依赖只绑定一次。
+		for _, d := range e.resources {
+			for _, k := range d.bindings {
+				if !slices.Contains(e.bindings, k) {
+					e.bindings = append(e.bindings, k)
+				}
+			}
+		}
+		for _, p := range slices.Concat(e.spec.Requires, e.spec.Optional) {
+			if p.BindsContext() && !slices.Contains(e.bindings, p) {
+				e.bindings = append(e.bindings, p)
+			}
+		}
+	}
 	g.order = order
-	return g, err
+	g.releaseOrder, err = sortEntries(order, true)
+	if err != nil {
+		return graph{}, fmt.Errorf("close: %w", err)
+	}
+	slices.Reverse(g.releaseOrder)
+	return g, nil
 }
 
 func (e *entry) link(providers map[string][]*entry, byID map[string]*entry) error {
@@ -215,11 +263,28 @@ func (e *entry) link(providers map[string][]*entry, byID map[string]*entry) erro
 		}
 		add(d, "after", "")
 	}
+	e.releaseDeps = slices.Clone(e.resources)
+	for _, id := range e.spec.CloseBefore {
+		d, ok := byID[id]
+		if !ok {
+			return fmt.Errorf("%w: %s close before unknown %s", ErrMissing, e.id, id)
+		}
+		if d != nil && !slices.Contains(e.releaseDeps, d) {
+			e.releaseDeps = append(e.releaseDeps, d)
+			e.edges = append(e.edges, Edge{id, "close_before", ""})
+		}
+	}
 	return nil
 }
 
 // 每轮只取注册序最小的可用节点。插件清单很小，避免维护第二套优先级。
-func sortEntries(nodes []*entry) ([]*entry, error) {
+func sortEntries(nodes []*entry, closing bool) ([]*entry, error) {
+	predecessors := func(e *entry) []*entry {
+		if closing {
+			return e.releaseDeps
+		}
+		return e.deps
+	}
 	done := make(map[*entry]bool)
 	order := make([]*entry, 0, len(nodes))
 	pending := func(e *entry) bool { return !done[e] }
@@ -229,23 +294,11 @@ func sortEntries(nodes []*entry) ([]*entry, error) {
 			if done[e] {
 				continue
 			}
-			if slices.ContainsFunc(e.deps, pending) {
+			if slices.ContainsFunc(predecessors(e), pending) {
 				blocked = e
 				continue
 			}
-			// 只继承资源依赖显式引入的上下文，菱形依赖只绑定一次。
-			for _, d := range e.resources {
-				for _, k := range d.bindings {
-					if !slices.Contains(e.bindings, k) {
-						e.bindings = append(e.bindings, k)
-					}
-				}
-			}
-			for _, p := range slices.Concat(e.spec.Requires, e.spec.Optional) {
-				if p.BindsContext() && !slices.Contains(e.bindings, p) {
-					e.bindings = append(e.bindings, p)
-				}
-			}
+
 			order = append(order, e)
 			done[e] = true
 			blocked = nil
@@ -259,9 +312,10 @@ func sortEntries(nodes []*entry) ([]*entry, error) {
 					return nil, fmt.Errorf("%w: %s (%s)", ErrCycle, strings.Join(append(path[i:], blocked.id), " -> "), strings.Join(causes[i:], ", "))
 				}
 				path = append(path, blocked.id)
-				next := blocked.deps[slices.IndexFunc(blocked.deps, pending)]
+				parents := predecessors(blocked)
+				next := parents[slices.IndexFunc(parents, pending)]
 				for _, edge := range blocked.edges {
-					if edge.Provider == next.id {
+					if edge.Provider == next.id && (!closing || edge.Kind != "after") {
 						causes = append(causes, strings.TrimSpace(edge.Kind+" "+edge.Capability))
 						break
 					}

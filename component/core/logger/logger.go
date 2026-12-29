@@ -422,6 +422,9 @@ func CurrentAccessConfig() AccessConfig {
 
 // Masking 返回当前上下文的日志脱敏服务。
 func Masking(ctx context.Context) *masking.Service {
+	if b, ok := bindingFrom(ctx); ok {
+		return b.Masking
+	}
 	hub := fromContext(ctx)
 	if hub == nil {
 		return nil

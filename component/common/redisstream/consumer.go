@@ -327,6 +327,23 @@ type consumer struct {
 	cfg     resolvedGroupConfig // cfg 是已解析的订阅参数
 }
 
+// readWindow 给定离下一次认领的间隔，返回 Redis BLOCK 和空读后等待时长。
+// 对于极短预算，避免依赖 Redis 的定时唤醒精度。负值表示不发送 BLOCK，0 表示永久阻塞。
+func (c *consumer) readWindow(remaining time.Duration) (block, pause time.Duration) {
+	block = remaining
+	if c.cfg.block > 0 {
+		block = min(block, c.cfg.block)
+	}
+	if c.work != nil && c.work.MaxIntakeBlock > 0 {
+		limit := c.work.MaxIntakeBlock
+		if limit < 100*time.Millisecond {
+			return -1, min(max(time.Millisecond, block), 25*time.Millisecond)
+		}
+		block = min(block, limit)
+	}
+	return max(time.Millisecond, block), 0
+}
+
 // run 在同一循环中轮流读取新消息和认领待处理消息。必须先结束整批处理和确认，
 // 再启动下一轮 XAUTOCLAIM，避免认领自己仍在处理或尚未批量确认的消息。
 func (c *consumer) run(ctx context.Context, handler Handler) error {
@@ -349,23 +366,24 @@ func (c *consumer) run(ctx context.Context, handler Handler) error {
 			}
 			nextClaim = time.Now().Add(interval)
 		}
-		// 不能让阻塞读取推迟定期认领。Redis 的 BLOCK 单位是毫秒，0 代表无限等待。
-		block := c.cfg.block
-		if remaining := time.Until(nextClaim); block == 0 || block > remaining {
-			block = remaining
-		}
+		block, pause := c.readWindow(time.Until(nextClaim))
 		streams, err := c.client.XReadGroup(ctx, &redisv9.XReadGroupArgs{
 			Group:    c.cfg.group,
 			Consumer: c.cfg.consumer,
 			Streams:  []string{c.cfg.streamKey, ">"},
 			Count:    c.cfg.count,
-			Block:    max(time.Millisecond, block),
+			Block:    block,
 		}).Result()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
 			if errors.Is(err, redisv9.Nil) {
+				if pause > 0 {
+					if err := waitForRetry(ctx, pause); err != nil {
+						return err
+					}
+				}
 				// 阻塞超时无消息说明 Redis 仍可用，重置退避
 				delay = jitterDelay(consumerRetryInitialDelay)
 				continue

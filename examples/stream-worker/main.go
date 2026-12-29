@@ -49,7 +49,7 @@ func build(ctx context.Context, path string, handler redisstream.Handler) (*app.
 		Requires: []plugin.Port{stream.Consumers.Port()},
 		New:      func() plugin.Unit { return &worker{handler: handler} },
 	})
-	if err := b.Use(orders, redisstreamplugin.Definition(), redisplugin.Definition()); err != nil {
+	if err := b.Use(orders, redisstreamplugin.ConsumerDefinition(), redisplugin.ClientDefinition()); err != nil {
 		return nil, err
 	}
 	return b.Build(ctx)

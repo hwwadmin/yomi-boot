@@ -15,6 +15,8 @@ import (
 
 type Options struct {
 	ConfigPath      string
+	HealthInterval  time.Duration // 0 关闭周期检查
+	HealthTimeout   time.Duration // 单次检查时限，默认 3s
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
 	StopReserve     time.Duration
@@ -23,6 +25,12 @@ type Options struct {
 }
 
 func (o *Options) defaults() error {
+	if o.HealthInterval < 0 || o.HealthTimeout < 0 {
+		return fmt.Errorf("%w: invalid health budgets", ErrConfig)
+	}
+	if o.HealthTimeout == 0 {
+		o.HealthTimeout = 3 * time.Second
+	}
 	if o.StartupTimeout == 0 {
 		o.StartupTimeout = 30 * time.Second
 	}
@@ -118,7 +126,9 @@ func (b *Builder) Replace(id string, d plugin.Definition) error {
 	if i < 0 || id != d.ID || d.Decide == nil {
 		return fmt.Errorf("%w: cannot replace %q with %q", ErrDefinition, id, d.ID)
 	}
-	d.Context = slices.Concat(b.defs[i].Context, d.Context)
+	if d.Context == nil {
+		d.Context = slices.Clone(b.defs[i].Context)
+	}
 	b.defs[i] = d
 	return nil
 }
@@ -131,7 +141,7 @@ func (b *Builder) Remove(id string) error {
 	if i < 0 {
 		return fmt.Errorf("%w: unknown plugin %q", ErrDefinition, id)
 	}
-	if b.defs[i].Section != "" {
+	if len(b.defs[i].ActivationKeys) != 0 {
 		b.removed = append(b.removed, b.defs[i])
 	}
 	b.defs = slices.Delete(b.defs, i, i+1)
@@ -166,19 +176,10 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 			return nil, &LifecycleError{ErrConfig, "load", "config", err}
 		}
 	}
-	for _, d := range b.removed {
-		if !cfg.Supplied(d.Section) {
-			continue
-		}
-		spec, err := decide(d, &cfg)
-		if err != nil {
-			return nil, err
-		}
-		if spec.Enabled && !spec.Fallback {
-			return nil, fmt.Errorf("%w: removed plugin %s is enabled by section %s", ErrConfig, d.ID, d.Section)
-		}
+	if err := b.checkRemoved(&cfg); err != nil {
+		return nil, err
 	}
-	g, err := compile(ctx, b.defs, &cfg)
+	g, err := compile(ctx, b.defs, &cfg, b.opts.budget())
 	if err != nil {
 		return nil, err
 	}
@@ -186,4 +187,30 @@ func (b *Builder) Build(ctx context.Context) (*Runtime, error) {
 		return nil, err
 	}
 	return newRuntime(b.opts, g), nil
+}
+
+func (b *Builder) checkRemoved(cfg *config.Config) error {
+	// 共享同一个启用开关的定义只有全部移除后才构成冲突。
+	owners := make(map[string]bool)
+	for _, d := range b.defs {
+		for _, key := range d.ActivationKeys {
+			owners[strings.ToLower(key)] = true
+		}
+	}
+	for _, d := range b.removed {
+		index := slices.IndexFunc(d.ActivationKeys, func(key string) bool {
+			return cfg.Supplied(key) && !owners[strings.ToLower(key)]
+		})
+		if index < 0 {
+			continue
+		}
+		spec, err := decide(d, cfg)
+		if err != nil {
+			return err
+		}
+		if spec.Enabled && !spec.Fallback {
+			return fmt.Errorf("%w: removed plugin %s is enabled by %s", ErrConfig, d.ID, d.ActivationKeys[index])
+		}
+	}
+	return nil
 }

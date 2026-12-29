@@ -62,6 +62,12 @@ func unit(id string, u plugin.Unit, after ...string) plugin.Definition {
 	return plugin.Fixed(id, plugin.Spec{Enabled: true, After: after, New: func() plugin.Unit { return u }})
 }
 
+func closeBefore(d plugin.Definition, id string) plugin.Definition {
+	spec, _ := d.Select(nil)
+	spec.CloseBefore = []string{id}
+	return plugin.Fixed(d.ID, spec)
+}
+
 func build(t *testing.T, o Options, defs ...plugin.Definition) *Runtime {
 	t.Helper()
 	b := New(o)
@@ -97,7 +103,7 @@ func TestPartialInitRollback(t *testing.T) {
 			}
 			return cause
 		}, close: func() error { closed = append(closed, "b"); return cleanup }}, "a")
-		r := build(t, Options{}, a, b)
+		r := build(t, Options{}, a, closeBefore(b, "a"))
 		err := r.Run(t.Context())
 		if !errors.Is(err, cause) || !errors.Is(err, cleanup) || !slices.Equal(closed, []string{"b", "a"}) {
 			t.Fatalf("%v %v", err, closed)
@@ -118,8 +124,15 @@ func TestHTTPAndWorkerGate(t *testing.T) {
 				}
 				return ln, err
 			}}
+			held, finishRequest := make(chan struct{}), make(chan struct{})
 			handler := plugin.Fixed("handler", plugin.Value(httpserver.Handler, nil, func(context.Context, plugin.Scope) (http.Handler, error) {
-				return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }), nil
+				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.URL.Path == "/hold" {
+						close(held)
+						<-finishRequest
+					}
+					w.WriteHeader(204)
+				}), nil
 			}, nil))
 			server := plugin.Fixed("http", plugin.Spec{Enabled: true, Requires: []plugin.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return listener }})
 			other := unit("worker", &testUnit{
@@ -176,6 +189,16 @@ func TestHTTPAndWorkerGate(t *testing.T) {
 			}
 			wait(t, ran)
 			assertStatus(204)
+			completed := make(chan error, 1)
+			go func() {
+				c := http.Client{Timeout: 3 * time.Second}
+				response, err := c.Get(url + "/hold")
+				if err == nil {
+					_ = response.Body.Close()
+				}
+				completed <- err
+			}()
+			wait(t, held)
 			var wg sync.WaitGroup
 			for range 10 {
 				wg.Go(func() { r.RequestStop(nil) })
@@ -183,6 +206,10 @@ func TestHTTPAndWorkerGate(t *testing.T) {
 			wg.Wait()
 			wait(t, draining)
 			assertStatus(503)
+			close(finishRequest)
+			if err := <-completed; err != nil {
+				t.Fatal(err)
+			}
 			close(resume)
 			wait(t, r.done)
 			if err := r.Wait(t.Context()); err != nil {
@@ -318,12 +345,12 @@ func TestStartPanicAndJoinedFailure(t *testing.T) {
 	cleanup := errors.New("failed close")
 	var order []string
 	r := build(t, Options{}, unit("base", &testUnit{close: func() error { order = append(order, "base"); return nil }}),
-		unit("consumer", &testUnit{start: func(g plugin.Tasks) error {
+		closeBefore(unit("consumer", &testUnit{start: func(g plugin.Tasks) error {
 			if err := g.Serve("serve", func(w plugin.Work) error { <-w.Active.Done(); return nil }); err != nil {
 				return err
 			}
 			panic(failed)
-		}, close: func() error { order = append(order, "consumer"); return cleanup }}, "base"))
+		}, close: func() error { order = append(order, "consumer"); return cleanup }}, "base"), "base"))
 	err := r.Run(t.Context())
 	if !errors.Is(err, failed) || !errors.Is(err, cleanup) || !slices.Equal(order, []string{"consumer", "base"}) {
 		t.Fatalf("%v: %v", order, err)
@@ -350,6 +377,7 @@ func TestInflightHTTPFinishesBeforeDatabaseClose(t *testing.T) {
 		}), nil
 	}, nil)
 	spec.After = []string{"db"}
+	spec.CloseBefore = []string{"db"}
 	ln := &httpserver.Listener{Server: &http.Server{}, Listen: func(ctx context.Context, network, _ string) (net.Listener, error) {
 		l, err := (&net.ListenConfig{}).Listen(ctx, network, "127.0.0.1:0")
 		if err == nil {

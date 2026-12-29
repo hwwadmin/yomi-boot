@@ -22,12 +22,7 @@ func Managed(group task.Loops) Schedule {
 		}
 		return group.Loop(c.Name, func(w task.Work) error {
 			return loop(w.Intake, c, func() (bool, error) {
-				done, ok := w.Admit()
-				if !ok {
-					return false, context.Canceled
-				}
-				defer done()
-				return runTick(w.Active, c, fn, f)
+				return runTick(w, c, fn, f)
 			})
 		})
 	}

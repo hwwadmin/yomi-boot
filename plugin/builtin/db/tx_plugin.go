@@ -18,7 +18,7 @@ func TxDefinition() plugin.Definition {
 			return plugin.Disabled(SectionKey + ".enabled=false")
 		}
 		return LocalTx()
-	})
+	}).ActivatedBy()
 }
 
 // LocalTx 为自定义数据源创建本地事务执行器。数据源所有者负责管理连接池。

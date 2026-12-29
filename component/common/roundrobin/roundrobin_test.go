@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/core/task"
+
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
@@ -204,7 +206,7 @@ func TestTick_unlockAfterPanic(t *testing.T) {
 	cfg := Simple("test-unlock-panic", 50*time.Millisecond)
 	ctx := context.Background()
 
-	executed, err := tick(ctx, cfg, func(context.Context) error {
+	executed, err := tick(task.Work{Intake: ctx, Active: ctx}, cfg, func(context.Context) error {
 		panic("task panic")
 	}, factory, nil)
 	if err != nil {
@@ -257,7 +259,7 @@ func TestTick_cancelsTaskOnLockLost(t *testing.T) {
 
 	cfg := Simple("test-tick-lock-lost", 50*time.Millisecond)
 	canceled := make(chan struct{})
-	executed, err := tick(context.Background(), cfg, func(ctx context.Context) error {
+	executed, err := tick(task.Work{Intake: t.Context(), Active: t.Context()}, cfg, func(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			close(canceled)
@@ -299,7 +301,7 @@ func TestTick_maxRunDurationCancelsTask(t *testing.T) {
 	cfg := Simple("test-max-run-duration", 50*time.Millisecond)
 	cfg.MaxRunDuration = 150 * time.Millisecond
 	canceled := make(chan struct{})
-	executed, err := tick(context.Background(), cfg, func(ctx context.Context) error {
+	executed, err := tick(task.Work{Intake: t.Context(), Active: t.Context()}, cfg, func(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			close(canceled)
@@ -340,7 +342,7 @@ func TestTick_zeroMaxRunDurationOverridesFactoryDefault(t *testing.T) {
 
 	cfg := Simple("test-zero-max-run-duration", 50*time.Millisecond)
 	canceled := make(chan struct{})
-	executed, err := tick(context.Background(), cfg, func(ctx context.Context) error {
+	executed, err := tick(task.Work{Intake: t.Context(), Active: t.Context()}, cfg, func(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			close(canceled)

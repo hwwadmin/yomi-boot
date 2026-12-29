@@ -54,6 +54,9 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	for _, key := range rootKeys {
 		cfg.supplied[key] = true
 	}
+	for _, key := range v.AllKeys() {
+		cfg.supplied[sectionKey(key)] = true
+	}
 	for i, s := range reg.sections {
 		key := sectionKey(s.Key())
 		target := cloneSetting(reg.defaults[i]).Interface()

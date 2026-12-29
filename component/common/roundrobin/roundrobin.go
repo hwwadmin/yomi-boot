@@ -14,6 +14,7 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
+	work "github.com/hwwadmin/yomi-boot/component/core/task"
 )
 
 const (
@@ -72,7 +73,7 @@ func validateStartArgs(cfg Config, task Task, factory distlock.DistLockFactory) 
 
 // runLoop 轮询主循环：抢锁、执行任务、jitter 或退避，直至调度 ctx 取消
 func runLoop(ctx context.Context, cfg Config, task Task, factory distlock.DistLockFactory) error {
-	return loop(ctx, cfg, func() (bool, error) { return runTick(ctx, cfg, task, factory) })
+	return loop(ctx, cfg, func() (bool, error) { return runTick(work.Work{Intake: ctx, Active: ctx}, cfg, task, factory) })
 }
 
 func loop(ctx context.Context, cfg Config, next func() (bool, error)) error {
@@ -134,7 +135,9 @@ func shouldStopOnTickError(ctx context.Context, err error) bool {
 
 // tick 执行一轮抢锁与任务调度；executed 表示是否成功持执行锁完成任务。
 // execLockOpts 为 nil 时使用默认执行锁（TTL、看门狗、Config.MaxRunDuration）；非 nil 时整组替换，仅测试用来缩短持锁时间。
-func tick(ctx context.Context, cfg Config, task Task, factory distlock.DistLockFactory, execLockOpts []distlock.LockOption) (executed bool, err error) {
+func tick(w work.Work, cfg Config, task Task, factory distlock.DistLockFactory, execLockOpts []distlock.LockOption) (executed bool, err error) {
+	// 锁竞争和休眠尚未进入业务，不占用排空预算。
+	ctx := w.Intake
 	// 抢频率锁，控制轮询频率
 	freqLock := factory.GetLock(
 		frequencyLockKey(cfg.Name),
@@ -151,6 +154,14 @@ func tick(ctx context.Context, cfg Config, task Task, factory distlock.DistLockF
 		}
 		return false, nil
 	}
+
+	// 未准入就停机时归还频率锁，避免下一实例空等整个轮询周期。
+	admitted := false
+	defer func() {
+		if !admitted && w.Admit != nil && (w.Intake.Err() != nil || errors.Is(err, context.Canceled)) {
+			unlock(ctx, cfg.Name, freqLock)
+		}
+	}()
 
 	// 抢执行锁，保证集群互斥
 	execOpts := execLockOpts
@@ -174,18 +185,27 @@ func tick(ctx context.Context, cfg Config, task Task, factory distlock.DistLockF
 		return false, nil
 	}
 
+	// 先注册解锁，随后重新检查准入。退出计数一定在解锁之后释放。
+	var done func()
+	defer func() {
+		if done != nil {
+			done()
+		}
+	}()
 	// panic 时仍须释放执行锁并停止看门狗，否则 goroutine 崩溃且锁无法释放。
 	// Unlock 瞬时失败（含 BackgroundWithTimeout 的 DeadlineExceeded）只打日志、不冒泡：
 	// 任务可能已成功，锁随 TTL 过期即可；冒泡曾导致 runLoop 误把 DeadlineExceeded 当停机信号。
-	defer func() {
-		unlockCtx, cancel := appctx.BackgroundWithTimeout(5 * time.Second)
-		defer cancel()
-		unlockErr := execLock.Unlock(unlockCtx)
-		if unlockErr != nil && !errors.Is(unlockErr, distlock.ErrLockNotHeld) {
-			logger.Error(ctx, fmt.Sprintf("RoundRobin[%s] unlock failed", cfg.Name), "error", unlockErr)
-		}
-	}()
+	defer unlock(ctx, cfg.Name, execLock)
 
+	if w.Admit != nil {
+		release, ok := w.Admit()
+		if !ok {
+			return false, context.Canceled
+		}
+		done = release
+	}
+	admitted = true
+	ctx = w.Active
 	// 锁丢失时 cancel runCtx，让 Task 可感知并尽快退出，避免多实例并发跑同一任务
 	runCtx, stop := distlock.BindHeldContext(ctx, execLock)
 	defer stop()
@@ -199,6 +219,14 @@ func tick(ctx context.Context, cfg Config, task Task, factory distlock.DistLockF
 		logger.Warn(ctx, "roundrobin.task.timeout", "name", cfg.Name, "max_run_duration", cfg.MaxRunDuration.String())
 	}
 	return true, nil
+}
+
+func unlock(ctx context.Context, name string, lock distlock.Lock) {
+	unlockCtx, cancel := appctx.BackgroundWithTimeout(5 * time.Second)
+	defer cancel()
+	if err := lock.Unlock(unlockCtx); err != nil && !errors.Is(err, distlock.ErrLockNotHeld) {
+		logger.Error(ctx, fmt.Sprintf("RoundRobin[%s] unlock failed", name), "error", err)
+	}
 }
 
 // runTaskSafely 执行任务并 recover panic，避免未捕获 panic 导致进程退出
@@ -282,11 +310,11 @@ func stopTimer(timer *time.Timer) {
 }
 
 // runTick 将锁工厂、抢锁和延迟释放的 panic 限制在本轮，并沿用失败退避。
-func runTick(ctx context.Context, cfg Config, task Task, factory distlock.DistLockFactory) (executed bool, err error) {
+func runTick(w work.Work, cfg Config, task Task, factory distlock.DistLockFactory) (executed bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = errors.Newf("轮询 %s 调度异常: %v\n%s", cfg.Name, r, debug.Stack())
 		}
 	}()
-	return tick(ctx, cfg, task, factory, nil)
+	return tick(w, cfg, task, factory, nil)
 }

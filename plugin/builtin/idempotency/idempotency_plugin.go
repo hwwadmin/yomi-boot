@@ -27,7 +27,7 @@ func Definition() plugin.Definition {
 				return &cleaner{cfg: c.ToConfig()}
 			},
 		}
-	})
+	}).ActivatedBy(SectionKey + ".stale_cleaner_enabled")
 }
 
 type cleaner struct {

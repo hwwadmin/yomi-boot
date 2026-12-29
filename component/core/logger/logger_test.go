@@ -459,7 +459,7 @@ func TestLoggerAPIAndEncoderEdges(t *testing.T) {
 	ErrorWithoutCtx("error")
 	Access(context.Background(), "access")
 	write(context.Background(), zapcore.DPanicLevel, "unexpected")
-	if dropTraceparent(nil) != nil || keepCallerTraceparent(nil) != nil || kvToFields() != nil {
+	if fieldsWithTrace(context.Background(), nil) != nil || kvToFields() != nil {
 		t.Fatal("空字段应返回 nil")
 	}
 	if accessLogger(context.Background()) == nil || infoLogger(context.Background()) == nil || errorLogger(context.Background()) == nil || debugLogger(context.Background()) == nil || fallbackLogger() == nil {

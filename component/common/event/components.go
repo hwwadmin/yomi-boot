@@ -9,14 +9,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
-
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/outbox"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
+	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
@@ -44,7 +43,12 @@ type Components struct {
 	Publisher      *Publisher
 	Receiver       *Receiver
 	NormalReceiver *NormalReceiver
-	cfg            cfg.Runtime
+	*Scheduler
+}
+
+// Scheduler 只管理后台投递、重投和清理，不拥有调用方的数据库或消息代理。
+type Scheduler struct {
+	cfg cfg.Runtime
 
 	outboxRepo       *repo.OutboxRepo
 	dlqHandler       *outbox.DlqHandler
@@ -67,25 +71,92 @@ var _ io.Closer = (*Components)(nil)
 
 // NewComponents 创建消息队列事件组件（按 publisher/consumer 开关装配）
 func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
+	scheduler, err := NewScheduler(deps, eventCfg)
+	if err != nil {
+		return nil, err
+	}
+	c := &Components{Scheduler: scheduler}
+	if eventCfg.OutboxEnabled {
+		c.Publisher = NewPublisher(c.outboxRepo, c.cfg, deps.IDGenerator, deps.DbType)
+	}
+	if eventCfg.InboxEnabled {
+		c.Receiver, err = newInboxReceiver(deps, c.cfg)
+		if err != nil {
+			return nil, err
+		}
+		c.NormalReceiver = NewNormalReceiver()
+	}
+	return c, nil
+}
+
+// NewOutboxPublisher 只写发件箱，不创建投递任务或连接消息代理。
+func NewOutboxPublisher(deps Deps, eventCfg Config) (*Publisher, error) {
+	if !eventCfg.OutboxEnabled {
+		return nil, errors.New("event: 发布侧未启用")
+	}
+	runtime, err := deps.runtime(eventCfg)
+	if err != nil {
+		return nil, err
+	}
+	return NewPublisher(repo.NewOutboxRepo(deps.DB), runtime, deps.IDGenerator, deps.DbType), nil
+}
+
+// NewInboxReceiver 只装配收件与幂等处理，重投由调度器单独负责。
+func NewInboxReceiver(deps Deps, eventCfg Config) (*Receiver, error) {
+	if !eventCfg.InboxEnabled {
+		return nil, errors.New("event: 消费侧未启用")
+	}
+	runtime, err := deps.runtime(eventCfg)
+	if err != nil {
+		return nil, err
+	}
+	return newInboxReceiver(deps, runtime)
+}
+
+func newInboxReceiver(deps Deps, runtime cfg.Runtime) (*Receiver, error) {
+	if deps.DistLockFactory == nil {
+		return nil, errors.New("event: 分布式锁工厂未初始化")
+	}
+	if deps.Redis == nil {
+		return nil, errors.New("event: Redis 服务未初始化")
+	}
+	return NewReceiver(repo.NewInboxRepo(deps.DB), repo.NewInboxDlqRepo(deps.DB), deps.TxExecutor, deps.DistLockFactory, deps.Redis, runtime, deps.IDGenerator), nil
+}
+
+func (deps Deps) runtime(eventCfg Config) (cfg.Runtime, error) {
 	if !eventCfg.AnyEnabled() {
-		return nil, errors.New("event: 发布侧与消费侧均未启用")
+		return cfg.Runtime{}, errors.New("event: 发布侧与消费侧均未启用")
 	}
 	if deps.DB == nil {
-		return nil, errors.New("event: 数据库未初始化")
+		return cfg.Runtime{}, errors.New("event: 数据库未初始化")
 	}
 	if tx.IsTransaction(deps.DB) {
-		return nil, ErrTransactionMismatch
+		return cfg.Runtime{}, ErrTransactionMismatch
 	}
 	if deps.TxExecutor == nil {
-		return nil, errors.New("event: 事务执行器未初始化")
+		return cfg.Runtime{}, errors.New("event: 事务执行器未初始化")
 	}
 	if local, ok := deps.TxExecutor.(*tx.LocalRunner); ok && !local.UsesRoot(deps.DB) {
-		return nil, ErrTransactionMismatch
+		return cfg.Runtime{}, ErrTransactionMismatch
 	}
 	if deps.IDGenerator == nil {
-		return nil, errors.New("event: ID 生成器未初始化")
+		return cfg.Runtime{}, errors.New("event: ID 生成器未初始化")
 	}
 	if err := eventCfg.InboxReplay.Validate(); err != nil {
+		return cfg.Runtime{}, err
+	}
+	runtime := runtimeFrom(eventCfg, deps.AppName)
+	if err := validateServiceNameLen(runtime.ServiceName); err != nil {
+		return cfg.Runtime{}, errors.Wrap(err, "event")
+	}
+
+	return runtime, nil
+}
+
+// NewScheduler 只构建调度所需的仓储和处理器，不创建业务发布者或接收者。
+func NewScheduler(deps Deps, eventCfg Config) (*Scheduler, error) {
+	runtime, err := deps.runtime(eventCfg)
+	if err != nil {
 		return nil, err
 	}
 	if eventCfg.InboxEnabled && eventCfg.InboxReplay == ReplayRequired && deps.KafkaPublisher == nil {
@@ -97,11 +168,7 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 		}
 	}
 
-	runtime := runtimeFrom(eventCfg, deps.AppName)
-	if err := validateServiceNameLen(runtime.ServiceName); err != nil {
-		return nil, errors.Wrap(err, "event")
-	}
-	c := &Components{
+	c := &Scheduler{
 		cfg:         runtime,
 		txExecutor:  deps.TxExecutor,
 		lockFactory: deps.DistLockFactory,
@@ -114,7 +181,6 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 			return nil, errors.New("event: Kafka 发布者未初始化")
 		}
 		dlqRepo := repo.NewOutboxDlqRepo(deps.DB)
-		c.Publisher = NewPublisher(outboxRepo, runtime, deps.IDGenerator, deps.DbType)
 		c.outboxRepo = outboxRepo
 		c.dlqHandler = outbox.NewDlqHandler(
 			runtime, outboxRepo, dlqRepo, deps.KafkaPublisher, deps.TxExecutor, deps.IDGenerator,
@@ -123,21 +189,12 @@ func NewComponents(deps Deps, eventCfg Config) (*Components, error) {
 	}
 
 	if runtime.InboxEnabled {
-		if deps.DistLockFactory == nil {
-			return nil, errors.New("event: 分布式锁工厂未初始化")
-		}
-		if deps.Redis == nil {
-			return nil, errors.New("event: Redis 服务未初始化")
-		}
 		inboxDlqRepo := repo.NewInboxDlqRepo(deps.DB)
-		c.Receiver = NewReceiver(
-			inboxRepo, inboxDlqRepo, deps.TxExecutor, deps.DistLockFactory, deps.Redis, runtime, deps.IDGenerator,
-		)
 		c.skipInboxReplay = eventCfg.InboxReplay == ReplayOff || deps.KafkaPublisher == nil
 		if !c.skipInboxReplay {
 			c.inboxDlqHandler = NewInboxDlqHandler(runtime, inboxDlqRepo, inboxRepo, deps.KafkaPublisher)
 		}
-		c.NormalReceiver = NewNormalReceiver()
+
 	}
 
 	if runtime.OutboxCleanup.Enabled || runtime.InboxCleanup.Enabled {
@@ -169,7 +226,7 @@ func NewAndStart(deps Deps, eventCfg Config) (c *Components, err error) {
 
 // Start 启动事件后台任务（发件箱抓取/发送/超时回收/DLQ，收件箱死信重投，过期数据清理）。
 // 任一后台任务启动失败时取消已启动任务。父上下文结束后可重新 Start，显式 Close 后不可复用。
-func (c *Components) Start(parentCtx context.Context) error {
+func (c *Scheduler) Start(parentCtx context.Context) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -211,7 +268,7 @@ func (c *Components) Start(parentCtx context.Context) error {
 }
 
 // Prepare 登记受应用管理的任务。调用方须在所有轮询退出后关闭组件。
-func (c *Components) Prepare(active context.Context, schedule roundrobin.Schedule) error {
+func (c *Scheduler) Prepare(active context.Context, schedule roundrobin.Schedule) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.started || c.closed {
@@ -229,7 +286,7 @@ func (c *Components) Prepare(active context.Context, schedule roundrobin.Schedul
 }
 
 // Drain 在停止轮询和完成在途抓取后等待发送与状态回写。
-func (c *Components) Drain(ctx context.Context) error {
+func (c *Scheduler) Drain(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.processor != nil {
@@ -238,7 +295,7 @@ func (c *Components) Drain(ctx context.Context) error {
 	return nil
 }
 
-func (c *Components) scheduleTasks(runCtx context.Context, schedule roundrobin.Schedule) error {
+func (c *Scheduler) scheduleTasks(runCtx context.Context, schedule roundrobin.Schedule) error {
 	if c.cfg.OutboxEnabled {
 		if c.processor == nil {
 			processor, err := outbox.NewProcessor(
@@ -286,7 +343,7 @@ func (c *Components) scheduleTasks(runCtx context.Context, schedule roundrobin.S
 }
 
 // ResetDlqRetryCountInTimeRange 将指定创建时间范围内的 DLQ 重试计数清零，供人工恢复
-func (c *Components) ResetDlqRetryCountInTimeRange(ctx context.Context, from, to time.Time) (int64, error) {
+func (c *Scheduler) ResetDlqRetryCountInTimeRange(ctx context.Context, from, to time.Time) (int64, error) {
 	if c.dlqHandler == nil {
 		return 0, errors.New("event: 发布侧未启用，无 DLQ 能力")
 	}
@@ -294,14 +351,14 @@ func (c *Components) ResetDlqRetryCountInTimeRange(ctx context.Context, from, to
 }
 
 // Close 停止事件后台任务并释放资源
-func (c *Components) Close() error {
+func (c *Scheduler) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
 	return c.stopLocked()
 }
 
-func (c *Components) stopLocked() error {
+func (c *Scheduler) stopLocked() error {
 	var err error
 	if c.cancel != nil {
 		c.cancel()

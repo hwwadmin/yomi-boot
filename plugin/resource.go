@@ -35,3 +35,11 @@ func Value[T any](k Key[T], needs []Port, open func(context.Context, Scope) (T, 
 		return r
 	}}
 }
+
+// MonitoredResource 在 Open 成功时登记周期健康探针，由宿主统一管理时限和退出。
+type MonitoredResource struct {
+	Resource
+	Probe func(context.Context) error
+}
+
+func (r *MonitoredResource) Health(ctx context.Context) error { return r.Probe(ctx) }

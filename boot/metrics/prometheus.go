@@ -21,6 +21,7 @@ func WritePrometheus(out io.Writer, s app.Snapshot) error {
 		line("%s %v", name, value)
 	}
 	scalar("app_ready", "gauge", flag(s.Ready))
+	scalar("app_degraded", "gauge", flag(s.Degraded))
 	line("# TYPE app_inflight gauge")
 	ids := make([]string, 0, len(s.Inflight))
 	for id := range s.Inflight {
@@ -29,6 +30,16 @@ func WritePrometheus(out io.Writer, s app.Snapshot) error {
 	slices.Sort(ids)
 	for _, id := range ids {
 		line("app_inflight{plugin=%q} %d", id, s.Inflight[id])
+	}
+	line("# TYPE app_tasks gauge")
+	for _, id := range ids {
+		line("app_tasks{plugin=%q} %d", id, s.Tasks[id])
+	}
+	line("# TYPE plugin_healthy gauge")
+	for _, id := range ids {
+		if h, ok := s.Health[id]; ok {
+			line("plugin_healthy{plugin=%q} %d", id, flag(h.Healthy))
+		}
 	}
 	scalar("shutdown_unfinished_total", "counter", len(s.Busy))
 	scalar("observer_dropped_total", "counter", s.DroppedEvents)

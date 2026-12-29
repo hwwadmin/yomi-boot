@@ -232,3 +232,69 @@ func TestOptionalProviderFailureAbortsInit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSeparateCloseOrder(t *testing.T) {
+	a := closeBefore(unit("a", &testUnit{}), "b")
+	b := unit("b", &testUnit{}, "a")
+	p := build(t, Options{}, b, a).Plan()
+	if p.Steps[0].ID != "a" || !reflect.DeepEqual(p.CloseOrder, []string{"a", "b"}) {
+		t.Fatal(p)
+	}
+	builder := New(Options{})
+	if err := builder.Use(a, closeBefore(b, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := builder.Build(t.Context()); !errors.Is(err, ErrCycle) || !strings.Contains(err.Error(), "close_before") || strings.Contains(err.Error(), "after") {
+		t.Fatal(err)
+	}
+}
+
+func TestScopedConfigAndReplacementContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "demo.yml")
+	if err := os.WriteFile(path, []byte("a: {value: one}\nb: {value: two}\nc: {value: three}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	type section struct{ Value string }
+	b := New(Options{ConfigPath: path})
+	for _, name := range []string{"a", "b", "c"} {
+		if err := b.Section(func() config.Section { return config.NewSection(name, &section{}, nil) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scoped := plugin.Definition{ID: "reader", Sections: []string{"b", "a"}, Decide: func(c *config.Config) (plugin.Spec, error) {
+		if !reflect.DeepEqual(c.Keys(), []string{"a", "b"}) || c.Has("c") || c.Supplied("c.value") || !c.Supplied("b.value") {
+			t.Fatal(c.Keys())
+		}
+		config.MustSection[section](c, "a").Value = "changed"
+		return plugin.Disabled("ok"), nil
+	}}
+	second := plugin.Configured("second", "a", func(c *section) plugin.Spec {
+		if c.Value != "one" {
+			t.Fatal(c)
+		}
+		return plugin.Disabled("ok")
+	})
+	key := plugin.Define[plugin.ContextBinder]("preset")
+	original := def("target", nil, nil)
+	original.Context = []plugin.Key[plugin.ContextBinder]{key}
+	if err := b.Use(scoped, second, original); err != nil {
+		t.Fatal(err)
+	}
+	for _, keys := range [][]plugin.Key[plugin.ContextBinder]{{key}, {key}, {}, nil} {
+		d := def("target", nil, nil)
+		d.Context = keys
+		if err := b.Replace("target", d); err != nil {
+			t.Fatal(err)
+		}
+		if len(b.defs[b.index("target")].Context) != len(keys) {
+			t.Fatal(keys)
+		}
+	}
+	r, err := b.Build(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Plan().Steps[0].Optional) != 0 {
+		t.Fatal(r.Plan())
+	}
+}

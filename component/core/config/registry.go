@@ -94,7 +94,7 @@ type Config struct {
 	order    []string
 }
 
-// Supplied 只报告实际出现在文件中的根段，区别于注册时注入的默认值。
+// Supplied 只报告实际出现在文件中的根段或叶子字段路径，区别于注册时注入的默认值。
 func (c *Config) Supplied(key string) bool { return c != nil && c.supplied[sectionKey(key)] }
 
 // Has 判断配置是否包含指定根 key

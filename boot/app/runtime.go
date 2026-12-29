@@ -16,6 +16,7 @@ type State string
 
 // PhaseResult 只保留有限的阶段结果。原始错误仅通过事件和终态返回。
 type PhaseResult struct {
+	Outcome         PhaseOutcome
 	StartedAt       time.Time
 	ErrorCode       string
 	PluginID, Phase string
@@ -38,6 +39,7 @@ const (
 )
 
 type Event struct {
+	Outcome         PhaseOutcome
 	PluginID, Phase string
 	State           State
 	Inflight, Tasks int
@@ -53,7 +55,19 @@ type Blocker struct {
 	PluginID, Phase, Reason string
 	Chain                   []string
 }
+type PhaseOutcome string
+
+const (
+	HookReturned    PhaseOutcome = "returned"
+	HookInterrupted PhaseOutcome = "interrupted"
+	HookNotStarted  PhaseOutcome = "not_started"
+	WaitTimeout     PhaseOutcome = "wait_timeout"
+)
+
 type Snapshot struct {
+	Health        map[string]HealthStatus
+	Degraded      bool
+	TaskDetails   []TaskStatus
 	Blockers      []Blocker
 	Components    ComponentStats
 	Ready         bool
@@ -95,13 +109,19 @@ type node struct {
 	intake, active        context.Context
 	entered, startEntered bool
 	pending               <-chan error
+	pendingPhase          string
+	monitorDone           chan struct{}
+	drainBusy             error
 	// 以下运行期字段在 Runtime.mu 下读写。
-	phase    string
-	inflight int
-	idle     chan struct{}
-	tasks    int
-	joined   chan struct{}
-	blockers []Blocker
+	phase       string
+	inflight    int
+	idle        chan struct{}
+	tasks       int
+	joined      chan struct{}
+	blockers    []Blocker
+	taskDetails []*TaskStatus
+	taskBusy    bool
+	health      HealthStatus
 }
 
 func newRuntime(o Options, g graph) *Runtime {
@@ -132,17 +152,30 @@ func (r *Runtime) Snapshot() Snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := Snapshot{
-		Components: stats,
-		State:      r.state, Ready: r.state == Running,
-		History: slices.Clone(r.history), DroppedEvents: r.droppedEvents,
-		Inflight: make(map[string]int),
-		Tasks:    make(map[string]int),
-		Phases:   make(map[string]string),
-		Err:      r.result,
+		Components:    stats,
+		Health:        make(map[string]HealthStatus),
+		State:         r.state,
+		Ready:         r.state == Running,
+		History:       slices.Clone(r.history),
+		DroppedEvents: r.droppedEvents,
+		Inflight:      make(map[string]int),
+		Tasks:         make(map[string]int),
+		Phases:        make(map[string]string),
+		Err:           r.result,
 	}
 	for _, n := range r.nodes {
+		if !n.health.CheckedAt.IsZero() {
+			s.Health[n.id] = n.health
+			if !n.health.Healthy {
+				s.Degraded = true
+				s.Ready = false
+			}
+		}
 		s.Inflight[n.id] = n.inflight
 		s.Tasks[n.id] = n.tasks
+		for _, detail := range n.taskDetails {
+			s.TaskDetails = append(s.TaskDetails, *detail)
+		}
 		s.Phases[n.id] = n.phase
 		if len(n.blockers) > 0 {
 			for _, b := range n.blockers {
@@ -304,7 +337,11 @@ func (r *Runtime) start(ctx context.Context) error {
 	if count == 0 {
 		return fmt.Errorf("%w: no listener or worker registered", ErrConfig)
 	}
-	return r.advance(ctx, Running)
+	if err := r.advance(ctx, Running); err != nil {
+		return err
+	}
+	r.startMonitors()
+	return nil
 }
 
 func (r *Runtime) advance(ctx context.Context, state State) error {
@@ -326,6 +363,7 @@ func (r *Runtime) advance(ctx context.Context, state State) error {
 // call 不在超时时并发调用同一实例的下一个钩子。pending 由关闭路径继续观察。
 func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() error) (err error) {
 	t := time.Now()
+	outcome := HookReturned
 	r.mu.Lock()
 	n.phase = phase
 	r.mu.Unlock()
@@ -337,9 +375,10 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 			}
 			err = &LifecycleError{code, phase, n.id, err}
 		}
-		r.record(n, phase, t, err)
+		r.record(n, phase, t, outcome, err)
 	}()
 	if err = ctx.Err(); err != nil {
+		outcome = HookNotStarted
 		return err
 	}
 	done := make(chan error, 1)
@@ -348,12 +387,14 @@ func (r *Runtime) call(ctx context.Context, n *node, phase string, fn func() err
 	case err = <-done:
 		return err
 	case <-ctx.Done():
+		outcome = HookInterrupted
+		n.pendingPhase = phase
 		n.pending = done
 		return ctx.Err()
 	}
 }
 
-func (r *Runtime) record(n *node, phase string, started time.Time, err error) {
+func (r *Runtime) record(n *node, phase string, started time.Time, outcome PhaseOutcome, err error) {
 	duration := time.Since(started)
 	code := errorCode(err)
 	r.mu.Lock()
@@ -362,9 +403,9 @@ func (r *Runtime) record(n *node, phase string, started time.Time, err error) {
 	if err != nil {
 		n.phase = phase + ".failed"
 	}
-	r.history = append(r.history, PhaseResult{StartedAt: started, ErrorCode: code, PluginID: n.id, Phase: phase, Duration: duration, Failed: err != nil})
+	r.history = append(r.history, PhaseResult{Outcome: outcome, StartedAt: started, ErrorCode: code, PluginID: n.id, Phase: phase, Duration: duration, Failed: err != nil})
 	if r.events != nil {
-		event := Event{PluginID: n.id, Phase: phase, State: r.state, Inflight: n.inflight, Tasks: n.tasks, Duration: duration, Err: err}
+		event := Event{Outcome: outcome, PluginID: n.id, Phase: phase, State: r.state, Inflight: n.inflight, Tasks: n.tasks, Duration: duration, Err: err}
 		select {
 		case r.events <- event:
 		default:

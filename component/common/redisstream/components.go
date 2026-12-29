@@ -23,6 +23,26 @@ type Components struct {
 
 // NewComponents 基于已有 Redis 客户端创建组件；不关闭 client
 func NewComponents(ctx context.Context, cfg Config, client *redisv9.Client) (*Components, error) {
+	pub, err := NewManagedPublisher(ctx, cfg, client)
+	if err != nil {
+		return nil, err
+	}
+	return &Components{Publisher: pub, Consumer: NewConsumerManager(client, toRuntimeConfig(cfg))}, nil
+}
+
+// NewSubscriptions 只创建消费者，不为纯消费进程分配发布工作池。
+func NewSubscriptions(cfg Config, client *redisv9.Client) (*ConsumerManager, error) {
+	if client == nil {
+		return nil, errors.New("redisstream: Redis client 不能为 nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return NewConsumerManager(client, toRuntimeConfig(cfg)), nil
+}
+
+// NewManagedPublisher 仅拥有发布工作池，底层连接由调用方管理。
+func NewManagedPublisher(ctx context.Context, cfg Config, client *redisv9.Client) (ManagedPublisher, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -48,7 +68,7 @@ func NewComponents(ctx context.Context, cfg Config, client *redisv9.Client) (*Co
 		logger.Warn(ctx, "key_prefix 建议以 ':' 结尾，否则会与 stream 名直接粘连", "key_prefix", runtime.KeyPrefix)
 	}
 	logger.Info(ctx,
-		"初始化 Redis Stream 组件成功",
+		"初始化 Redis Stream 发布者成功",
 		"key_prefix", runtime.KeyPrefix,
 		"default_maxlen", runtime.DefaultMaxLen,
 		"block_ms", runtime.Block.Milliseconds(),
@@ -58,10 +78,7 @@ func NewComponents(ctx context.Context, cfg Config, client *redisv9.Client) (*Co
 		"publish_send_timeout_ms", cfg.PublishWorker.SendTimeout().Milliseconds(),
 	)
 
-	return &Components{
-		Publisher: NewAsyncPublisher(syncPublisher, publishWorker, cfg.PublishWorker.SendTimeout()),
-		Consumer:  NewConsumerManager(client, runtime),
-	}, nil
+	return NewAsyncPublisher(syncPublisher, publishWorker, cfg.PublishWorker.SendTimeout()), nil
 }
 
 // buildPublishWorkerConfig 将 Redis Stream 异步发布工作池配置转换为 worker 配置

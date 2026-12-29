@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/task"
@@ -74,20 +75,21 @@ func Collect[T any](s Scope, g Group[T]) ([]T, error) {
 
 // Definition 只声明选择逻辑。Decide 和 New 不得获取资源。
 type Definition struct {
-	fixed   bool
-	Section string               // 非空时只复制本段，移除后仍检查显式启用。
-	Context []Key[ContextBinder] // 预设的可选上下文依赖，Replace 后保留。
-	ID      string
-	Decide  func(*config.Config) (Spec, error)
+	fixed          bool
+	Sections       []string             // 非 nil 时只注入声明的配置段。
+	ActivationKeys []string             // 移除后仍需检查的显式启用键，独立于配置读取范围。
+	Context        []Key[ContextBinder] // Replace 默认继承，显式空切片清除。
+	ID             string
+	Decide         func(*config.Config) (Spec, error)
 }
 
-// Select 隔离可变配置。固定定义无需配置副本，单段定义仅能访问本段。
+// Select 隔离可变配置。固定定义无需配置副本，声明段的定义仅能访问所选段。
 func (d Definition) Select(c *config.Config) (Spec, error) {
 	switch {
 	case d.fixed:
 		return d.Decide(nil)
-	case d.Section != "":
-		return d.Decide(c.CloneSection(d.Section))
+	case d.Sections != nil:
+		return d.Decide(c.CloneSections(d.Sections...))
 	default:
 		return d.Decide(c.Clone())
 	}
@@ -105,6 +107,7 @@ const (
 type Constraint struct{ IfPresent, Require Port }
 
 type Spec struct {
+	IntakeBlock time.Duration // 显式配置的阻塞领取时长，0 使用适配器默认值。
 	Constraints []Constraint
 	Fallback    bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。
 	Entry       EntryKind
@@ -113,7 +116,8 @@ type Spec struct {
 	Provides    []Port
 	Requires    []Port
 	Optional    []Port
-	After       []string
+	After       []string // 只影响启动顺序
+	CloseBefore []string // 仅约束 Close，不传播占用和上下文
 	New         func() Unit
 }
 
@@ -162,7 +166,7 @@ func MustGet[T any](s Scope, k Key[T]) T {
 func Provide[T any](s Scope, k Key[T], v T) error { return s.Publish(k.port, v) }
 
 // ErrBusy 表示退出状态无法确认，运行时将保留本节点和资源依赖。
-// 已退出但冲刷失败的 Stop / Close 应返回普通错误。
+// 已退出但冲刷失败的 Stop / Close 应返回普通错误。只有单独的 Drain 占用可以由成功的 Stop 和任务退出解除。
 var ErrBusy = errors.New("RESOURCE_BUSY")
 
 // Unit 从进入 Init 起就可能被 Close，包括 Init 返回错误的场景。
@@ -181,9 +185,10 @@ type Starter interface {
 	Start(context.Context, Tasks) error
 }
 type (
-	Checker interface{ Check(context.Context) error }
-	Drainer interface{ Drain(context.Context) error }
-	Stopper interface{ Stop(context.Context) error }
+	HealthChecker interface{ Health(context.Context) error }
+	Checker       interface{ Check(context.Context) error }
+	Drainer       interface{ Drain(context.Context) error }
+	Stopper       interface{ Stop(context.Context) error }
 )
 
 // Tasks.Serve 立即启动监听，Loop 在应用就绪后才放行。常驻任务退出会通知应用。

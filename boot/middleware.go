@@ -30,7 +30,7 @@ func standardMiddleware() []plugin.Definition {
 				return plugin.Disabled("cors.enabled=false")
 			}
 			return server.Middleware(100, nil, func(plugin.Scope) gin.HandlerFunc { return cors.Middleware(c.ToConfig()) })
-		}),
+		}).ActivatedBy(corsplugin.SectionKey + ".enabled"),
 		plugin.Fixed("http.trace", server.Middleware(200, nil, func(plugin.Scope) gin.HandlerFunc { return gintrace.Middleware() })),
 		sectionMiddleware("http.record", httprecordplugin.SectionKey, func(c *httprecordplugin.BootConfig) plugin.Spec {
 			if !c.EnabledOrDefault() {
@@ -42,8 +42,11 @@ func standardMiddleware() []plugin.Definition {
 			})
 		}),
 		sectionMiddleware("http.access", loggerplugin.SectionKey, func(c *loggerplugin.BootConfig) plugin.Spec {
+			if !c.ToConfig().Access.EnabledOrDefault() {
+				return plugin.Disabled("log.access.enabled=false")
+			}
 			return server.Middleware(400, []plugin.Port{base.Log.Port()}, func(plugin.Scope) gin.HandlerFunc { return ginlog.Middleware(c.ToConfig().Access) })
-		}),
+		}).ActivatedBy(loggerplugin.SectionKey + ".access.enabled"),
 		plugin.Fixed("http.recovery", server.Middleware(500, nil, func(plugin.Scope) gin.HandlerFunc { return handler.Recovery() })),
 		plugin.Configured("http.guard", routerplugin.SectionKey, func(c *routerplugin.BootConfig) plugin.Spec {
 			return server.Middleware(600, nil, func(plugin.Scope) gin.HandlerFunc { return httpguard.Middleware(c.ToConfig()) })
@@ -64,7 +67,7 @@ func standardMiddleware() []plugin.Definition {
 }
 
 func sectionMiddleware[T any](id, key string, selectSpec func(*T) plugin.Spec) plugin.Definition {
-	return plugin.Definition{ID: id, Section: key, Decide: func(c *config.Config) (plugin.Spec, error) {
+	return plugin.Definition{ID: id, Sections: []string{key}, Decide: func(c *config.Config) (plugin.Spec, error) {
 		if !c.Has(key) {
 			return plugin.Disabled(key + " section removed"), nil
 		}

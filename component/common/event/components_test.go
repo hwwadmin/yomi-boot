@@ -530,17 +530,17 @@ func (edgePublisher) PublishBatchAsync(context.Context, []yomikafka.PublishReque
 func (edgePublisher) PublishJSONAsync(context.Context, string, string, any) error { return nil }
 func (edgePublisher) Close() error                                                { return nil }
 
-func TestComponents_StartGuards(t *testing.T) {
-	skipped := &Components{lockFactory: stubDistLockFactory{}, cfg: cfg.Runtime{InboxEnabled: true}}
+func TestScheduler_StartGuards(t *testing.T) {
+	skipped := &Scheduler{lockFactory: stubDistLockFactory{}, cfg: cfg.Runtime{InboxEnabled: true}}
 	if err := skipped.Start(context.TODO()); err == nil {
 		t.Fatal("缺少收件箱死信处理器应失败")
 	}
 
-	outboxComp := &Components{lockFactory: stubDistLockFactory{}, cfg: cfg.Runtime{OutboxEnabled: true}}
+	outboxComp := &Scheduler{lockFactory: stubDistLockFactory{}, cfg: cfg.Runtime{OutboxEnabled: true}}
 	if err := outboxComp.Start(context.Background()); err == nil {
 		t.Fatal("缺少发件箱依赖应失败")
 	}
-	preset := &Components{
+	preset := &Scheduler{
 		lockFactory: stubDistLockFactory{},
 		processor:   &outbox.Processor{},
 		cfg:         cfg.Runtime{OutboxEnabled: true, FetchFrequency: time.Millisecond},
@@ -548,7 +548,7 @@ func TestComponents_StartGuards(t *testing.T) {
 	if err := preset.Start(context.Background()); err == nil {
 		t.Fatal("过短的抓取频率应拒绝启动")
 	}
-	replay := &Components{
+	replay := &Scheduler{
 		lockFactory: stubDistLockFactory{},
 		cfg:         cfg.Runtime{InboxEnabled: true},
 		inboxDlqHandler: &InboxDlqHandler{
@@ -563,9 +563,9 @@ func TestComponents_StartGuards(t *testing.T) {
 	}
 }
 
-func TestComponents_StartPartialFailures(t *testing.T) {
+func TestScheduler_StartPartialFailures(t *testing.T) {
 	ctx := context.Background()
-	comp := &Components{
+	comp := &Scheduler{
 		cfg: cfg.Runtime{
 			ServiceName:    "svc",
 			OutboxEnabled:  true,
@@ -579,7 +579,7 @@ func TestComponents_StartPartialFailures(t *testing.T) {
 		t.Fatal("死信轮询频率非法时应启动失败")
 	}
 
-	retain := &Components{
+	retain := &Scheduler{
 		lockFactory: stubDistLockFactory{},
 		retentionCleaner: NewRetentionCleaner(cfg.Runtime{
 			ServiceName:   "svc",

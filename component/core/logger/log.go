@@ -2,10 +2,6 @@ package logger
 
 import (
 	"context"
-	"fmt"
-	"strings"
-
-	"github.com/hwwadmin/yomi-boot/component/core/traceid"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -53,15 +49,21 @@ func ErrorWithoutCtx(msg string, keysAndValues ...any) {
 
 // Access 写入 access 文件日志（不进入 info/error/debug 文件）
 func Access(ctx context.Context, msg string, keysAndValues ...any) {
-	keysAndValues = Masking(ctx).MaskKV(keysAndValues...)
-	fields := withTraceparent(ctx, kvToFields(keysAndValues...))
+	keysAndValues = fieldsWithTrace(ctx, Masking(ctx).MaskKV(keysAndValues...))
+	if dispatch(ctx, LevelAccess, msg, keysAndValues) {
+		return
+	}
+	fields := kvToFields(keysAndValues...)
 	accessLogger(ctx).Info(msg, fields...)
 }
 
 // write 写入指定级别日志。上下文有链路时写入那条 traceparent；没有时保留调用方传入的非空 traceparent。
 func write(ctx context.Context, level zapcore.Level, msg string, keysAndValues ...any) {
-	keysAndValues = Masking(ctx).MaskKV(keysAndValues...)
-	fields := withTraceparent(ctx, kvToFields(keysAndValues...))
+	keysAndValues = fieldsWithTrace(ctx, Masking(ctx).MaskKV(keysAndValues...))
+	if dispatch(ctx, Level(level.String()), msg, keysAndValues) {
+		return
+	}
+	fields := kvToFields(keysAndValues...)
 
 	switch level {
 	case zapcore.DebugLevel:
@@ -75,52 +77,6 @@ func write(ctx context.Context, level zapcore.Level, msg string, keysAndValues .
 	default:
 		infoLogger(ctx).Warn(msg, append(fields, zap.String("unexpected_level", level.String()))...)
 	}
-}
-
-// withTraceparent 决定日志里的 traceparent。
-// 上下文里已有链路时，用那一串，并丢掉调用方同名字段，避免盖掉它。
-// 上下文里没有时，留下调用方传入的第一个非空字符串。
-func withTraceparent(ctx context.Context, fields []zap.Field) []zap.Field {
-	if tp := traceid.FromContext(ctx); tp != "" {
-		return append([]zap.Field{zap.String(traceid.Traceparent, tp)}, dropTraceparent(fields)...)
-	}
-	return keepCallerTraceparent(fields)
-}
-
-// dropTraceparent 去掉调用方传入的 traceparent。
-func dropTraceparent(fields []zap.Field) []zap.Field {
-	if len(fields) == 0 {
-		return nil
-	}
-	filtered := make([]zap.Field, 0, len(fields))
-	for _, field := range fields {
-		if field.Key == traceid.Traceparent {
-			continue
-		}
-		filtered = append(filtered, field)
-	}
-	return filtered
-}
-
-// keepCallerTraceparent 在上下文没有链路时，保留第一个非空 traceparent 字符串。
-func keepCallerTraceparent(fields []zap.Field) []zap.Field {
-	if len(fields) == 0 {
-		return nil
-	}
-	filtered := make([]zap.Field, 0, len(fields))
-	kept := false
-	for _, field := range fields {
-		if field.Key != traceid.Traceparent {
-			filtered = append(filtered, field)
-			continue
-		}
-		if kept || field.Type != zapcore.StringType || strings.TrimSpace(field.String) == "" {
-			continue
-		}
-		kept = true
-		filtered = append(filtered, field)
-	}
-	return filtered
 }
 
 // accessLogger 返回 access 文件 logger，未初始化时回退开发模式 logger
@@ -161,21 +117,15 @@ func fallbackLogger() *zap.Logger {
 	return fallback
 }
 
-// kvToFields 将成对 key-value 转为 zap.Field；奇数个参数记为 invalid_log_pairs
+// kvToFields 将 fieldsWithTrace 已规范化的键值对转为 zap.Field。
 func kvToFields(keysAndValues ...any) []zap.Field {
 	if len(keysAndValues) == 0 {
 		return nil
 	}
-	if len(keysAndValues)%2 != 0 {
-		return []zap.Field{zap.Any("invalid_log_pairs", keysAndValues)}
-	}
 
 	fields := make([]zap.Field, 0, len(keysAndValues)/2)
 	for i := 0; i < len(keysAndValues); i += 2 {
-		key, ok := keysAndValues[i].(string)
-		if !ok {
-			key = fmt.Sprint(keysAndValues[i])
-		}
+		key := keysAndValues[i].(string)
 		fields = append(fields, zap.Any(key, keysAndValues[i+1]))
 	}
 	return fields

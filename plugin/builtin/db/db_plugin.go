@@ -21,18 +21,19 @@ func Definition() plugin.Definition {
 			Enabled:  true,
 			Provides: []plugin.Port{database.Primary.Port()},
 			New: func() plugin.Unit {
-				r := &plugin.Resource{}
+				r := &plugin.MonitoredResource{}
 				r.Open = func(ctx context.Context, s plugin.Scope) error {
 					conn, err := db.Open(ctx, c.ToConfig())
 					if err != nil {
 						return err
 					}
 					r.Release = func(context.Context) error { return conn.Close() }
+					pool, err := conn.GORM().DB()
+					if err != nil {
+						return err
+					}
+					r.Probe = pool.PingContext
 					if meter := telemetry.From(ctx); meter != nil {
-						pool, err := conn.GORM().DB()
-						if err != nil {
-							return err
-						}
 						meter.TrackPool(func() (int64, time.Duration) { stats := pool.Stats(); return stats.WaitCount, stats.WaitDuration })
 					}
 					return plugin.Provide(s, database.Primary, database.Source{Root: conn.GORM(), Dialect: conn.Type()})

@@ -1,6 +1,9 @@
 package config
 
-import "reflect"
+import (
+	"reflect"
+	"strings"
+)
 
 // Clone 为各插件提供独立的配置树，避免选择阶段的修改影响其他节点。
 func (c *Config) Clone() *Config {
@@ -87,11 +90,25 @@ func copySetting(v reflect.Value, seen map[settingRef]reflect.Value) reflect.Val
 	}
 }
 
-// CloneSection 为单段插件复制自己的配置。未注册的段保持缺席。
-func (c *Config) CloneSection(name string) *Config {
-	key := sectionKey(name)
-	if !c.Has(key) {
-		return &Config{}
+// CloneSections 只复制请求的配置段和显式键。保留注册顺序，未注册的段保持缺席。
+func (c *Config) CloneSections(names ...string) *Config {
+	out := &Config{sections: make(map[string]any, len(names)), supplied: make(map[string]bool)}
+	for _, name := range names {
+		key := sectionKey(name)
+		if c.Has(key) && !out.Has(key) {
+			out.sections[key] = cloneSetting(reflect.ValueOf(c.sections[key])).Interface()
+		}
 	}
-	return &Config{order: []string{key}, sections: map[string]any{key: cloneSetting(reflect.ValueOf(c.sections[key])).Interface()}, supplied: map[string]bool{key: c.Supplied(key)}}
+	for _, name := range c.order {
+		if out.Has(name) {
+			out.order = append(out.order, name)
+		}
+	}
+	for key := range c.supplied {
+		root, _, _ := strings.Cut(key, ".")
+		if out.Has(root) {
+			out.supplied[key] = true
+		}
+	}
+	return out
 }

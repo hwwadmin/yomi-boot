@@ -31,5 +31,5 @@ func ConsumerDefinition() plugin.Definition {
 				return r
 			},
 		}
-	})
+	}).ActivatedBy(SectionKey + ".consumer_enabled")
 }

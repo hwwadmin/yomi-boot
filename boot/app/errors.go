@@ -47,27 +47,32 @@ func (e *PanicError) Unwrap() error { return e.Cause }
 
 // onlyCanceled 仅在所有分支都是正常取消时返回 true。合并的提交、冲刷错误必须上报。
 func onlyCanceled(err error) bool {
+	return onlyCause(err, context.Canceled)
+}
+
+func onlyCause(err, target error) bool {
 	switch e := err.(type) {
 	case *PanicError:
 		return false
 	case interface{ Unwrap() []error }:
 		children := e.Unwrap()
 		for _, child := range children {
-			if !onlyCanceled(child) {
+			if !onlyCause(child, target) {
 				return false
 			}
 		}
 		return len(children) > 0
 	case interface{ Unwrap() error }:
-		return onlyCanceled(e.Unwrap())
+		return onlyCause(e.Unwrap(), target)
 	default:
-		return err == context.Canceled
+		return err == target
 	}
 }
 
-func uncertain(err error) bool {
+// 已经返回的钩子可能只遇到内部请求超时。退出不明由显式信号、panic 或宿主截止判定。
+func uncertain(ctx context.Context, err error) bool {
 	_, panicked := errors.AsType[*PanicError](err)
-	return panicked || errors.Is(err, ErrBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+	return panicked || errors.Is(err, ErrBusy) || (ctx.Err() != nil && errors.Is(err, ctx.Err()))
 }
 
 func errorCode(err error) string {

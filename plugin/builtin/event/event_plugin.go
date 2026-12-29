@@ -14,10 +14,55 @@ import (
 	"github.com/hwwadmin/yomi-boot/plugin/contract/ids"
 )
 
-const Name = "event"
+const (
+	PublisherName = "event-publisher"
+	ReceiverName  = "event-receiver"
+	SchedulerName = "event-scheduler"
+)
 
-func Definition() plugin.Definition {
-	return plugin.Configured(Name, SectionKey, func(c *BootConfig) plugin.Spec {
+func persistence() []plugin.Port {
+	return []plugin.Port{base.App.Port(), database.Primary.Port(), database.Tx.Port(), ids.Primary.Port()}
+}
+
+func dependencies(s plugin.Scope) event.Deps {
+	src := plugin.MustGet(s, database.Primary)
+	return event.Deps{
+		DB:          src.Root,
+		DbType:      src.Dialect,
+		TxExecutor:  plugin.MustGet(s, database.Tx),
+		IDGenerator: plugin.MustGet(s, ids.Primary),
+		AppName:     plugin.MustGet(s, base.App).Name(),
+	}
+}
+
+func PublisherDefinition() plugin.Definition {
+	return plugin.Configured(PublisherName, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.OutboxEnabledOrDefault() {
+			return plugin.Disabled(SectionKey + ".outbox_enabled=false")
+		}
+		return plugin.Value(events.Publisher, persistence(), func(_ context.Context, s plugin.Scope) (events.Sender, error) {
+			return event.NewOutboxPublisher(dependencies(s), c.ToConfig())
+		}, nil)
+	}).ActivatedBy(SectionKey + ".outbox_enabled")
+}
+
+func ReceiverDefinition() plugin.Definition {
+	return plugin.Configured(ReceiverName, SectionKey, func(c *BootConfig) plugin.Spec {
+		if !c.InboxEnabledOrDefault() {
+			return plugin.Disabled(SectionKey + ".inbox_enabled=false")
+		}
+		needs := append(persistence(), cache.Locks.Port(), cache.Service.Port())
+		return plugin.Value(events.Receiver, needs, func(_ context.Context, s plugin.Scope) (events.Consumer, error) {
+			deps := dependencies(s)
+			deps.DistLockFactory = plugin.MustGet(s, cache.Locks)
+			deps.Redis = plugin.MustGet(s, cache.Service)
+			return event.NewInboxReceiver(deps, c.ToConfig())
+		}, nil)
+	}).ActivatedBy(SectionKey + ".inbox_enabled")
+}
+
+func SchedulerDefinition() plugin.Definition {
+	return plugin.Configured(SchedulerName, SectionKey, func(c *BootConfig) plugin.Spec {
 		if !c.AnyEnabledOrDefault() {
 			return plugin.Disabled(SectionKey + ".inbox_enabled=false, event.outbox_enabled=false")
 		}
@@ -25,7 +70,7 @@ func Definition() plugin.Definition {
 		spec := plugin.Spec{
 			Entry:    plugin.Worker,
 			Enabled:  true,
-			Requires: []plugin.Port{base.App.Port(), database.Primary.Port(), database.Tx.Port(), cache.Locks.Port(), ids.Primary.Port()},
+			Requires: append(persistence(), cache.Locks.Port()),
 			New:      func() plugin.Unit { return &unit{cfg: cfg} },
 		}
 		if cfg.OutboxEnabled || cfg.InboxReplay == event.ReplayRequired {
@@ -34,31 +79,18 @@ func Definition() plugin.Definition {
 			spec.Optional = []plugin.Port{broker.Confirmed.Port()}
 			spec.Constraints = []plugin.Constraint{{IfPresent: broker.Publish.Port(), Require: broker.Confirmed.Port()}}
 		}
-		if cfg.OutboxEnabled {
-			spec.Provides = append(spec.Provides, events.Publisher.Port())
-		}
-		if cfg.InboxEnabled {
-			spec.Requires = append(spec.Requires, cache.Service.Port())
-			spec.Provides = append(spec.Provides, events.Receiver.Port())
-		}
 		return spec
-	})
+	}).ActivatedBy()
 }
 
 type unit struct {
-	cfg        event.Config
-	components *event.Components
+	cfg       event.Config
+	scheduler *event.Scheduler
 }
 
 func (u *unit) Init(_ context.Context, s plugin.Scope) error {
-	src := plugin.MustGet(s, database.Primary)
-	deps := event.Deps{
-		DB: src.Root, DbType: src.Dialect,
-		TxExecutor:      plugin.MustGet(s, database.Tx),
-		IDGenerator:     plugin.MustGet(s, ids.Primary),
-		DistLockFactory: plugin.MustGet(s, cache.Locks),
-		AppName:         plugin.MustGet(s, base.App).Name(),
-	}
+	deps := dependencies(s)
+	deps.DistLockFactory = plugin.MustGet(s, cache.Locks)
 	if u.cfg.OutboxEnabled || u.cfg.InboxReplay == event.ReplayRequired {
 		deps.KafkaPublisher = plugin.MustGet(s, broker.Confirmed)
 	} else if u.cfg.InboxReplay != event.ReplayOff {
@@ -68,32 +100,18 @@ func (u *unit) Init(_ context.Context, s plugin.Scope) error {
 		}
 		deps.KafkaPublisher = pub
 	}
-	if u.cfg.InboxEnabled {
-		deps.Redis = plugin.MustGet(s, cache.Service)
-	}
-	components, err := event.NewComponents(deps, u.cfg)
-	if err != nil {
-		return err
-	}
-	u.components = components
-	if u.cfg.OutboxEnabled {
-		if err = plugin.Provide[events.Sender](s, events.Publisher, components.Publisher); err != nil {
-			return err
-		}
-	}
-	if u.cfg.InboxEnabled {
-		return plugin.Provide[events.Consumer](s, events.Receiver, components.Receiver)
-	}
-	return nil
+	scheduler, err := event.NewScheduler(deps, u.cfg)
+	u.scheduler = scheduler
+	return err
 }
 
 func (u *unit) Start(_ context.Context, g plugin.Tasks) error {
-	return u.components.Prepare(g.Active(), roundrobin.Managed(g))
+	return u.scheduler.Prepare(g.Active(), roundrobin.Managed(g))
 }
-func (u *unit) Drain(ctx context.Context) error { return u.components.Drain(ctx) }
+func (u *unit) Drain(ctx context.Context) error { return u.scheduler.Drain(ctx) }
 func (u *unit) Close(context.Context) error {
-	if u.components == nil {
+	if u.scheduler == nil {
 		return nil
 	}
-	return u.components.Close()
+	return u.scheduler.Close()
 }

@@ -63,6 +63,9 @@ func (c Config) Validate() error {
 	if c.DefaultMaxLen != nil && *c.DefaultMaxLen < 0 {
 		return errors.New("default_maxlen 不能小于 0")
 	}
+	if int64(c.BlockMS) > int64(time.Duration(1<<63-1)/time.Millisecond) {
+		return errors.New("block_ms 超出时间范围")
+	}
 	if c.BlockMS < 0 {
 		return errors.New("block_ms 不能小于 0")
 	}

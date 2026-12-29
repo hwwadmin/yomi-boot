@@ -26,24 +26,30 @@ import (
 func Definitions() []plugin.Definition {
 	defs := []plugin.Definition{
 		appctxplugin.Definition(),
+		appctxplugin.LocationDefinition(),
 		maskingplugin.Definition(),
 		loggerplugin.Definition(),
 	}
 	for _, d := range []plugin.Definition{
 		pprofplugin.Definition(),
 		dbplugin.Definition(),
-		redisplugin.Definition(),
+		redisplugin.ClientDefinition(),
+		redisplugin.ServiceDefinition(),
+		redisplugin.LockDefinition(),
 		redisratelimitplugin.Definition(),
 		kafkaplugin.PublisherDefinition(),
 		kafkaplugin.ConsumerDefinition(),
-		redisstreamplugin.Definition(),
+		redisstreamplugin.PublisherDefinition(),
+		redisstreamplugin.ConsumerDefinition(),
 		snowflakeplugin.Definition(),
 		ossplugin.Definition(),
 		dbplugin.TxDefinition(),
 		idempotencyplugin.Definition(),
 		tokenplugin.Definition(),
 		httprecordplugin.Definition(),
-		eventplugin.Definition(),
+		eventplugin.PublisherDefinition(),
+		eventplugin.ReceiverDefinition(),
+		eventplugin.SchedulerDefinition(),
 	} {
 		d.Context = []plugin.Key[plugin.ContextBinder]{base.Log}
 		defs = append(defs, d)

@@ -33,7 +33,7 @@ func TestStreamWorkerAcknowledgesBeforeClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(r.Plan().CloseOrder, []string{"orders", "redisstream", "redis"}) {
+	if !slices.Equal(r.Plan().CloseOrder, []string{"orders", "redisstream-consumer", "redis"}) {
 		t.Fatal(r.Plan())
 	}
 	if err = r.Run(ctx); err != nil {

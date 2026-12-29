@@ -19,6 +19,11 @@ import (
 )
 
 func TestHungWorkerAndHTTP(t *testing.T) {
+	t.Run("independent", func(t *testing.T) { checkHungWorker(t) })
+	t.Run("after", func(t *testing.T) { checkHungWorker(t, "listener") })
+}
+
+func checkHungWorker(t *testing.T, after ...string) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +50,7 @@ func TestHungWorkerAndHTTP(t *testing.T) {
 			<-release
 			return nil
 		})
-	}})
+	}}, after...)
 	rt = build(t, Options{ShutdownTimeout: 240 * time.Millisecond}, handler, plugin.Fixed("listener", spec), blocking)
 
 	err = rt.Run(t.Context())
@@ -53,6 +58,13 @@ func TestHungWorkerAndHTTP(t *testing.T) {
 	snapshot := rt.Snapshot()
 	if !errors.Is(err, ErrBusy) || !slices.Equal(snapshot.Busy, []string{"independent-worker"}) || snapshot.Tasks["listener"] != 0 {
 		t.Fatal(err, snapshot)
+	}
+	for _, phase := range []string{"drain.idle", "stop.tasks"} {
+		if !slices.ContainsFunc(snapshot.History, func(h PhaseResult) bool {
+			return h.PluginID == "independent-worker" && h.Phase == phase && h.Outcome == WaitTimeout
+		}) {
+			t.Fatalf("missing %s: %+v", phase, snapshot.History)
+		}
 	}
 	rebound, err := net.Listen("tcp", ln.Addr().String())
 	if err != nil {
@@ -201,5 +213,71 @@ func TestCancellationWhileStartingRetainsFailure(t *testing.T) {
 		} else if !errors.Is(err, cause) {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestBusySignalsAcrossStages(t *testing.T) {
+	flush := errors.New("flush")
+	for _, tc := range []struct {
+		name                     string
+		drain, task, stop, close error
+		hasStop, busy            bool
+		want                     error
+	}{
+		{name: "drain", drain: ErrBusy, busy: true, want: ErrBusy},
+		{name: "confirmed", drain: ErrBusy, hasStop: true},
+		{name: "mixed", drain: errors.Join(ErrBusy, flush), hasStop: true, busy: true, want: flush},
+		{name: "task", task: ErrBusy, hasStop: true, busy: true, want: ErrTaskExited},
+		{name: "stop", stop: ErrBusy, hasStop: true, busy: true, want: ErrBusy},
+		{name: "local timeout", stop: context.DeadlineExceeded, hasStop: true, want: context.DeadlineExceeded},
+		{name: "joined cancel", stop: errors.Join(context.Canceled, flush), hasStop: true, want: flush},
+		{name: "close timeout", close: context.DeadlineExceeded, want: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rt *Runtime
+			var closed atomic.Bool
+			key := plugin.Define[int]("db")
+			db := plugin.Fixed("db", plugin.Value(key, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed.Store(true); return nil }))
+			u := &testUnit{start: func(g plugin.Tasks) error {
+				return g.Loop("reader", func(plugin.Work) error { rt.RequestStop(nil); return tc.task })
+			}, drain: func() error { return tc.drain }, close: func() error { return tc.close }}
+			worker := plugin.Fixed("worker", plugin.Spec{Enabled: true, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit {
+				if tc.hasStop {
+					return &failingStop{testUnit: u, fail: tc.stop}
+				}
+				return u
+			}})
+			rt = build(t, Options{}, db, worker)
+			err := rt.Run(t.Context())
+			s := rt.Snapshot()
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrBusy) != tc.busy || errors.Is(s.Err, ErrBusy) != tc.busy || (len(s.Busy) > 0) != tc.busy || closed.Load() == tc.busy {
+				t.Fatalf("closed=%t err=%v busy=%v", closed.Load(), err, s.Busy)
+			}
+			if len(s.TaskDetails) != 1 {
+				t.Fatal(s.TaskDetails)
+			}
+			task := s.TaskDetails[0]
+			if task.PluginID != "worker" || task.Name != "reader" || task.StartedAt.IsZero() || task.FinishedAt.Before(task.StartedAt) || (task.State == TaskFailed) != (tc.task != nil) || !errors.Is(task.Err, tc.task) {
+				t.Fatal(task)
+			}
+		})
+	}
+}
+
+func TestDistinguishInterruptedAndSkippedHooks(t *testing.T) {
+	r := build(t, Options{}, unit("a", &testUnit{}))
+	n := r.nodes[0]
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	err := r.call(ctx, n, "start", func() error { cancel(); <-release; return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	err = r.call(ctx, n, "close", func() error { panic("must not run") })
+	h := r.Snapshot().History
+	if !errors.Is(err, context.Canceled) || len(h) != 2 || h[0].Outcome != HookInterrupted || h[1].Outcome != HookNotStarted {
+		t.Fatal(h)
 	}
 }

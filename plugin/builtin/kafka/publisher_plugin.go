@@ -27,7 +27,7 @@ func PublisherDefinition() plugin.Definition {
 				return &publisherUnit{config: c.ToPublisherConfig(), confirmed: confirmed}
 			},
 		}
-	})
+	}).ActivatedBy(SectionKey + ".publisher_enabled")
 }
 
 type publisherUnit struct {

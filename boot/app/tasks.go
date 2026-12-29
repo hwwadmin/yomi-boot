@@ -5,9 +5,28 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
+
+type TaskState string
+
+const (
+	TaskWaiting  TaskState = "waiting"
+	TaskRunning  TaskState = "running"
+	TaskExited   TaskState = "exited"
+	TaskCanceled TaskState = "canceled"
+	TaskFailed   TaskState = "failed"
+)
+
+// TaskStatus 按登记顺序保留最后状态。原始错误仅用于诊断，不进入指标标签。
+type TaskStatus struct {
+	PluginID, Name        string
+	State                 TaskState
+	StartedAt, FinishedAt time.Time
+	Err                   error
+}
 
 // tasks 只接受所属 Start 阶段的登记。
 type tasks struct {
@@ -53,11 +72,13 @@ func (g *tasks) register(name string, fn func(plugin.Work) error, wait bool) err
 	}
 	n.tasks++
 	g.names[name] = true
-	go r.runTask(n, name, fn, wait)
+	detail := &TaskStatus{PluginID: n.id, Name: name, State: TaskWaiting}
+	n.taskDetails = append(n.taskDetails, detail)
+	go r.runTask(n, detail, fn, wait)
 	return nil
 }
 
-func (r *Runtime) runTask(n *node, name string, fn func(plugin.Work) error, wait bool) {
+func (r *Runtime) runTask(n *node, detail *TaskStatus, fn func(plugin.Work) error, wait bool) {
 	if wait {
 		select {
 		case <-r.open:
@@ -65,17 +86,32 @@ func (r *Runtime) runTask(n *node, name string, fn func(plugin.Work) error, wait
 		}
 	}
 	var err error
-	if !wait || r.intake.Err() == nil {
-		w := plugin.Work{Intake: n.intake, Active: n.active, Admit: func() (func(), bool) { return r.admit(n) }}
+	started := !wait || r.intake.Err() == nil
+	if started {
+		r.mu.Lock()
+		detail.State = TaskRunning
+		detail.StartedAt = time.Now()
+		r.mu.Unlock()
+		w := plugin.Work{MaxIntakeBlock: r.opts.budget().MaxIntakeBlock, Intake: n.intake, Active: n.active, Admit: func() (func(), bool) { return r.admit(n) }}
 		err = protect(func() error { return fn(w) })
 	}
+	canceled := onlyCanceled(err)
+	busy := errors.Is(err, ErrBusy)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.stopAt.IsZero() || (err != nil && !onlyCanceled(err)) {
+	detail.FinishedAt = time.Now()
+	detail.State = TaskExited
+	if !started || canceled {
+		detail.State = TaskCanceled
+	}
+	if r.stopAt.IsZero() || (err != nil && !canceled) {
 		if err == nil {
 			err = errors.New("unexpected return")
 		}
-		r.requestStop(&LifecycleError{ErrTaskExited, name, n.id, err})
+		detail.State = TaskFailed
+		detail.Err = err
+		n.taskBusy = n.taskBusy || busy
+		r.requestStop(&LifecycleError{ErrTaskExited, detail.Name, n.id, err})
 	}
 	n.tasks--
 	if n.tasks == 0 {
