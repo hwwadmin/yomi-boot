@@ -15,4 +15,10 @@
 
 基础设施扩展在 [yomi-boot-infra](https://github.com/hwwadmin/yomi-boot-infra) 按模块提供，由应用显式选择。
 
-[使用指南](docs/guide.md) · [Apache 2.0 许可证](LICENSE)
+[使用指南](docs/guide.md)
+
+## 开源声明
+
+本项目采用 [Apache License 2.0](LICENSE) 开源。
+
+Copyright 2026 zwei
