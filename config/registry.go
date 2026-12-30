@@ -31,7 +31,7 @@ func NewRegistry() *Registry {
 	}
 }
 
-// sectionKey 与 Viper 的大小写不敏感查找规则保持一致。Keys 仍返回注册时的原名。
+// sectionKey 以不区分大小写的方式查找。Keys 仍返回注册时的原名。
 func sectionKey(key string) string {
 	return strings.ToLower(strings.TrimSpace(key))
 }

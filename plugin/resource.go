@@ -1,6 +1,10 @@
 package plugin
 
-import "context"
+import (
+	"context"
+
+	"github.com/hwwadmin/yomi-boot/capability"
+)
 
 // Resource 适配没有独立运行阶段的资源。创建后即登记清理函数，发布失败仍能回滚。
 type Resource struct {
@@ -19,15 +23,15 @@ func (r *Resource) Close(ctx context.Context) error {
 }
 
 // Value 声明单一能力。只为本节点拥有的资源传入 closeFn。
-func Value[T any](k Key[T], needs []Port, open func(context.Context, Scope) (T, error), closeFn func(context.Context, T) error) Spec {
-	return Spec{Enabled: true, Provides: []Port{k.Port()}, Requires: needs, New: func() Unit {
+func Value[T any](k capability.Key[T], needs []capability.Port, open func(context.Context, Scope) (T, error), closeFn func(context.Context, T) error) Spec {
+	return Spec{Enabled: true, Provides: []capability.Port{k.Port()}, Requires: needs, New: func() Unit {
 		r := &Resource{}
 		r.Open = func(ctx context.Context, s Scope) error {
 			v, err := open(ctx, s)
 			if err != nil {
 				return err
 			}
-			if closeFn != nil && k.port.Accepts(v) {
+			if closeFn != nil && k.Port().Accepts(v) {
 				r.Release = func(ctx context.Context) error { return closeFn(ctx, v) }
 			}
 			return Provide(s, k, v)

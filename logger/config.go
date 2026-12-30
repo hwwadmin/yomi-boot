@@ -24,11 +24,11 @@ var reservedFieldKeys = map[string]struct{}{
 
 // RotationConfig 文件滚动与保留配置（须显式配置，无策略档）
 type RotationConfig struct {
-	MaxSizeMB     int   // 单文件大小上限（MB）
-	RetentionDays int   // 历史保留天数
-	MaxBackups    int   // 历史文件个数上限（按日志类型目录分别计，每类保留最新 N 个）
-	MaxTotalMB    int   // 整个 logs 根目录总容量上限（MB），统计含活跃日志文件；超出时从最旧历史开始删除
-	Compress      *bool // 历史是否 gzip；nil 默认 true
+	MaxSizeMB     int   `mapstructure:"max_size_mb"`    // 单文件大小上限（MB）
+	RetentionDays int   `mapstructure:"retention_days"` // 历史保留天数
+	MaxBackups    int   `mapstructure:"max_backups"`    // 历史文件个数上限（按日志类型目录分别计，每类保留最新 N 个）
+	MaxTotalMB    int   `mapstructure:"max_total_mb"`   // 整个 logs 根目录总容量上限（MB），统计含活跃日志文件；超出时从最旧历史开始删除
+	Compress      *bool `mapstructure:"compress"`       // 历史是否 gzip；nil 默认 true
 }
 
 // CompressOrDefault 历史文件是否 gzip，默认 true
@@ -41,13 +41,13 @@ func (r RotationConfig) CompressOrDefault() bool {
 
 // AccessConfig 文件 access 中间件配置（与 httprecord Kafka 审计无关）
 type AccessConfig struct {
-	Enabled       *bool    // nil 默认开启
-	SkipPaths     []string // 不记录的精确路径
-	MaxBodyBytes  int      // body 采集上限
-	MaxFieldBytes int      // 单字段（如 header 值）上限
-	RecordBody    bool     // 是否采集 body
-	ToConsole     bool     // access 是否同时打控制台
-	SampleRate    float64  // 默认 1 全量；(0,1) 仅约束成功请求；>=400 必采
+	Enabled       *bool    `mapstructure:"enabled"`         // nil 默认开启
+	SkipPaths     []string `mapstructure:"skip_paths"`      // 不记录的精确路径
+	MaxBodyBytes  int      `mapstructure:"max_body_bytes"`  // body 采集上限
+	MaxFieldBytes int      `mapstructure:"max_field_bytes"` // 单字段（如 header 值）上限
+	RecordBody    bool     `mapstructure:"record_body"`     // 是否采集 body
+	ToConsole     bool     `mapstructure:"to_console"`      // access 是否同时打控制台
+	SampleRate    float64  `mapstructure:"sample_rate"`     // 默认 1 全量；(0,1) 仅约束成功请求；>=400 必采
 }
 
 // EnabledOrDefault access 文件日志默认开启
@@ -127,21 +127,27 @@ func (c *Config) Normalize() error {
 		return err
 	}
 
-	if c.Access.MaxBodyBytes <= 0 {
-		c.Access.MaxBodyBytes = 8192
-	}
-	if c.Access.MaxFieldBytes <= 0 {
-		c.Access.MaxFieldBytes = 1024
-	}
-	if len(c.Access.SkipPaths) == 0 {
-		c.Access.SkipPaths = []string{"/health", "/metrics", "/ready", "/live"}
-	}
-	// 默认全量；0 或越界归一为 1，避免「0=不采」歧义
-	c.Access.SampleRate = c.Access.SampleRateOrDefault()
+	c.Access = c.Access.WithDefaults()
 	return nil
 }
 
 // validateFields 校验 fields 不得覆盖系统保留键
+// WithDefaults 返回补全正文限制、默认跳过路径和采样率的访问日志配置。
+func (c AccessConfig) WithDefaults() AccessConfig {
+	if c.MaxBodyBytes <= 0 {
+		c.MaxBodyBytes = 8192
+	}
+	if c.MaxFieldBytes <= 0 {
+		c.MaxFieldBytes = 1024
+	}
+	if len(c.SkipPaths) == 0 {
+		c.SkipPaths = []string{"/health", "/metrics", "/ready", "/live"}
+	}
+	// 默认全量；0 或越界归一为 1，避免「0=不采」歧义
+	c.SampleRate = c.SampleRateOrDefault()
+	return c
+}
+
 func validateFields(fields map[string]string) error {
 	for k := range fields {
 		key := strings.TrimSpace(k)

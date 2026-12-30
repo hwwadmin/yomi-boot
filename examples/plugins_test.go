@@ -12,12 +12,13 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/app"
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web"
 	"github.com/hwwadmin/yomi-boot/web/httpserver"
 )
 
-var requests = plugin.Define[*atomic.Int64]("example.requests")
+var requests = capability.Define[*atomic.Int64]("example.requests")
 
 // 资源模板。每次 Init 创建新实例，所有借用者退出后再保存最终计数。
 func counter(save func(context.Context, int64) error) plugin.Definition {
@@ -29,7 +30,7 @@ func counter(save func(context.Context, int64) error) plugin.Definition {
 
 // 中间件模板。只在绑定时读取 Scope，业务代码只持有声明的计数器。
 func countRequests() plugin.Definition {
-	return plugin.Fixed("http.count", web.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
+	return plugin.Fixed("http.count", web.Middleware(250, []capability.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
 		n := plugin.MustGet(s, requests)
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -42,7 +43,7 @@ func countRequests() plugin.Definition {
 
 // Worker 模板。启动后做一次本地请求，放行后才开始，停机时等待请求返回。
 func probe(stop func()) plugin.Definition {
-	return plugin.Job("probe", []plugin.Port{httpserver.Handler.Port()}, func(s plugin.Scope) plugin.StartFunc {
+	return plugin.Job("probe", []capability.Port{httpserver.Handler.Port()}, func(s plugin.Scope) plugin.StartFunc {
 		handler := plugin.MustGet(s, httpserver.Handler)
 		return func(_ context.Context, g plugin.Tasks) error {
 			return g.Loop("request", func(w plugin.Work) error {

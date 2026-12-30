@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 
 	"github.com/hwwadmin/yomi-boot/errs"
@@ -22,47 +20,33 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 		return nil, errs.New("配置注册表不能为空")
 	}
 
-	v := viper.New()
-	v.SetConfigFile(configPath)
-	v.SetConfigType("yml")
-
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, errs.Wrap(err, "加载配置文件失败")
 	}
-	expanded, err := expandYAMLScalars(string(raw))
+	values, err := parseYAML(string(raw))
 	if err != nil {
-		return nil, errs.Wrap(err, "展开配置占位符失败")
+		return nil, errs.Wrap(err, "解析配置文件失败")
 	}
-
-	if err := v.ReadConfig(bytes.NewReader([]byte(expanded))); err != nil {
-		return nil, errs.Wrap(err, "加载配置文件失败")
-	}
-
-	rootKeys, err := yamlRootKeys(expanded)
+	root, err := normalizeRoot(values)
 	if err != nil {
-		return nil, errs.Wrap(err, "解析配置根 key 失败")
+		return nil, err
 	}
-	if unknown := unknownRootKeys(rootKeys, reg); len(unknown) > 0 {
+	if unknown := unknownRootKeys(root, reg); len(unknown) > 0 {
 		return nil, errs.New(formatUnknownRootKeys(unknown))
 	}
 
 	// 每次从注册时的默认值重新绑定。即使某段解析失败，也不影响已有配置。
 	reg.loadMu.Lock()
 	defer reg.loadMu.Unlock()
-	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys(), supplied: make(map[string]bool, len(rootKeys))}
-	for _, key := range rootKeys {
-		cfg.supplied[key] = false
-	}
-	for _, key := range v.AllKeys() {
-		// 保留路径的存在性。非开关字段同样可被 Supplied 查询，不能用弱类型转换推断启用状态。
-		enabled, _ := switchValue(v.Get(key))
-		cfg.supplied[sectionKey(key)] = enabled
+	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys(), supplied: make(map[string]bool, len(root))}
+	for key, value := range root {
+		cfg.indexSetting(key, value)
 	}
 	for i, s := range reg.sections {
 		key := sectionKey(s.Key())
 		target := cloneSetting(reg.defaults[i]).Interface()
-		if err := v.UnmarshalKey(key, target, sectionDecoder); err != nil {
+		if err := Decode(root[key], target); err != nil {
 			if field, ok := errs.AsType[*mapstructure.DecodeError](err); ok && field.Name() != "" {
 				return nil, errs.Wrap(err, "解析配置字段失败: %s.%s", key, field.Name())
 			}
@@ -84,10 +68,34 @@ func LoadConfig(configPath string, reg *Registry) (*Config, error) {
 	return cfg, nil
 }
 
-// 保留 Viper 的时长、切片等默认解码规则，在弱类型转换之前检查开关。
-func sectionDecoder(dc *mapstructure.DecoderConfig) {
-	dc.ErrorUnused = true
-	dc.DecodeHook = mapstructure.ComposeDecodeHookFunc(decodeBool, dc.DecodeHook)
+func (c *Config) indexSetting(path string, value any) {
+	c.supplied[path], _ = switchValue(value)
+	if fields, ok := value.(map[string]any); ok {
+		for key, v := range fields {
+			c.indexSetting(path+"."+sectionKey(key), v)
+		}
+	}
+}
+
+// Decode 将已解析的配置绑定到目标结构体，嵌套扩展配置与根配置使用同样的字段和布尔值检查。
+func Decode(value, target any) error {
+	if value == nil {
+		return nil
+	}
+	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		Result:           target,
+		ErrorUnused:      true,
+		WeaklyTypedInput: true,
+		DecodeHook: mapstructure.ComposeDecodeHookFunc(
+			decodeBool,
+			mapstructure.StringToTimeDurationHookFunc(),
+			mapstructure.StringToSliceHookFunc(","),
+		),
+	})
+	if err != nil {
+		return err
+	}
+	return decoder.Decode(value)
 }
 
 func decodeBool(_, to reflect.Kind, value any) (any, error) {
@@ -148,7 +156,7 @@ func validateSection(s Section, cfg *Config) error {
 }
 
 // decodeSingleYAML 显式读到流结尾。yaml.Unmarshal 对第二个文档不报错，
-// 因此环境变量展开前和根键校验时都需要执行这一检查。
+// 这里统一拒绝多文档输入。
 func decodeSingleYAML(content string, target any) error {
 	decoder := yaml.NewDecoder(strings.NewReader(content))
 	if err := decoder.Decode(target); err != nil {
@@ -167,32 +175,25 @@ func decodeSingleYAML(content string, target any) error {
 	return nil
 }
 
-// yamlRootKeys 从已展开 YAML 文本提取根层 key
-func yamlRootKeys(expanded string) ([]string, error) {
-	var root map[string]any
-	if err := decodeSingleYAML(expanded, &root); err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(root))
-	seen := make(map[string]string, len(root))
-	for k := range root {
+func normalizeRoot(values map[string]any) (map[string]any, error) {
+	root := make(map[string]any, len(values))
+	for k, v := range values {
 		if strings.TrimSpace(k) != k {
 			return nil, errs.Newf("配置根 key 不能包含首尾空白: %q", k)
 		}
 		key := sectionKey(k)
-		if other, found := seen[key]; found {
-			return nil, errs.Newf("配置根 key 重复: %s 与 %s", other, k)
+		if _, found := root[key]; found {
+			return nil, errs.Newf("配置根 key 重复: %s", k)
 		}
-		seen[key] = k
-		keys = append(keys, k)
+		root[key] = v
 	}
-	return keys, nil
+	return root, nil
 }
 
 // unknownRootKeys 返回 YAML 中未注册的根 key（排序后便于稳定报错）
-func unknownRootKeys(rootKeys []string, reg *Registry) []string {
+func unknownRootKeys(rootKeys map[string]any, reg *Registry) []string {
 	var unknown []string
-	for _, key := range rootKeys {
+	for key := range rootKeys {
 		if !reg.Has(key) {
 			unknown = append(unknown, key)
 		}

@@ -6,10 +6,10 @@
 
 ## 1. 定义并提供计数器
 
-把下面的定义放在业务包里。`requests` 是两个插件共用的键，约定了名称和 Go 类型。`counter` 是创建计数器的插件 ID。
+把下面的定义放在业务包里。资源键用 `github.com/hwwadmin/yomi-boot/capability` 定义，插件取值和注册仍使用 `github.com/hwwadmin/yomi-boot/plugin`。`requests` 是两个插件共用的键，约定了名称和 Go 类型。`counter` 是创建计数器的插件 ID。
 
 ```go
-var requests = plugin.Define[*atomic.Int64]("orders.requests")
+var requests = capability.Define[*atomic.Int64]("orders.requests")
 
 func counter() plugin.Definition {
     return plugin.Fixed("counter", plugin.Value(requests, nil,
@@ -27,7 +27,7 @@ func counter() plugin.Definition {
 
 ```go
 func countRequests() plugin.Definition {
-    layer := web.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
+    layer := web.Middleware(250, []capability.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
         n := plugin.MustGet(s, requests)
         return func(next http.Handler) http.Handler {
             return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
@@ -78,7 +79,7 @@ type entry struct {
 	edges          []Edge
 	resources      []*entry
 	releaseDeps    []*entry
-	bindings       []plugin.Port
+	bindings       []capability.Port
 }
 
 func appendUnique(values []string, value string) []string {
@@ -97,7 +98,7 @@ type graph struct {
 type providerIndex map[string][]*entry
 
 // 先按名称找候选，再核对完整端口。只有没有同名提供者时才允许按缺席处理。
-func (idx providerIndex) resolve(consumer string, port plugin.Port) ([]*entry, error) {
+func (idx providerIndex) resolve(consumer string, port capability.Port) ([]*entry, error) {
 	sources := idx[port.Name()]
 	for _, source := range sources {
 		if !slices.Contains(source.spec.Provides, port) {
@@ -302,9 +303,9 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 }
 
 func (e *entry) link(providers providerIndex, byID map[string]*entry) error {
-	add := func(d *entry, kind, capability string) {
+	add := func(d *entry, kind, name string) {
 		if d != nil {
-			e.edges = append(e.edges, Edge{d.id, kind, capability})
+			e.edges = append(e.edges, Edge{d.id, kind, name})
 			if kind != "after" && !slices.Contains(e.resources, d) {
 				e.resources = append(e.resources, d)
 			}

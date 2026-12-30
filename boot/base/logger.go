@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/logger"
 	"github.com/hwwadmin/yomi-boot/masking"
 	"github.com/hwwadmin/yomi-boot/plugin"
@@ -14,8 +15,8 @@ func LogDefinition() plugin.Definition {
 	return plugin.Configured(LogName, LogSectionKey, func(c *LogConfig) plugin.Spec {
 		return plugin.Spec{
 			Enabled:  true,
-			Requires: []plugin.Port{App.Port(), Location.Port(), Masking.Port()},
-			Provides: []plugin.Port{Log.Port()},
+			Requires: []capability.Port{App.Port(), Location.Port(), Masking.Port()},
+			Provides: []capability.Port{Log.Port()},
 			New:      func() plugin.Unit { return &logUnit{cfg: c.ToConfig()} },
 		}
 	})
@@ -35,7 +36,7 @@ func (u *logUnit) Init(ctx context.Context, s plugin.Scope) error {
 	}
 	u.log = log
 	logger.Info(log.BindContext(ctx), "脱敏策略已注册", "strategies", masking.RegisteredStrategies())
-	return plugin.Provide[plugin.ContextBinder](s, Log, log)
+	return plugin.Provide[capability.ContextBinder](s, Log, log)
 }
 
 func (u *logUnit) Close(context.Context) error {

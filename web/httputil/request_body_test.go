@@ -201,3 +201,27 @@ func TestReplayRequestBodyEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReadRequestBodySharedPrefix(t *testing.T) {
+	for _, limits := range [][]int{{5, 2}, {2, 5}, {1, -1}, {-1, 3}, {0, 2, 8}} {
+		const content = "abcdefgh"
+		r := httptest.NewRequest("POST", "/", strings.NewReader(content))
+		for _, limit := range limits {
+			data, err := ReadRequestBody(r, limit)
+			n := len(content)
+			if limit == 0 {
+				n = 0
+			} else if limit > 0 {
+				n = min(n, limit+1)
+			}
+			if err != nil || string(data) != content[:n] {
+				t.Fatalf("limits %v: %q %v", limits, data, err)
+			}
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != content {
+			t.Fatalf("downstream: %q %v", body, err)
+		}
+		_ = r.Body.Close()
+	}
+}

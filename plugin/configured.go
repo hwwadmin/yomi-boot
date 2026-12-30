@@ -3,15 +3,16 @@ package plugin
 import (
 	"slices"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/config"
 )
 
 // Role 是当前配置要求的角色，承接它的同一个插件必须满足所有输出和入口约束。
 type Role struct {
 	Switch        string // 相对于配置段的布尔路径
-	Provides      []Port
+	Provides      []capability.Port
 	Entry         EntryKind
-	SkipIfMissing []Port // 仅允许已声明入口在这些候选能力全部缺席时被裁剪。
+	SkipIfMissing []capability.Port // 仅允许已声明入口在这些候选能力全部缺席时被裁剪。
 }
 
 // SatisfiedBy 只允许同一节点承接本角色的全部输出，类型和名称必须同时匹配。

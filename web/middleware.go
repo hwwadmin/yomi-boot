@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web/response"
 	"github.com/hwwadmin/yomi-boot/web/router"
@@ -17,11 +18,11 @@ type Layer struct {
 	Handler router.Middleware
 }
 
-var Layers = plugin.DefineGroup[Layer]("http.middleware")
+var Layers = capability.DefineGroup[Layer]("http.middleware")
 
 // Middleware 只在 Init 期间读取依赖。拥有独立生命周期的实现也可以直接发布 Layers。
-func Middleware(order int, needs []plugin.Port, build func(plugin.Scope) router.Middleware) plugin.Spec {
-	return plugin.Spec{Enabled: true, Requires: needs, Provides: []plugin.Port{Layers.Port()}, New: func() plugin.Unit {
+func Middleware(order int, needs []capability.Port, build func(plugin.Scope) router.Middleware) plugin.Spec {
+	return plugin.Spec{Enabled: true, Requires: needs, Provides: []capability.Port{Layers.Port()}, New: func() plugin.Unit {
 		return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
 			return plugin.Contribute(s, Layers, Layer{Order: order, Handler: build(s)})
 		}}

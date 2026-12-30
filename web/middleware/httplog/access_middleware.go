@@ -18,13 +18,7 @@ var accessRandFloat64 = rand.Float64
 
 // Middleware 返回成对写入 access 文件的 HTTP 中间件（入站 / 出站各一条）
 func Middleware(cfg logger.AccessConfig) func(http.Handler) http.Handler {
-	if cfg.MaxBodyBytes <= 0 {
-		cfg.MaxBodyBytes = 8192
-	}
-	if cfg.MaxFieldBytes <= 0 {
-		cfg.MaxFieldBytes = 1024
-	}
-	sampleRate := cfg.SampleRateOrDefault()
+	cfg = cfg.WithDefaults()
 	skip := make(map[string]struct{}, len(cfg.SkipPaths))
 	for _, p := range cfg.SkipPaths {
 		skip[normalizePath(p)] = struct{}{}
@@ -111,7 +105,7 @@ func Middleware(cfg logger.AccessConfig) func(http.Handler) http.Handler {
 				route = reqPath
 			}
 			status := blw.Status()
-			if !blw.writeFailed && !shouldKeepAccess(status, sampleRate) {
+			if !blw.writeFailed && !shouldKeepAccess(status, cfg.SampleRate) {
 				return
 			}
 

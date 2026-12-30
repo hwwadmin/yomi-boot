@@ -9,6 +9,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/base"
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/internal/banner"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web"
@@ -30,7 +31,7 @@ func New(opts app.Options) (*app.Builder, error) {
 		return nil, err
 	}
 	engine := web.Engine()
-	engine.Context = []plugin.Key[plugin.ContextBinder]{base.Log}
+	engine.Context = []capability.Key[capability.ContextBinder]{base.Log}
 	if err := b.Use(engine, web.Listener()); err != nil {
 		return nil, err
 	}

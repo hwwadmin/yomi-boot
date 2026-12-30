@@ -11,18 +11,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-func def(id string, provides, requires []plugin.Port) plugin.Definition {
+func def(id string, provides, requires []capability.Port) plugin.Definition {
 	return plugin.Fixed(id, plugin.Spec{Enabled: true, Provides: provides, Requires: requires, New: func() plugin.Unit { panic("plan must not construct units") }})
 }
 
-func ports(names ...string) []plugin.Port {
-	var ps []plugin.Port
+func ports(names ...string) []capability.Port {
+	var ps []capability.Port
 	for _, n := range names {
-		ps = append(ps, plugin.Define[string](n).Port())
+		ps = append(ps, capability.Define[string](n).Port())
 	}
 	return ps
 }
@@ -68,8 +69,8 @@ func TestPlan(t *testing.T) {
 }
 
 func TestInvalidPlan(t *testing.T) {
-	group := plugin.DefineGroup[string]("x").Port()
-	other := plugin.DefineGroup[int]("x").Port()
+	group := capability.DefineGroup[string]("x").Port()
+	other := capability.DefineGroup[int]("x").Port()
 	constraint := plugin.Fixed("check", plugin.Spec{
 		Enabled: true, Optional: ports("ack"),
 		Constraints: []plugin.Constraint{{IfPresent: ports("sender")[0], Require: ports("ack")[0]}},
@@ -83,11 +84,11 @@ func TestInvalidPlan(t *testing.T) {
 		{"duplicate", []plugin.Definition{def("a", nil, nil), def("a", nil, nil)}, ErrDefinition},
 		{"missing", []plugin.Definition{def("a", nil, ports("b"))}, ErrMissing},
 		{"disabled", []plugin.Definition{def("a", nil, ports("b")), plugin.Fixed("b", plugin.Disabled("off"))}, ErrMissing},
-		{"group vs single", []plugin.Definition{def("a", []plugin.Port{group}, nil), def("b", ports("x"), nil)}, ErrConflict},
-		{"group type", []plugin.Definition{def("a", []plugin.Port{group}, nil), def("b", []plugin.Port{other}, nil)}, ErrConflict},
+		{"group vs single", []plugin.Definition{def("a", []capability.Port{group}, nil), def("b", ports("x"), nil)}, ErrConflict},
+		{"group type", []plugin.Definition{def("a", []capability.Port{group}, nil), def("b", []capability.Port{other}, nil)}, ErrConflict},
 		{"different provider", []plugin.Definition{def("a", ports("sender"), nil), def("b", ports("ack"), nil), constraint}, ErrConflict},
 		{"duplicate provider", []plugin.Definition{def("a", ports("x"), nil), def("b", ports("x"), nil)}, ErrConflict},
-		{"wrong type", []plugin.Definition{def("a", ports("x"), nil), def("b", nil, []plugin.Port{plugin.Define[int]("x").Port()})}, ErrConflict},
+		{"wrong type", []plugin.Definition{def("a", ports("x"), nil), def("b", nil, []capability.Port{capability.Define[int]("x").Port()})}, ErrConflict},
 		{"cycle", []plugin.Definition{def("a", ports("x"), ports("y")), def("b", ports("y"), ports("x"))}, ErrCycle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +111,7 @@ func TestScopeRejectsIncompletePublish(t *testing.T) {
 	for _, mode := range []string{"missing", "duplicate", "undeclared", "optional"} {
 		t.Run(mode, func(t *testing.T) {
 			b := New(Options{})
-			key := plugin.Define[string]("key")
+			key := capability.Define[string]("key")
 			spec := plugin.Spec{Enabled: true, Provides: ports("key"), Optional: ports("other")}
 			spec.New = func() plugin.Unit {
 				return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
@@ -122,7 +123,7 @@ func TestScopeRejectsIncompletePublish(t *testing.T) {
 					case "undeclared":
 						_, _ = plugin.Get(s, key)
 					case "optional":
-						if _, ok, err := plugin.Find(s, plugin.Define[string]("other")); ok || err != nil {
+						if _, ok, err := plugin.Find(s, capability.Define[string]("other")); ok || err != nil {
 							return errors.New("expected empty")
 						}
 					}
@@ -255,7 +256,7 @@ func TestRemovedPluginExplicitConfig(t *testing.T) {
 
 func TestOptionalProviderFailureAbortsInit(t *testing.T) {
 	cause := errors.New("log unavailable")
-	logger := plugin.Fixed("logger", plugin.Value(plugin.Define[string]("log"), nil, func(context.Context, plugin.Scope) (string, error) { return "", cause }, nil))
+	logger := plugin.Fixed("logger", plugin.Value(capability.Define[string]("log"), nil, func(context.Context, plugin.Scope) (string, error) { return "", cause }, nil))
 	consumer := plugin.Fixed("job", plugin.Spec{Enabled: true, Entry: plugin.Worker, Optional: ports("log"), New: func() plugin.Unit { t.Error("consumer started"); return &testUnit{} }})
 	if err := build(t, Options{}, consumer, logger).Run(t.Context()); !errors.Is(err, cause) {
 		t.Fatal(err)
@@ -303,13 +304,13 @@ func TestScopedConfigAndReplacementContext(t *testing.T) {
 		}
 		return plugin.Disabled("ok")
 	})
-	key := plugin.Define[plugin.ContextBinder]("preset")
+	key := capability.Define[capability.ContextBinder]("preset")
 	original := def("target", nil, nil)
-	original.Context = []plugin.Key[plugin.ContextBinder]{key}
+	original.Context = []capability.Key[capability.ContextBinder]{key}
 	if err := b.Use(scoped, second, original); err != nil {
 		t.Fatal(err)
 	}
-	for _, keys := range [][]plugin.Key[plugin.ContextBinder]{nil, {key}, {}, nil} {
+	for _, keys := range [][]capability.Key[capability.ContextBinder]{nil, {key}, {}, nil} {
 		d := def("target", nil, nil)
 		d.Context = keys
 		if err := b.Replace("target", d); err != nil {
@@ -375,7 +376,7 @@ func TestReplaceImplementationKeepsFallbackAndContracts(t *testing.T) {
 				return func() plugin.Unit { created = name; return &testUnit{} }
 			}
 			original := plugin.Fixed("service", plugin.Spec{Enabled: true, Fallback: mode == "fallback", New: factory("original")})
-			original.Context = []plugin.Key[plugin.ContextBinder]{plugin.Define[plugin.ContextBinder]("logger")}
+			original.Context = []capability.Key[capability.ContextBinder]{capability.Define[capability.ContextBinder]("logger")}
 			if err := b.Use(original); err != nil {
 				t.Fatal(err)
 			}
@@ -451,18 +452,18 @@ func TestEntryRegistrationIsPerPlugin(t *testing.T) {
 }
 
 func TestAdapterSelectionFollowsLiveConsumers(t *testing.T) {
-	out, mid, guard := plugin.Define[string]("out").Port(), plugin.Define[string]("mid").Port(), plugin.Define[string]("guard").Port()
-	makeAdapter := func(id string, p plugin.Port, requires ...plugin.Port) plugin.Definition {
-		return plugin.Fixed(id, plugin.Spec{Enabled: true, OnDemand: true, Provides: []plugin.Port{p}, Requires: requires, New: func() plugin.Unit { panic("dry run") }})
+	out, mid, guard := capability.Define[string]("out").Port(), capability.Define[string]("mid").Port(), capability.Define[string]("guard").Port()
+	makeAdapter := func(id string, p capability.Port, requires ...capability.Port) plugin.Definition {
+		return plugin.Fixed(id, plugin.Spec{Enabled: true, OnDemand: true, Provides: []capability.Port{p}, Requires: requires, New: func() plugin.Unit { panic("dry run") }})
 	}
 	for _, present := range []bool{true, false} {
 		b := New(Options{})
-		job := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: []plugin.Port{guard}, Requires: []plugin.Port{out}, New: func() plugin.Unit { panic("dry run") }})
+		job := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: []capability.Port{guard}, Requires: []capability.Port{out}, New: func() plugin.Unit { panic("dry run") }})
 		if err := b.Use(makeAdapter("outer", out, mid), makeAdapter("inner", mid), job); err != nil {
 			t.Fatal(err)
 		}
 		if present {
-			if err := b.Use(def("guard", []plugin.Port{guard}, nil)); err != nil {
+			if err := b.Use(def("guard", []capability.Port{guard}, nil)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -520,28 +521,28 @@ func TestPlanExplainsActiveSelections(t *testing.T) {
 }
 
 func TestConditionalEntryChecksEveryCandidate(t *testing.T) {
-	guard := plugin.Define[string]("guard").Port()
-	other := plugin.Define[string]("other").Port()
-	wrong := plugin.Define[int]("guard").Port()
-	group := plugin.DefineGroup[string]("guard").Port()
+	guard := capability.Define[string]("guard").Port()
+	other := capability.Define[string]("other").Port()
+	wrong := capability.Define[int]("guard").Port()
+	group := capability.DefineGroup[string]("guard").Port()
 	for _, tc := range []struct {
 		name     string
-		provided []plugin.Port
+		provided []capability.Port
 		onDemand bool
 		want     error
 	}{
 		{"absent", ports("unrelated"), true, nil},
-		{"matching adapter", []plugin.Port{guard}, true, nil},
-		{"different type", []plugin.Port{wrong}, false, ErrConflict},
-		{"different group", []plugin.Port{group}, true, ErrConflict},
-		{"match cannot mask conflict", []plugin.Port{other, wrong}, true, ErrConflict},
+		{"matching adapter", []capability.Port{guard}, true, nil},
+		{"different type", []capability.Port{wrong}, false, ErrConflict},
+		{"different group", []capability.Port{group}, true, ErrConflict},
+		{"match cannot mask conflict", []capability.Port{other, wrong}, true, ErrConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := New(Options{})
 			factory := func() plugin.Unit { panic("dry run") }
 			worker := plugin.Fixed("job", plugin.Spec{
 				Enabled: true, Entry: plugin.Worker, New: factory,
-				RunIfAvailable: []plugin.Port{other, guard},
+				RunIfAvailable: []capability.Port{other, guard},
 			})
 			source := plugin.Fixed("source", plugin.Spec{
 				Enabled: true, OnDemand: tc.onDemand, Provides: tc.provided, New: factory,

@@ -13,9 +13,6 @@ import (
 
 // body_omitted_reason / 截断占位（脱敏由注入的 masking 服务负责）
 const (
-	omitBinaryContent           = "binary_content"
-	omitImageContent            = "image_content"
-	omitFileUpload              = "file_upload"
 	omitBodyTooLarge            = "body_too_large"
 	omitAccessBodyDisabled      = "access_body_disabled"
 	omitContentTypeNotSupported = "content_type_not_supported"
@@ -64,8 +61,7 @@ func captureRequestBody(r *http.Request, cfg logger.AccessConfig, mask *masking.
 		return out
 	}
 
-	ct := strings.ToLower(out.ContentType)
-	if reason := omitReasonByContentType(ct); reason != "" {
+	if reason := httputil.OmitBodyReason(out.ContentType); reason != "" {
 		out.OmittedReason = reason
 		return out
 	}
@@ -78,15 +74,12 @@ func captureRequestBody(r *http.Request, cfg logger.AccessConfig, mask *masking.
 	if maxSize <= 0 {
 		maxSize = 8192
 	}
-	original := r.Body
-	recorded, err := io.ReadAll(io.LimitReader(original, int64(maxSize)+1))
+	recorded, err := httputil.ReadRequestBody(r, maxSize)
 	if err != nil {
-		_ = original.Close()
 		r.Body = io.NopCloser(&failedRequestBody{data: recorded, err: err})
 		out.OmittedReason = omitCaptureFailed
 		return out
 	}
-	httputil.ReplayRequestBody(r, original, recorded, maxSize)
 	if len(recorded) == 0 {
 		return out
 	}
@@ -101,23 +94,6 @@ func captureRequestBody(r *http.Request, cfg logger.AccessConfig, mask *masking.
 		out.Bytes = int64(len(recorded))
 	}
 	return out
-}
-
-// omitReasonByContentType 根据 Content-Type 返回必须省略正文的原因；可记录时返回空
-func omitReasonByContentType(ct string) string {
-	switch {
-	case strings.HasPrefix(ct, "multipart/"):
-		return omitFileUpload
-	case strings.HasPrefix(ct, "image/"):
-		return omitImageContent
-	case strings.Contains(ct, "octet-stream"),
-		strings.Contains(ct, "application/pdf"),
-		strings.Contains(ct, "application/zip"),
-		strings.Contains(ct, "application/vnd."):
-		return omitBinaryContent
-	default:
-		return ""
-	}
 }
 
 // collectHeaders 采集 HTTP Header，敏感键脱敏，超长值按 UTF-8 边界截断
@@ -203,8 +179,7 @@ func (w *accessBodyWriter) captureResult(cfg logger.AccessConfig, mask *masking.
 		out.OmittedReason = omitAccessBodyDisabled
 		return out
 	}
-	ct := strings.ToLower(contentType)
-	if reason := omitReasonByContentType(ct); reason != "" {
+	if reason := httputil.OmitBodyReason(contentType); reason != "" {
 		out.OmittedReason = reason
 		return out
 	}

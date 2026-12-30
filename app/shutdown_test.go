@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web/httpserver"
@@ -106,7 +107,7 @@ func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
 		var rt *Runtime
 		var closed atomic.Bool
 		var self atomic.Bool
-		rootKey := plugin.Define[int]("db")
+		rootKey := capability.Define[int]("db")
 		db := plugin.Fixed("db", plugin.Value(rootKey, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed.Store(true); return nil }))
 		u := &failingStop{testUnit: &testUnit{start: func(g plugin.Tasks) error {
 			return g.Loop("task", func(plugin.Work) error { rt.RequestStop(nil); return nil })
@@ -123,7 +124,7 @@ func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
 		if mode == "stop-error" {
 			u.fail = errors.New("flush failed after all tasks joined")
 		}
-		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
+		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
 		err := rt.Run(t.Context())
 		snap := rt.Snapshot()
 		if mode == "stop-error" {
@@ -177,8 +178,8 @@ func (u *contextSource) BindContext(ctx context.Context) context.Context {
 
 func TestAfterDoesNotBindContext(t *testing.T) {
 	var rt *Runtime
-	key := plugin.Define[plugin.ContextBinder]("binder")
-	provider := plugin.Fixed("provider", plugin.Value(key, nil, func(context.Context, plugin.Scope) (plugin.ContextBinder, error) { return &contextSource{}, nil }, nil))
+	key := capability.Define[capability.ContextBinder]("binder")
+	provider := plugin.Fixed("provider", plugin.Value(key, nil, func(context.Context, plugin.Scope) (capability.ContextBinder, error) { return &contextSource{}, nil }, nil))
 	owner := workerUnit("owner", &testUnit{start: func(g plugin.Tasks) error {
 		return g.Loop("loop", func(w plugin.Work) error {
 			if w.Active.Value(boundKey{}) != nil {
@@ -237,12 +238,12 @@ func TestBusySignalsAcrossStages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var rt *Runtime
 			var closed atomic.Bool
-			key := plugin.Define[int]("db")
+			key := capability.Define[int]("db")
 			db := plugin.Fixed("db", plugin.Value(key, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed.Store(true); return nil }))
 			u := &testUnit{start: func(g plugin.Tasks) error {
 				return g.Loop("reader", func(plugin.Work) error { rt.RequestStop(nil); return tc.task })
 			}, drain: func() error { return tc.drain }, close: func() error { return tc.close }}
-			worker := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit {
+			worker := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit {
 				if tc.hasStop {
 					return &failingStop{testUnit: u, fail: tc.stop}
 				}

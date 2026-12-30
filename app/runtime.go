@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/metrics/meter"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
@@ -113,7 +114,7 @@ type Runtime struct {
 type node struct {
 	*entry
 	unit           plugin.Unit
-	binders        []plugin.ContextBinder
+	binders        []capability.ContextBinder
 	intake, active context.Context
 	lifecycle      lifecycle
 	monitorDone    chan struct{}
@@ -296,14 +297,14 @@ func (r *Runtime) observe(events <-chan Event) {
 }
 
 func (r *Runtime) start(ctx context.Context) error {
-	values := make(map[plugin.Port]any)
+	values := make(map[capability.Port]any)
 	for _, n := range r.nodes {
 		for _, key := range n.bindings {
-			if b, ok := values[key].(plugin.ContextBinder); ok {
+			if b, ok := values[key].(capability.ContextBinder); ok {
 				n.binders = append(n.binders, b)
 			}
 		}
-		s := &scope{spec: n.spec, inputs: values, outputs: make(map[plugin.Port]any)}
+		s := &scope{spec: n.spec, inputs: values, outputs: make(map[capability.Port]any)}
 		err := r.startHook(ctx, n, "init", func() error {
 			n.intake, n.active = n.bind(r.intake), n.bind(r.active)
 			ctx := n.bind(ctx)

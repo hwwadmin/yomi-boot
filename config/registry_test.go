@@ -263,7 +263,7 @@ func TestExpandEnvDefaults_StopsAfterNewline(t *testing.T) {
 	_ = os.Unsetenv("YOMI_NEWLINE")
 }
 
-func TestSectionNamesUseViperCaseRules(t *testing.T) {
+func TestSectionNamesIgnoreCase(t *testing.T) {
 	dest := &testHTTPConfig{Port: 1}
 	reg := config.NewRegistry().Register(config.NewSection("Jobs", dest, nil))
 	expectPanic(t, func() { reg.Register(config.NewSection("jobs", &testHTTPConfig{}, nil)) })

@@ -67,7 +67,7 @@ func TestCaptureRequestBody_EmptyAndImage(t *testing.T) {
 	image := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("png"))
 	image.Header.Set("Content-Type", "image/png")
 	got = captureRequestBody(image, logger.AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
-	if got.OmittedReason != omitImageContent {
+	if got.OmittedReason != "image_content" {
 		t.Fatalf("图片正文应省略: %+v", got)
 	}
 }
@@ -99,7 +99,7 @@ func TestCaptureRequestBody_MultipartOmitted(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/upload", buf)
 	req.Header.Set("Content-Type", contentType)
 	got := captureRequestBody(req, logger.AccessConfig{RecordBody: true, MaxBodyBytes: 64}, nil)
-	if got.OmittedReason != omitFileUpload {
+	if got.OmittedReason != "file_upload" {
 		t.Fatalf("multipart 正文应按 file_upload 省略: %+v", got)
 	}
 	if got.Value != "" {
@@ -197,12 +197,12 @@ func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
 	}
 	imageReq := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString("png"))
 	imageReq.Header.Set("Content-Type", "image/png")
-	if captureRequestBody(imageReq, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != omitImageContent {
+	if captureRequestBody(imageReq, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != "image_content" {
 		t.Fatal("图片正文应省略")
 	}
 	pdfReq := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString("pdf"))
 	pdfReq.Header.Set("Content-Type", "application/pdf")
-	if captureRequestBody(pdfReq, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != omitBinaryContent {
+	if captureRequestBody(pdfReq, logger.AccessConfig{RecordBody: true}, nil).OmittedReason != "binary_content" {
 		t.Fatal("二进制正文应省略")
 	}
 	emptyBody := httptest.NewRequest(http.MethodPost, "/", nil)
@@ -238,7 +238,7 @@ func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
 		}
 		writer.capture([]byte("more"))
 		image := writer.captureResult(logger.AccessConfig{RecordBody: true}, nil, "image/png")
-		if image.OmittedReason != omitImageContent {
+		if image.OmittedReason != "image_content" {
 			t.Fatal("响应图片应省略")
 		}
 		disabled := writer.captureResult(logger.AccessConfig{}, nil, "text/plain")

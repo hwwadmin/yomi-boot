@@ -2,6 +2,7 @@ package boot
 
 import (
 	"github.com/hwwadmin/yomi-boot/boot/base"
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web"
 	"github.com/hwwadmin/yomi-boot/web/middleware"
@@ -22,10 +23,10 @@ func standardMiddleware() []plugin.Definition {
 		}).ActivatedBy(CORSSectionKey + ".enabled"),
 		plugin.Fixed("http.trace", web.Middleware(200, nil, func(plugin.Scope) router.Middleware { return httptrace.Middleware() })),
 		plugin.ConfiguredIfPresent("http.access", base.LogSectionKey, func(c *base.LogConfig) plugin.Spec {
-			if !c.ToConfig().Access.EnabledOrDefault() {
+			if !c.Access.EnabledOrDefault() {
 				return plugin.Disabled("log.access.enabled=false")
 			}
-			return web.Middleware(400, []plugin.Port{base.Log.Port()}, func(plugin.Scope) router.Middleware { return httplog.Middleware(c.ToConfig().Access) })
+			return web.Middleware(400, []capability.Port{base.Log.Port()}, func(plugin.Scope) router.Middleware { return httplog.Middleware(c.Access) })
 		}).ActivatedBy(base.LogSectionKey + ".access.enabled"),
 		plugin.Fixed("http.recovery", web.Middleware(500, nil, func(plugin.Scope) router.Middleware { return middleware.Recovery() })),
 		plugin.Configured("http.guard", web.SectionKey, func(c *web.BootConfig) plugin.Spec {

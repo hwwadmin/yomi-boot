@@ -18,10 +18,10 @@
 ## 包与依赖
 
 - `boot` 提供标准 HTTP 预设，`boot/base` 提供应用信息、时区、日志和脱敏的装配。
-- `app` 管理运行时，`plugin` 定义资源、依赖和任务契约，`task` 负责准入和执行上下文。
+- [capability](capability/key.go) 只依赖标准库，提供类型化资源键、端口和资源组。`plugin` 负责装配与生命周期，`app` 管理运行时，`task` 负责准入和执行上下文。
 - `web` 管理 HTTP 路由、响应与中间件，`web/httpserver` 可独立接管监听器。
 - `metrics` 导出快照，`metrics/meter` 供插件按应用记录指标。
 
-运行 `go test ./...` 和 `go vet ./...` 检查框架。测试无需 Docker。
+运行 `make check-release` 关闭工作区，检查模块清单并执行 `go vet` 和全量测试。测试无需 Docker。
 
 [使用指南](docs/guide.md) · [Apache 2.0 许可证](LICENSE)

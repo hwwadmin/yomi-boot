@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
@@ -76,7 +77,7 @@ func (u *addedStart) Start(context.Context, plugin.Tasks) error { return nil }
 func TestLifecycleStartupBusy(t *testing.T) {
 	for _, phase := range []string{"init", "start", "check", "task"} {
 		var closed atomic.Bool
-		key := plugin.Define[int]("pool")
+		key := capability.Define[int]("pool")
 		pool := plugin.Fixed("pool", plugin.Value(key, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed.Store(true); return nil }))
 		u := &testUnit{}
 		switch phase {
@@ -92,7 +93,7 @@ func TestLifecycleStartupBusy(t *testing.T) {
 		case "task":
 			u.start = func(g plugin.Tasks) error { return g.Loop("read", func(plugin.Work) error { return ErrBusy }) }
 		}
-		r := build(t, Options{}, pool, plugin.Fixed("consumer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit { return u }}))
+		r := build(t, Options{}, pool, plugin.Fixed("consumer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit { return u }}))
 		err := r.Run(t.Context())
 		s := r.Snapshot()
 		if !errors.Is(err, ErrBusy) || closed.Load() || len(s.Busy) != 2 || s.Resources["pool"] != Protected || s.Resources["consumer"] != Protected || s.Blockers[0].Phase != phase {
@@ -160,15 +161,15 @@ func (*busyWorker) Start(_ context.Context, g plugin.Tasks) error {
 }
 
 func TestTaskBusyProtectsBeforeDrain(t *testing.T) {
-	key := plugin.Define[int]("pool")
+	key := capability.Define[int]("pool")
 	pool := &onlyStop{Resource: &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error { return plugin.Provide(s, key, 1) }}}
 	job := &onlyStop{Resource: &plugin.Resource{Open: func(context.Context, plugin.Scope) error { return nil }}}
 	for _, u := range []*onlyStop{pool, job} {
 		u.Release = func(context.Context) error { u.closed.Store(true); return nil }
 	}
 	r := build(t, Options{},
-		plugin.Fixed("pool", plugin.Spec{Enabled: true, Provides: []plugin.Port{key.Port()}, New: func() plugin.Unit { return pool }}),
-		plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, New: func() plugin.Unit { return &busyWorker{job} }}))
+		plugin.Fixed("pool", plugin.Spec{Enabled: true, Provides: []capability.Port{key.Port()}, New: func() plugin.Unit { return pool }}),
+		plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit { return &busyWorker{job} }}))
 	err := r.Run(t.Context())
 	s := r.Snapshot()
 	if !errors.Is(err, ErrBusy) || !errors.Is(err, ErrTaskExited) || len(s.Blockers) != 2 || s.Tasks["worker"] != 0 {

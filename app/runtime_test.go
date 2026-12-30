@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web/httpserver"
 )
@@ -172,7 +173,7 @@ func TestHTTPAndWorkerGate(t *testing.T) {
 					w.WriteHeader(204)
 				}), nil
 			}, nil))
-			server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []plugin.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return listener }})
+			server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []capability.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return listener }})
 			other := unit("worker", &testUnit{
 				start: func(g plugin.Tasks) error {
 					return g.Loop("consumer", func(w plugin.Work) error { close(ran); <-w.Intake.Done(); return nil })
@@ -267,7 +268,7 @@ func TestBlockedTaskProtectsDependencies(t *testing.T) {
 	}
 	active, unblock := make(chan struct{}), make(chan struct{})
 	defer close(unblock)
-	key := plugin.Define[int]("data")
+	key := capability.Define[int]("data")
 	db := plugin.Fixed("db", plugin.Value(key, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed = append(closed, "db"); return nil }))
 	worker := &testUnit{start: func(t plugin.Tasks) error {
 		return t.Loop("job", func(w plugin.Work) error {
@@ -281,7 +282,7 @@ func TestBlockedTaskProtectsDependencies(t *testing.T) {
 			return nil
 		})
 	}}
-	stuck := plugin.Fixed("writer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []plugin.Port{key.Port()}, After: []string{"other"}, New: func() plugin.Unit { return worker }})
+	stuck := plugin.Fixed("writer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, After: []string{"other"}, New: func() plugin.Unit { return worker }})
 	r := build(t, Options{ShutdownTimeout: 200 * time.Millisecond}, db, resource("other"), stuck)
 	go func() { _ = r.Run(t.Context()) }()
 	wait(t, active)
@@ -346,10 +347,10 @@ func TestStopDuringCheckDoesNotOpen(t *testing.T) {
 }
 
 func TestLateInitCannotPublish(t *testing.T) {
-	key := plugin.Define[string]("late")
+	key := capability.Define[string]("late")
 	unblock, closed := make(chan struct{}), make(chan struct{})
 	published := make(chan error, 1)
-	spec := plugin.Spec{Enabled: true, Provides: []plugin.Port{key.Port()}, New: func() plugin.Unit {
+	spec := plugin.Spec{Enabled: true, Provides: []capability.Port{key.Port()}, New: func() plugin.Unit {
 		return &plugin.Resource{Open: func(ctx context.Context, s plugin.Scope) error {
 			<-ctx.Done()
 			<-unblock
@@ -423,7 +424,7 @@ func TestInflightHTTPFinishesBeforeDatabaseClose(t *testing.T) {
 		}
 		return l, err
 	}}
-	server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []plugin.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return ln }})
+	server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []capability.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return ln }})
 	ready := make(chan struct{})
 	observer := unit("watcher", &testUnit{start: func(g plugin.Tasks) error {
 		return g.Loop("wait", func(w plugin.Work) error { close(ready); <-w.Intake.Done(); return nil })

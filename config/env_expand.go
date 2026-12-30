@@ -43,11 +43,13 @@ func ExpandEnvDefaults(content string) (string, error) {
 	return expanded, nil
 }
 
-// expandYAMLScalars 在 YAML 识别出标量之后替换占位符，防止替换值被识别为注释、
-// 八进制数或布尔值。整数、布尔、时长等目标字段仍由 UnmarshalKey 按类型转换。
-func expandYAMLScalars(raw string) (string, error) {
+// parseYAML 在 YAML 识别出标量之后替换占位符，防止替换值被识别为注释、
+// 八进制数或布尔值。整数、布尔、时长等目标字段仍由配置解码器按类型转换。
+func parseYAML(raw string) (map[string]any, error) {
+	var root map[string]any
 	if !envDefaultPattern.MatchString(raw) {
-		return raw, nil
+		err := decodeSingleYAML(raw, &root)
+		return root, err
 	}
 
 	// 先用普通字符串遮住占位符，兼容行内集合和含 YAML 特殊字符的默认值。
@@ -68,27 +70,26 @@ func expandYAMLScalars(raw string) (string, error) {
 		return token
 	})
 	if err != nil {
-		return "", err
+		return nil, errs.Wrap(err, "展开配置占位符失败")
 	}
 
 	var doc yaml.Node
 	if err := decodeSingleYAML(masked, &doc); err != nil {
-		return "", err
+		return nil, err
 	}
 	replacer := strings.NewReplacer(replacements...)
 	var expand func(*yaml.Node)
 	expand = func(n *yaml.Node) {
 		if n.Kind == yaml.ScalarNode && strings.Contains(n.Value, prefix) {
 			n.Value = replacer.Replace(n.Value)
-			if n.Tag == "!!str" {
-				n.Style = yaml.DoubleQuotedStyle
-			}
 		}
 		for _, child := range n.Content {
 			expand(child)
 		}
 	}
 	expand(&doc)
-	expanded, err := yaml.Marshal(&doc)
-	return string(expanded), err
+	if err := doc.Decode(&root); err != nil {
+		return nil, err
+	}
+	return root, nil
 }

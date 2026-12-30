@@ -7,10 +7,11 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-var Handler = plugin.Define[http.Handler]("http.handler")
+var Handler = capability.Define[http.Handler]("http.handler")
 
 // Listener 接收一个工厂，每次运行独占一个 server。实际端口可通过 Listen 回调在测试中注入。
 type Listener struct {
@@ -89,7 +90,7 @@ func Definition(newServer func() *http.Server) plugin.Definition {
 func Spec(newServer func() *http.Server) plugin.Spec {
 	return plugin.Spec{
 		Entry:   plugin.Listener,
-		Enabled: true, Requires: []plugin.Port{Handler.Port()}, New: func() plugin.Unit {
+		Enabled: true, Requires: []capability.Port{Handler.Port()}, New: func() plugin.Unit {
 			return &Listener{Server: newServer()}
 		},
 	}

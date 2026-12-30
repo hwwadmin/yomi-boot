@@ -1,6 +1,7 @@
 package boot
 
 import (
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web/middleware/cors"
@@ -45,13 +46,13 @@ func (c CORSConfig) Validate() error {
 }
 
 // CORSSection 将 CORS 开关绑定到 HTTP 预设的中间件集合。
-func CORSSection[T any](layers plugin.Group[T]) func() config.Section {
+func CORSSection[T any](layers capability.Group[T]) func() config.Section {
 	return func() config.Section {
 		return plugin.SettingsFor(CORSSectionKey, func(c CORSConfig) []plugin.Role {
 			if !c.EnabledOrDefault() {
 				return nil
 			}
-			return []plugin.Role{{Switch: "enabled", Provides: []plugin.Port{layers.Port()}}}
+			return []plugin.Role{{Switch: "enabled", Provides: []capability.Port{layers.Port()}}}
 		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
@@ -12,12 +13,12 @@ import (
 type scope struct {
 	mu      sync.Mutex
 	spec    plugin.Spec
-	inputs  map[plugin.Port]any
-	outputs map[plugin.Port]any
+	inputs  map[capability.Port]any
+	outputs map[capability.Port]any
 	failed  error
 }
 
-func (s *scope) Lookup(p plugin.Port) (any, bool, error) {
+func (s *scope) Lookup(p capability.Port) (any, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.outputs == nil {
@@ -34,7 +35,7 @@ func (s *scope) Lookup(p plugin.Port) (any, bool, error) {
 	return v, ok, nil
 }
 
-func (s *scope) Publish(p plugin.Port, v any) error {
+func (s *scope) Publish(p capability.Port, v any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.outputs == nil {

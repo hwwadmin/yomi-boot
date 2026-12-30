@@ -7,10 +7,11 @@ import (
 	"log"
 
 	"github.com/hwwadmin/yomi-boot/app"
+	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-var greeting = plugin.Define[string]("demo.greeting")
+var greeting = capability.Define[string]("demo.greeting")
 
 func run(ctx context.Context) error {
 	b := app.New(app.Options{AllowNoEntry: true})
