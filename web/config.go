@@ -8,6 +8,7 @@ const SectionKey = "http"
 // BootConfig 表示 http 配置段的 YAML 绑定。
 // 仅由标准 HTTP 预设注册。应用的总停机预算由 app.Options 设置。
 type BootConfig struct {
+	Host                     string   `mapstructure:"host"`                        // Host 是 HTTP 监听 IP 或主机名，留空监听所有本机地址
 	Port                     int      `mapstructure:"port"`                        // Port 是 HTTP 监听端口号
 	ReadTimeoutSeconds       int      `mapstructure:"read_timeout_seconds"`        // ReadTimeoutSeconds 是读超时秒数，未配置默认 10
 	WriteTimeoutSeconds      int      `mapstructure:"write_timeout_seconds"`       // WriteTimeoutSeconds 是写超时秒数，未配置默认 15

@@ -5,6 +5,14 @@ import (
 	"time"
 )
 
+func TestConfigRejectsHostWhitespace(t *testing.T) {
+	for _, host := range []string{" 127.0.0.1", "localhost ", " "} {
+		if err := (Config{Host: host, Port: 8080}).Validate(); err == nil {
+			t.Errorf("http.host = %q 含首尾空格，应校验失败", host)
+		}
+	}
+}
+
 // TestConfigTimeoutDefaults 验证未配置时使用默认超时
 func TestConfigTimeoutDefaults(t *testing.T) {
 	cfg := Config{Port: 8080}

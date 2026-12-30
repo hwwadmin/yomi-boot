@@ -1,7 +1,8 @@
 package router
 
 import (
-	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ const (
 
 // Config 表示 HTTP 服务运行时配置
 type Config struct {
+	Host                     string   // Host 是 HTTP 监听 IP 或主机名，留空监听所有本机地址
 	Port                     int      // Port 是 HTTP 监听端口号
 	ReadTimeoutSeconds       int      // ReadTimeoutSeconds 是读超时秒数，未配置默认 10
 	WriteTimeoutSeconds      int      // WriteTimeoutSeconds 是写超时秒数，未配置默认 15
@@ -31,6 +33,9 @@ type Config struct {
 
 // Validate 校验 HTTP 配置本段语义
 func (c Config) Validate() error {
+	if c.Host != strings.TrimSpace(c.Host) {
+		return errs.New("http.host 不能含首尾空格")
+	}
 	if c.Port <= 0 {
 		return errs.New("http.port 必须大于 0")
 	}
@@ -62,7 +67,7 @@ func (c Config) RouterPrefixClean() string {
 
 // ListenAddr 返回 http.Server 所需的监听地址
 func (c Config) ListenAddr() string {
-	return fmt.Sprintf(":%d", c.Port)
+	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
 }
 
 // ReadTimeout 返回 HTTP 读超时，未配置时默认 10 秒

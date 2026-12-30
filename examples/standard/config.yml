@@ -10,4 +10,5 @@ log:
     max_backups: 2
     max_total_mb: 50
 http:
+  host: ""
   port: 8081
