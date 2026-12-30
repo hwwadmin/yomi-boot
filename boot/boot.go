@@ -8,9 +8,9 @@ import (
 	"syscall"
 
 	"github.com/hwwadmin/yomi-boot/app"
+	"github.com/hwwadmin/yomi-boot/banner"
 	"github.com/hwwadmin/yomi-boot/boot/base"
 	"github.com/hwwadmin/yomi-boot/capability"
-	"github.com/hwwadmin/yomi-boot/internal/banner"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web"
 )
