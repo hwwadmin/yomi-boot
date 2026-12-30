@@ -10,7 +10,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/app"
 	"github.com/hwwadmin/yomi-boot/banner"
 	"github.com/hwwadmin/yomi-boot/boot/base"
-	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web"
 )
@@ -30,8 +29,7 @@ func New(opts app.Options) (*app.Builder, error) {
 	if err := b.Use(standardMiddleware()...); err != nil {
 		return nil, err
 	}
-	engine := web.Engine()
-	engine.Context = []capability.Key[capability.ContextBinder]{base.Log}
+	engine := web.Engine().WithOptional(base.Log.Port())
 	if err := b.Use(engine, web.Listener()); err != nil {
 		return nil, err
 	}

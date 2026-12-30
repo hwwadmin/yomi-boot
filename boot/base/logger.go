@@ -14,7 +14,7 @@ const LogName = "logger"
 func LogDefinition() plugin.Definition {
 	return plugin.Configured(LogName, LogSectionKey, func(c *LogConfig) plugin.Spec {
 		return plugin.Spec{
-			Enabled:  true,
+			Mode:     plugin.ModeEnabled,
 			Requires: []capability.Port{App.Port(), Location.Port(), Masking.Port()},
 			Provides: []capability.Port{Log.Port()},
 			New:      func() plugin.Unit { return &logUnit{cfg: c.ToConfig()} },

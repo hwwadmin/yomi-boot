@@ -47,12 +47,11 @@ func countRequests() plugin.Definition {
 | 需求 | 写法 |
 | --- | --- |
 | 缺了就无法工作 | 写进 `Requires`。缺少提供者时，`Build` 会报错 |
-| 有就用，没有也能工作 | 写进 `Optional`，用 `plugin.Find` 判断是否存在 |
+| 有就用，没有也能工作 | 写进 `Optional`，用 `plugin.Find` 判断是否存在。提供者存在但初始化失败时，应用仍会回滚 |
+| 给已有定义添加可选依赖 | 用 `def.WithOptional(key.Port())` 返回新定义。重复的键会去重，已有必需依赖仍然必需 |
 | 多个插件都能提供，比如一组中间件 | 用 `DefineGroup` 定义，`Contribute` 加入，`Collect` 按初始化顺序读取。普通 `Define` 只允许一个提供者 |
-| 只要求先启动或先关闭 | 用 `After` 或 `CloseBefore`。如果还要读取资源，仍要声明依赖 |
-| 同一个插件必须同时提供两项功能 | 用 `Constraint{IfPresent: a, Require: b}`，同时把 `b` 放入 `Requires` 或 `Optional` |
 
-后台任务可以用 [plugin.Job](workers.md)。任务要写入当前应用的日志时，声明 `base.Log.Port()` 依赖，并使用 `logger.Info(ctx, ...)` 等带上下文的方法。
+后台任务可以用 [plugin.Job](workers.md)。例如 `job = job.WithOptional(base.Log.Port())` 会在应用提供日志时绑定上下文。必须使用该日志实例时，把 `base.Log.Port()` 放进 `Requires`。两种方式都使用 `logger.Info(ctx, ...)` 等带上下文的方法。框架沿资源依赖传递 `ContextBinder`，同一个键只绑定一次。
 
 需要自己管理初始化和释放时实现 [plugin.Unit](../plugin/plugin.go)。把打开连接等动作放在 `Init`，以便启动失败时清理。
 
@@ -60,10 +59,33 @@ func countRequests() plugin.Definition {
 
 始终启用的插件可以用 `plugin.Fixed`。需要按 YAML 决定是否启用时，用 `plugin.Configured` 读取对应配置段，关闭时返回 `plugin.Disabled("原因")`。业务自己的配置段可用 `config.NewSection` 注册。
 
-以自定义消息组件为例，用户打开 `publisher_enabled` 后，框架要检查是否真的有插件能发送消息。
+例如数据库连接池和事务插件都读取 `db` 配置，只有连接池负责 `db.enabled`。两个构建函数都按配置决定是否启用。
 
-- **谁决定启用？** 插件的 `Decide` 或 `Configured` 回调。`ActivatedBy("redis_stream.publisher_enabled")` 只告诉框架这个插件对应哪个开关。
-- **谁检查配置？** 普通 `enabled` 开关用 `plugin.Settings`。有多个开关、默认开启或指定输出时，用 `plugin.SettingsFor` 返回当前需要的 `Role`。同一个角色要求的输出和入口必须由同一个已启用、未降级的插件提供。
-- **什么时候可以跳过？** `OnDemand` 让适配器在有人需要时才启用。没有输出的入口可用 `RunIfAvailable` 指定候选依赖，全部缺席才跳过。已开启的角色还要用 `SkipIfMissing` 明确允许这种情况。名称相同但类型或分组不匹配会报错。
+```go
+pool := plugin.Configured("db", "db", buildPool).ActivatedBy("db.enabled")
+tx := plugin.Configured("tx", "db", buildTx)
+```
+
+`Configured` 和 `ConfiguredIfPresent` 都只读取配置。`ActivatedBy` 声明开关归属，实际启用条件仍由插件回调决定。配合 `plugin.Settings` 注册配置段后，如果显式开启 `db.enabled` 却移除连接池，保留事务插件也无法通过 `Build`。
+
+有多个开关、默认开启或指定输出时，用 `plugin.SettingsFor` 返回当前需要的 `Role`。同一个角色要求的输出和入口必须由同一个正常启用的插件提供。
 
 需要读取多个配置段时，用 `Definition.Sections` 列出段名。`nil` 会传入完整副本，空切片不传任何段。`Config.Supplied` 检查用户有没有填某项，`ExplicitlyEnabled` 检查是否明确填了真值。具体接口见[配置定义](../plugin/configured.go)。
+
+## 直接编写 Spec
+
+`plugin.Value` 和 `plugin.JobSpec` 会设置正常启用模式。手写 `plugin.Spec` 时选一个 `Mode`。
+
+| 模式 | 用途 |
+| --- | --- |
+| `plugin.ModeEnabled` | 正常启用，允许承接配置开关 |
+| `plugin.ModeDisabled` | 零值，跳过实例创建。推荐用 `plugin.Disabled("原因")` |
+| `plugin.ModeFallback` | 关闭功能时提供降级实现。不能满足已开启的角色，`ReplaceImplementation` 也会保留这个实现 |
+| `plugin.ModeOnDemand` | 只有被选中的消费者需要时才装配。必须有输出，不能是入口或承接开关 |
+
+一般只需声明资源依赖。特殊约束集中在 `Spec.Advanced`，类型为 `plugin.AdvancedOptions`。
+
+- 无输出入口可用 `RunIfAvailable` 指定候选能力，全部缺席才跳过。已开启的角色还要用 `Role.SkipIfMissing` 明确允许跳过。名称相同但类型或分组不匹配会报错。
+- `Constraints` 中的 `plugin.Constraint{IfPresent: a, Require: b}` 要求提供 `a` 的插件同时提供 `b`。仍须把 `b` 放入 `Requires` 或 `Optional`。
+- `After` 仅约束启动顺序，`CloseBefore` 仅约束释放顺序。两者都不授予资源访问权限，也不传递上下文或占用状态。
+- `IntakeBlock` 声明显式设置的单次阻塞领取时长。涉及阻塞领取的组件还应遵守 [Worker 的停机预算](workers.md)。

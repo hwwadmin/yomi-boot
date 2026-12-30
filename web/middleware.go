@@ -22,11 +22,16 @@ var Layers = capability.DefineGroup[Layer]("http.middleware")
 
 // Middleware 只在 Init 期间读取依赖。拥有独立生命周期的实现也可以直接发布 Layers。
 func Middleware(order int, needs []capability.Port, build func(plugin.Scope) router.Middleware) plugin.Spec {
-	return plugin.Spec{Enabled: true, Requires: needs, Provides: []capability.Port{Layers.Port()}, New: func() plugin.Unit {
-		return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
-			return plugin.Contribute(s, Layers, Layer{Order: order, Handler: build(s)})
-		}}
-	}}
+	return plugin.Spec{
+		Mode:     plugin.ModeEnabled,
+		Requires: needs,
+		Provides: []capability.Port{Layers.Port()},
+		New: func() plugin.Unit {
+			return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
+				return plugin.Contribute(s, Layers, Layer{Order: order, Handler: build(s)})
+			}}
+		},
+	}
 }
 
 func middlewares(s plugin.Scope, r Routing) ([]router.Middleware, error) {

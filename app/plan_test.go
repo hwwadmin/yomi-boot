@@ -17,7 +17,7 @@ import (
 )
 
 func def(id string, provides, requires []capability.Port) plugin.Definition {
-	return plugin.Fixed(id, plugin.Spec{Enabled: true, Provides: provides, Requires: requires, New: func() plugin.Unit { panic("plan must not construct units") }})
+	return plugin.Fixed(id, plugin.Spec{Mode: plugin.ModeEnabled, Provides: provides, Requires: requires, New: func() plugin.Unit { panic("plan must not construct units") }})
 }
 
 func ports(names ...string) []capability.Port {
@@ -72,9 +72,9 @@ func TestInvalidPlan(t *testing.T) {
 	group := capability.DefineGroup[string]("x").Port()
 	other := capability.DefineGroup[int]("x").Port()
 	constraint := plugin.Fixed("check", plugin.Spec{
-		Enabled: true, Optional: ports("ack"),
-		Constraints: []plugin.Constraint{{IfPresent: ports("sender")[0], Require: ports("ack")[0]}},
-		New:         func() plugin.Unit { panic("build must not create units") },
+		Mode: plugin.ModeEnabled, Optional: ports("ack"),
+		Advanced: plugin.AdvancedOptions{Constraints: []plugin.Constraint{{IfPresent: ports("sender")[0], Require: ports("ack")[0]}}},
+		New:      func() plugin.Unit { panic("build must not create units") },
 	})
 	for _, tc := range []struct {
 		name string
@@ -112,7 +112,7 @@ func TestScopeRejectsIncompletePublish(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			b := New(Options{})
 			key := capability.Define[string]("key")
-			spec := plugin.Spec{Enabled: true, Provides: ports("key"), Optional: ports("other")}
+			spec := plugin.Spec{Mode: plugin.ModeEnabled, Provides: ports("key"), Optional: ports("other")}
 			spec.New = func() plugin.Unit {
 				return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
 					switch mode {
@@ -188,7 +188,7 @@ func TestBuilderEditsAndBudgets(t *testing.T) {
 }
 
 func TestPlanExplainsDependenciesAndShutdown(t *testing.T) {
-	worker := plugin.Fixed("job", plugin.Spec{Entry: plugin.Worker, Enabled: true, Requires: ports("data"), Optional: ports("log", "audit"), After: []string{"db"}, New: func() plugin.Unit { panic("dry run") }})
+	worker := plugin.Fixed("job", plugin.Spec{Entry: plugin.Worker, Mode: plugin.ModeEnabled, Requires: ports("data"), Optional: ports("log", "audit"), Advanced: plugin.AdvancedOptions{After: []string{"db"}}, New: func() plugin.Unit { panic("dry run") }})
 	r := build(t, Options{ShutdownTimeout: 8 * time.Second}, worker, def("db", ports("data", "log"), nil))
 	p := r.Plan()
 	step := p.Steps[1]
@@ -235,7 +235,7 @@ func TestRemovedPluginExplicitConfig(t *testing.T) {
 			if err := b.Section(switchSection); err != nil {
 				t.Fatal(err)
 			}
-			d := plugin.Configured("sample", "demo", func(s *switchSettings) plugin.Spec { return plugin.Spec{Enabled: true, Fallback: !s.Enabled} })
+			d := plugin.Configured("sample", "demo", func(*switchSettings) plugin.Spec { panic("removed") }).ActivatedBy("demo.enabled")
 			if err := b.Use(d, workerUnit("unrelated", &testUnit{})); err != nil {
 				t.Fatal(err)
 			}
@@ -257,7 +257,7 @@ func TestRemovedPluginExplicitConfig(t *testing.T) {
 func TestOptionalProviderFailureAbortsInit(t *testing.T) {
 	cause := errors.New("log unavailable")
 	logger := plugin.Fixed("logger", plugin.Value(capability.Define[string]("log"), nil, func(context.Context, plugin.Scope) (string, error) { return "", cause }, nil))
-	consumer := plugin.Fixed("job", plugin.Spec{Enabled: true, Entry: plugin.Worker, Optional: ports("log"), New: func() plugin.Unit { t.Error("consumer started"); return &testUnit{} }})
+	consumer := plugin.Fixed("job", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Optional: ports("log"), New: func() plugin.Unit { t.Error("consumer started"); return &testUnit{} }})
 	if err := build(t, Options{}, consumer, logger).Run(t.Context()); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
@@ -305,18 +305,17 @@ func TestScopedConfigAndReplacementContext(t *testing.T) {
 		return plugin.Disabled("ok")
 	})
 	key := capability.Define[capability.ContextBinder]("preset")
-	original := def("target", nil, nil)
-	original.Context = []capability.Key[capability.ContextBinder]{key}
+	original := def("target", nil, nil).WithOptional(key.Port())
 	if err := b.Use(scoped, second, original); err != nil {
 		t.Fatal(err)
 	}
-	for _, keys := range [][]capability.Key[capability.ContextBinder]{nil, {key}, {}, nil} {
-		d := def("target", nil, nil)
-		d.Context = keys
+	for _, keys := range [][]capability.Port{nil, {key.Port()}, {}, nil} {
+		d := def("target", nil, nil).WithOptional(keys...)
 		if err := b.Replace("target", d); err != nil {
 			t.Fatal(err)
 		}
-		if len(b.defs[b.index("target")].Context) != len(keys) {
+		spec, err := b.defs[b.index("target")].Select(nil)
+		if err != nil || !slices.Equal(spec.Optional, keys) {
 			t.Fatal(keys)
 		}
 	}
@@ -334,7 +333,7 @@ func TestSharedActivationRequiresEffectiveOwner(t *testing.T) {
 	if err := os.WriteFile(path, []byte("demo: {enabled: true}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fallback := plugin.Fixed("other", plugin.Spec{Enabled: true, Fallback: true, New: func() plugin.Unit { return &testUnit{} }})
+	fallback := plugin.Fixed("other", plugin.Spec{Mode: plugin.ModeFallback, New: func() plugin.Unit { return &testUnit{} }})
 	for _, tc := range []struct {
 		name        string
 		replacement plugin.Definition
@@ -375,8 +374,12 @@ func TestReplaceImplementationKeepsFallbackAndContracts(t *testing.T) {
 			factory := func(name string) func() plugin.Unit {
 				return func() plugin.Unit { created = name; return &testUnit{} }
 			}
-			original := plugin.Fixed("service", plugin.Spec{Enabled: true, Fallback: mode == "fallback", New: factory("original")})
-			original.Context = []capability.Key[capability.ContextBinder]{capability.Define[capability.ContextBinder]("logger")}
+			state := plugin.ModeEnabled
+			if mode == "fallback" {
+				state = plugin.ModeFallback
+			}
+			original := plugin.Fixed("service", plugin.Spec{Mode: state, New: factory("original")}).
+				WithOptional(capability.Define[capability.ContextBinder]("logger").Port())
 			if err := b.Use(original); err != nil {
 				t.Fatal(err)
 			}
@@ -385,7 +388,7 @@ func TestReplaceImplementationKeepsFallbackAndContracts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			fresh := plugin.Fixed("service", plugin.Spec{Enabled: true, New: factory("fresh")})
+			fresh := plugin.Fixed("service", plugin.Spec{Mode: plugin.ModeEnabled, New: factory("fresh")})
 			want, binding := "second", true
 			switch mode {
 			case "fallback":
@@ -431,7 +434,7 @@ func TestEntryRegistrationIsPerPlugin(t *testing.T) {
 		name   string
 		worker plugin.Definition
 	}{
-		{"no-start", plugin.Fixed("empty", plugin.Spec{Enabled: true, Entry: plugin.Worker, New: func() plugin.Unit { return &plugin.Resource{} }})},
+		{"no-start", plugin.Fixed("empty", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, New: func() plugin.Unit { return &plugin.Resource{} }})},
 		{"no-task", plugin.Job("empty", nil, func(plugin.Scope) plugin.StartFunc {
 			return func(context.Context, plugin.Tasks) error { return nil }
 		})},
@@ -454,11 +457,11 @@ func TestEntryRegistrationIsPerPlugin(t *testing.T) {
 func TestAdapterSelectionFollowsLiveConsumers(t *testing.T) {
 	out, mid, guard := capability.Define[string]("out").Port(), capability.Define[string]("mid").Port(), capability.Define[string]("guard").Port()
 	makeAdapter := func(id string, p capability.Port, requires ...capability.Port) plugin.Definition {
-		return plugin.Fixed(id, plugin.Spec{Enabled: true, OnDemand: true, Provides: []capability.Port{p}, Requires: requires, New: func() plugin.Unit { panic("dry run") }})
+		return plugin.Fixed(id, plugin.Spec{Mode: plugin.ModeOnDemand, Provides: []capability.Port{p}, Requires: requires, New: func() plugin.Unit { panic("dry run") }})
 	}
 	for _, present := range []bool{true, false} {
 		b := New(Options{})
-		job := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: []capability.Port{guard}, Requires: []capability.Port{out}, New: func() plugin.Unit { panic("dry run") }})
+		job := plugin.Fixed("worker", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Advanced: plugin.AdvancedOptions{RunIfAvailable: []capability.Port{guard}}, Requires: []capability.Port{out}, New: func() plugin.Unit { panic("dry run") }})
 		if err := b.Use(makeAdapter("outer", out, mid), makeAdapter("inner", mid), job); err != nil {
 			t.Fatal(err)
 		}
@@ -497,8 +500,8 @@ func TestPlanExplainsActiveSelections(t *testing.T) {
 		t.Fatal(err)
 	}
 	dryRun := func() plugin.Unit { panic("plan only") }
-	source := plugin.Fixed("adapter", plugin.Spec{Enabled: true, OnDemand: true, Provides: ports("data", "meta"), New: dryRun})
-	job := plugin.Fixed("job", plugin.Spec{Enabled: true, Entry: plugin.Worker, RunIfAvailable: ports("data", "absent", "meta"), New: dryRun}).ActivatedBy(" DEMO.Enabled ", "demo.other", "demo.enabled")
+	source := plugin.Fixed("adapter", plugin.Spec{Mode: plugin.ModeOnDemand, Provides: ports("data", "meta"), New: dryRun})
+	job := plugin.Fixed("job", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Advanced: plugin.AdvancedOptions{RunIfAvailable: ports("data", "absent", "meta")}, New: dryRun}).ActivatedBy(" DEMO.Enabled ", "demo.other", "demo.enabled")
 	if err := b.Use(job, source, def("reader", nil, ports("data"))); err != nil {
 		t.Fatal(err)
 	}
@@ -541,11 +544,15 @@ func TestConditionalEntryChecksEveryCandidate(t *testing.T) {
 			b := New(Options{})
 			factory := func() plugin.Unit { panic("dry run") }
 			worker := plugin.Fixed("job", plugin.Spec{
-				Enabled: true, Entry: plugin.Worker, New: factory,
-				RunIfAvailable: []capability.Port{other, guard},
+				Mode: plugin.ModeEnabled, Entry: plugin.Worker, New: factory,
+				Advanced: plugin.AdvancedOptions{RunIfAvailable: []capability.Port{other, guard}},
 			})
+			mode := plugin.ModeEnabled
+			if tc.onDemand {
+				mode = plugin.ModeOnDemand
+			}
 			source := plugin.Fixed("source", plugin.Spec{
-				Enabled: true, OnDemand: tc.onDemand, Provides: tc.provided, New: factory,
+				Mode: mode, Provides: tc.provided, New: factory,
 			})
 			if err := b.Use(worker, source); err != nil {
 				t.Fatal(err)
@@ -598,7 +605,7 @@ func TestEnabledRoleCannotBeSilentlyDropped(t *testing.T) {
 			if err := b.Section(tc.section); err != nil {
 				t.Fatal(err)
 			}
-			definition := plugin.Configured("sync", "demo", func(*switchSettings) plugin.Spec { panic("replaced") })
+			definition := plugin.Configured("sync", "demo", func(*switchSettings) plugin.Spec { panic("replaced") }).ActivatedBy("demo.enabled")
 			if err := b.Use(definition, workerUnit("other", &testUnit{})); err != nil {
 				t.Fatal(err)
 			}

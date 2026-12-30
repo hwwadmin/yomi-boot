@@ -17,7 +17,7 @@ type Role struct {
 
 // SatisfiedBy 只允许同一节点承接本角色的全部输出，类型和名称必须同时匹配。
 func (r Role) SatisfiedBy(spec Spec, selected bool) bool {
-	if !spec.Enabled || spec.Fallback || r.Entry != "" && spec.Entry != r.Entry {
+	if spec.Mode != ModeEnabled || r.Entry != "" && spec.Entry != r.Entry {
 		return false
 	}
 	for _, port := range r.Provides {
@@ -33,7 +33,7 @@ func (r Role) SatisfiedBy(spec Spec, selected bool) bool {
 		return false
 	}
 	for _, port := range r.SkipIfMissing {
-		if !slices.Contains(spec.RunIfAvailable, port) {
+		if !slices.Contains(spec.Advanced.RunIfAvailable, port) {
 			return false
 		}
 	}
@@ -66,9 +66,9 @@ func (s *settings[T]) Roles(cfg *config.Config) []Role {
 	return nil
 }
 
-// Configured 将单段配置映射为一次装配决定，后续阶段只捕获本次不可变配置。
+// Configured 读取单段配置并做出装配决定。负责配置开关的插件还须显式调用 ActivatedBy。
 func Configured[T any](id, section string, selectSpec func(*T) Spec) Definition {
-	return Definition{ID: id, Sections: []string{section}, ActivationKeys: []string{section + ".enabled"}, Decide: func(c *config.Config) (Spec, error) {
+	return Definition{ID: id, Sections: []string{section}, Decide: func(c *config.Config) (Spec, error) {
 		return selectSpec(config.MustSection[T](c, section)), nil
 	}}
 }

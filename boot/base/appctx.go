@@ -27,5 +27,5 @@ func LocationDefinition() plugin.Definition {
 		return plugin.Value(Location, nil, func(context.Context, plugin.Scope) (*time.Location, error) {
 			return appctx.LoadTimezone(c.ToConfig().Timezone)
 		}, nil)
-	}).ActivatedBy()
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/capability"
@@ -36,9 +37,8 @@ func Collect[T any](s Scope, g capability.Group[T]) ([]T, error) {
 // Definition 只声明选择逻辑。Decide 和 New 不得获取资源。
 type Definition struct {
 	fixed          bool
-	Sections       []string                                   // 非 nil 时只注入声明的配置段。
-	ActivationKeys []string                                   // 声明可承接的配置角色。是否启用由 Decide 决定。
-	Context        []capability.Key[capability.ContextBinder] // 可选的上下文绑定。
+	Sections       []string // 非 nil 时只注入声明的配置段。
+	ActivationKeys []string // 声明可承接的配置角色。是否启用由 Decide 决定。
 	ID             string
 	Decide         func(*config.Config) (Spec, error)
 }
@@ -55,6 +55,28 @@ func (d Definition) Select(c *config.Config) (Spec, error) {
 	}
 }
 
+// WithOptional 给已有定义追加可选依赖，已有的必需依赖仍然必需。原定义可继续使用。
+func (d Definition) WithOptional(ports ...capability.Port) Definition {
+	if len(ports) == 0 || d.Decide == nil {
+		return d
+	}
+	decide, extra := d.Decide, slices.Clone(ports)
+	d.Decide = func(c *config.Config) (Spec, error) {
+		spec, err := decide(c)
+		if err != nil || spec.Mode == ModeDisabled {
+			return spec, err
+		}
+		spec.Optional = slices.Clone(spec.Optional)
+		for _, p := range extra {
+			if !slices.Contains(spec.Requires, p) && !slices.Contains(spec.Optional, p) {
+				spec.Optional = append(spec.Optional, p)
+			}
+		}
+		return spec, nil
+	}
+	return d
+}
+
 // EntryKind 标识启动入口。每个入口都须在自己的 Start 阶段登记常驻任务。
 type EntryKind string
 
@@ -66,28 +88,42 @@ const (
 // Constraint 要求存在 IfPresent 的提供者同时发布 Require。Require 须在输入中声明。
 type Constraint struct{ IfPresent, Require capability.Port }
 
+// Mode 表示本次装配决定。零值不创建实例。
+type Mode uint8
+
+const (
+	ModeDisabled Mode = iota
+	ModeEnabled
+	ModeFallback // 降级实现不能承接开启的配置，且不受 ReplaceImplementation 影响。
+	ModeOnDemand // 仅在有消费者时装配，不能作为入口或承接配置开关。
+)
+
+// Spec 描述单次装配结果。手写普通插件时设置 ModeEnabled，或用 Value、JobSpec 构造。
 type Spec struct {
-	OnDemand       bool              // 仅在装配清单需要其输出时启用的适配器。
-	RunIfAvailable []capability.Port // 无输出入口至少命中一项才运行。同名但类型或分组不符会报错。
-	IntakeBlock    time.Duration     // 显式配置的阻塞领取时长，0 使用适配器默认值。
+	Mode     Mode
+	Reason   string // 跳过此插件时的诊断信息
+	Entry    EntryKind
+	Provides []capability.Port
+	Requires []capability.Port
+	Optional []capability.Port
+	New      func() Unit
+	Advanced AdvancedOptions
+}
+
+// AdvancedOptions 供条件入口、适配器和有额外启停约束的插件使用。零值只按资源依赖编排。
+type AdvancedOptions struct {
+	RunIfAvailable []capability.Port // 无输出入口至少命中一项才运行，不授予资源读取权限。
 	Constraints    []Constraint
-	Fallback       bool // 配置明确关闭时提供的降级实现，移除它不构成启用配置冲突。
-	Entry          EntryKind
-	Enabled        bool
-	Reason         string
-	Provides       []capability.Port
-	Requires       []capability.Port
-	Optional       []capability.Port
-	After          []string // 只影响启动顺序
-	CloseBefore    []string // 仅约束 Close，不传播占用和上下文
-	New            func() Unit
+	After          []string      // 只影响启动顺序
+	CloseBefore    []string      // 仅约束 Close，不传播占用和上下文
+	IntakeBlock    time.Duration // 显式配置的阻塞领取时长，0 使用适配器默认值。
 }
 
 func Fixed(id string, spec Spec) Definition {
 	return Definition{fixed: true, ID: id, Decide: func(*config.Config) (Spec, error) { return spec, nil }}
 }
 
-func Disabled(reason string) Spec { return Spec{Reason: reason} }
+func Disabled(reason string) Spec { return Spec{Mode: ModeDisabled, Reason: reason} }
 
 // Scope 只在本节点的 Init 有效。依赖由构造函数传给业务对象。
 type Scope interface {

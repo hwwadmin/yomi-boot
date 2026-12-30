@@ -124,7 +124,7 @@ func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
 		if mode == "stop-error" {
 			u.fail = errors.New("flush failed after all tasks joined")
 		}
-		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
+		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Requires: []capability.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
 		err := rt.Run(t.Context())
 		snap := rt.Snapshot()
 		if mode == "stop-error" {
@@ -243,7 +243,7 @@ func TestBusySignalsAcrossStages(t *testing.T) {
 			u := &testUnit{start: func(g plugin.Tasks) error {
 				return g.Loop("reader", func(plugin.Work) error { rt.RequestStop(nil); return tc.task })
 			}, drain: func() error { return tc.drain }, close: func() error { return tc.close }}
-			worker := plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit {
+			worker := plugin.Fixed("worker", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit {
 				if tc.hasStop {
 					return &failingStop{testUnit: u, fail: tc.stop}
 				}

@@ -93,7 +93,7 @@ func TestLifecycleStartupBusy(t *testing.T) {
 		case "task":
 			u.start = func(g plugin.Tasks) error { return g.Loop("read", func(plugin.Work) error { return ErrBusy }) }
 		}
-		r := build(t, Options{}, pool, plugin.Fixed("consumer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit { return u }}))
+		r := build(t, Options{}, pool, plugin.Fixed("consumer", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit { return u }}))
 		err := r.Run(t.Context())
 		s := r.Snapshot()
 		if !errors.Is(err, ErrBusy) || closed.Load() || len(s.Busy) != 2 || s.Resources["pool"] != Protected || s.Resources["consumer"] != Protected || s.Blockers[0].Phase != phase {
@@ -168,8 +168,8 @@ func TestTaskBusyProtectsBeforeDrain(t *testing.T) {
 		u.Release = func(context.Context) error { u.closed.Store(true); return nil }
 	}
 	r := build(t, Options{},
-		plugin.Fixed("pool", plugin.Spec{Enabled: true, Provides: []capability.Port{key.Port()}, New: func() plugin.Unit { return pool }}),
-		plugin.Fixed("worker", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit { return &busyWorker{job} }}))
+		plugin.Fixed("pool", plugin.Spec{Mode: plugin.ModeEnabled, Provides: []capability.Port{key.Port()}, New: func() plugin.Unit { return pool }}),
+		plugin.Fixed("worker", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit { return &busyWorker{job} }}))
 	err := r.Run(t.Context())
 	s := r.Snapshot()
 	if !errors.Is(err, ErrBusy) || !errors.Is(err, ErrTaskExited) || len(s.Blockers) != 2 || s.Tasks["worker"] != 0 {

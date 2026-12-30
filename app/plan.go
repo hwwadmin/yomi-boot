@@ -122,16 +122,16 @@ func (g graph) plan(opts Options) Plan {
 		s := Step{
 			ID:             e.id,
 			Entry:          e.spec.Entry,
-			Fallback:       e.spec.Fallback,
-			OnDemand:       e.spec.OnDemand,
+			Fallback:       e.spec.Mode == plugin.ModeFallback,
+			OnDemand:       e.spec.Mode == plugin.ModeOnDemand,
 			ActivationKeys: slices.Clone(e.activationKeys),
 			ActivatedBy:    slices.Clone(e.activatedBy),
 			MatchedBy:      slices.Clone(e.matchedBy),
 			RequestedBy:    slices.Clone(e.requestedBy),
-			Constraints:    slices.Clone(e.spec.Constraints),
+			Constraints:    slices.Clone(e.spec.Advanced.Constraints),
 			Edges:          slices.Clone(e.edges),
 		}
-		for _, k := range e.spec.RunIfAvailable {
+		for _, k := range e.spec.Advanced.RunIfAvailable {
 			s.RunIfAvailable = append(s.RunIfAvailable, k.Name())
 		}
 		for _, d := range e.deps {
@@ -173,8 +173,9 @@ func decide(d plugin.Definition, cfg *config.Config) (plugin.Spec, error) {
 }
 
 func normalizeSpec(d plugin.Definition, spec plugin.Spec, budget Budget) (plugin.Spec, error) {
-	if spec.IntakeBlock < 0 || spec.IntakeBlock >= budget.ShutdownTimeout-budget.CloseReserve {
-		return plugin.Spec{}, fmt.Errorf("%w: %s intake block %s must be shorter than stop deadline %s", ErrConfig, d.ID, spec.IntakeBlock, budget.ShutdownTimeout-budget.CloseReserve)
+	advanced := &spec.Advanced
+	if block := advanced.IntakeBlock; block < 0 || block >= budget.ShutdownTimeout-budget.CloseReserve {
+		return plugin.Spec{}, fmt.Errorf("%w: %s intake block %s must be shorter than stop deadline %s", ErrConfig, d.ID, block, budget.ShutdownTimeout-budget.CloseReserve)
 	}
 	if spec.New == nil {
 		return plugin.Spec{}, fmt.Errorf("%w: %s has no factory", ErrDefinition, d.ID)
@@ -187,32 +188,26 @@ func normalizeSpec(d plugin.Definition, spec plugin.Spec, budget Budget) (plugin
 			return plugin.Spec{}, fmt.Errorf("%w: %s provides %v", ErrDefinition, d.ID, p)
 		}
 	}
-	if spec.OnDemand && (len(spec.Provides) == 0 || spec.Entry != "" || len(d.ActivationKeys) != 0) {
+	if spec.Mode == plugin.ModeOnDemand && (len(spec.Provides) == 0 || spec.Entry != "" || len(d.ActivationKeys) != 0) {
 		return plugin.Spec{}, fmt.Errorf("%w: %s on-demand adapter must only provide capabilities", ErrDefinition, d.ID)
 	}
-	if len(spec.RunIfAvailable) > 0 {
+	if len(advanced.RunIfAvailable) > 0 {
 		if spec.Entry == "" || len(spec.Provides) > 0 {
 			return plugin.Spec{}, fmt.Errorf("%w: %s conditional entry cannot provide outputs", ErrDefinition, d.ID)
 		}
-		for _, p := range spec.RunIfAvailable {
+		for _, p := range advanced.RunIfAvailable {
 			if !p.Valid() || !validName.MatchString(p.Name()) {
 				return plugin.Spec{}, fmt.Errorf("%w: %s invalid activation port %v", ErrDefinition, d.ID, p)
 			}
 		}
 	}
-	spec.RunIfAvailable = slices.Clone(spec.RunIfAvailable)
 	spec.Provides = slices.Clone(spec.Provides)
 	spec.Requires = slices.Clone(spec.Requires)
 	spec.Optional = slices.Clone(spec.Optional)
-	spec.After = slices.Clone(spec.After)
-	spec.CloseBefore = slices.Clone(spec.CloseBefore)
-	spec.Constraints = slices.Clone(spec.Constraints)
-	for _, key := range d.Context {
-		port := key.Port()
-		if !slices.Contains(spec.Requires, port) && !slices.Contains(spec.Optional, port) {
-			spec.Optional = append(spec.Optional, port)
-		}
-	}
+	advanced.RunIfAvailable = slices.Clone(advanced.RunIfAvailable)
+	advanced.After = slices.Clone(advanced.After)
+	advanced.CloseBefore = slices.Clone(advanced.CloseBefore)
+	advanced.Constraints = slices.Clone(advanced.Constraints)
 
 	return spec, nil
 }
@@ -231,13 +226,19 @@ func (b *Builder) compile(ctx context.Context, cfg *config.Config) (graph, error
 		if err != nil {
 			return graph{}, err
 		}
-		if !spec.Enabled {
+		switch spec.Mode {
+		case plugin.ModeDisabled:
 			byID[d.ID] = nil
 			g.skipped = append(g.skipped, Skip{d.ID, spec.Reason})
 			continue
-		}
-		if d.implementation != nil && !spec.Fallback {
-			spec.New = d.implementation
+		case plugin.ModeEnabled, plugin.ModeOnDemand:
+			if d.implementation != nil {
+				spec.New = d.implementation
+			}
+		case plugin.ModeFallback:
+			// 降级分支保留自己的工厂。
+		default:
+			return graph{}, fmt.Errorf("%w: %s invalid mode %d", ErrDefinition, d.ID, spec.Mode)
 		}
 		spec, err = normalizeSpec(d.Definition, spec, budget)
 		if err != nil {
@@ -339,7 +340,7 @@ func (e *entry) link(providers providerIndex, byID map[string]*entry) error {
 			add(d, kind, p.Name())
 		}
 	}
-	for _, rule := range e.spec.Constraints {
+	for _, rule := range e.spec.Advanced.Constraints {
 		if !rule.IfPresent.Valid() || !validName.MatchString(rule.IfPresent.Name()) || !slices.Contains(e.spec.Optional, rule.Require) && !slices.Contains(e.spec.Requires, rule.Require) {
 			return fmt.Errorf("%w: %s invalid constraint %v", ErrDefinition, e.id, rule)
 		}
@@ -353,7 +354,7 @@ func (e *entry) link(providers providerIndex, byID map[string]*entry) error {
 			}
 		}
 	}
-	for _, id := range e.spec.After {
+	for _, id := range e.spec.Advanced.After {
 		d, ok := byID[id]
 		if !ok {
 			return fmt.Errorf("%w: %s after unknown %s", ErrMissing, e.id, id)
@@ -361,7 +362,7 @@ func (e *entry) link(providers providerIndex, byID map[string]*entry) error {
 		add(d, "after", "")
 	}
 	e.releaseDeps = slices.Clone(e.resources)
-	for _, id := range e.spec.CloseBefore {
+	for _, id := range e.spec.Advanced.CloseBefore {
 		d, ok := byID[id]
 		if !ok {
 			return fmt.Errorf("%w: %s close before unknown %s", ErrMissing, e.id, id)
@@ -434,10 +435,10 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) ([]*entry, e
 	}
 	var queue []*entry
 	for _, e := range nodes {
-		if e.spec.OnDemand {
+		if e.spec.Mode == plugin.ModeOnDemand {
 			continue
 		}
-		guard := e.spec.RunIfAvailable
+		guard := e.spec.Advanced.RunIfAvailable
 		for _, p := range guard {
 			sources, err := available.resolve(e.id, p)
 			if err != nil {
@@ -461,13 +462,13 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) ([]*entry, e
 	for i := 0; i < len(queue); i++ {
 		consumer := queue[i]
 		spec := consumer.spec
-		inputs := slices.Concat(spec.Requires, spec.Optional, spec.RunIfAvailable)
-		for _, rule := range spec.Constraints {
+		inputs := slices.Concat(spec.Requires, spec.Optional, spec.Advanced.RunIfAvailable)
+		for _, rule := range spec.Advanced.Constraints {
 			inputs = append(inputs, rule.IfPresent)
 		}
 		for _, p := range inputs {
 			for _, d := range available[p.Name()] {
-				if !d.spec.OnDemand {
+				if d.spec.Mode != plugin.ModeOnDemand {
 					continue
 				}
 				if len(d.requestedBy) == 0 {
@@ -478,7 +479,7 @@ func (g *graph) selectNodes(nodes []*entry, byID map[string]*entry) ([]*entry, e
 		}
 	}
 	return slices.DeleteFunc(nodes, func(e *entry) bool {
-		if e.spec.OnDemand && len(e.requestedBy) == 0 {
+		if e.spec.Mode == plugin.ModeOnDemand && len(e.requestedBy) == 0 {
 			byID[e.id] = nil
 			g.skipped = append(g.skipped, Skip{e.id, "no consumer requests this adapter"})
 		}

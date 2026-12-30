@@ -10,6 +10,17 @@
 
 所有变更应在 `Build` 或 `boot.Serve` 前完成。同一构建器只能构建一次。
 
+从旧版插件声明迁移时，应用与基础设施模块应一起升级。配置文件中的开关名称保持不变。
+
+| 原写法 | 当前写法 |
+| --- | --- |
+| `Configured` 自动承担 `section.enabled` | 负责该开关的插件追加 `.ActivatedBy("section.enabled")`。仅读取配置的插件可删掉空的 `.ActivatedBy()` |
+| `def.Context` | `def = def.WithOptional(base.Log.Port())` 或直接声明 `Spec.Optional` |
+| `Spec.Enabled`、`Fallback`、`OnDemand` | 选择一个 [Spec.Mode](plugin-development.md#直接编写-spec)，手写正常插件要显式设为 `plugin.ModeEnabled` |
+| `Spec.After`、`CloseBefore`、`Constraints`、`RunIfAvailable`、`IntakeBlock` | 同名字段移至 `Spec.Advanced`。诊断用的 `Plan().Steps` 字段保持不变 |
+
+## 修改装配
+
 | 要做的事 | 调用 | 要留意的地方 |
 | --- | --- | --- |
 | 加一个插件 | `b.Use(def)` | 插件 ID 不能重复 |

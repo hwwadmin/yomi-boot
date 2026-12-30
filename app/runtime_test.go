@@ -60,16 +60,16 @@ func (u *testUnit) Close(context.Context) error {
 }
 
 func unit(id string, u plugin.Unit, after ...string) plugin.Definition {
-	return plugin.Fixed(id, plugin.Spec{Enabled: true, After: after, New: func() plugin.Unit { return u }})
+	return plugin.Fixed(id, plugin.Spec{Mode: plugin.ModeEnabled, Advanced: plugin.AdvancedOptions{After: after}, New: func() plugin.Unit { return u }})
 }
 
 func workerUnit(id string, u plugin.Unit, after ...string) plugin.Definition {
-	return plugin.Fixed(id, plugin.Spec{Enabled: true, Entry: plugin.Worker, After: after, New: func() plugin.Unit { return u }})
+	return plugin.Fixed(id, plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Advanced: plugin.AdvancedOptions{After: after}, New: func() plugin.Unit { return u }})
 }
 
 func closeBefore(d plugin.Definition, id string) plugin.Definition {
 	spec, _ := d.Select(nil)
-	spec.CloseBefore = []string{id}
+	spec.Advanced.CloseBefore = []string{id}
 	return plugin.Fixed(d.ID, spec)
 }
 
@@ -97,7 +97,7 @@ func wait(t *testing.T, ch <-chan struct{}) {
 
 func TestMaintenanceTaskIsNotAnEntry(t *testing.T) {
 	var constructed bool
-	maintenance := plugin.Fixed("writer", plugin.Spec{Enabled: true, New: func() plugin.Unit {
+	maintenance := plugin.Fixed("writer", plugin.Spec{Mode: plugin.ModeEnabled, New: func() plugin.Unit {
 		constructed = true
 		return &testUnit{start: func(g plugin.Tasks) error {
 			return g.Serve("flush", func(w plugin.Work) error { <-w.Intake.Done(); return nil })
@@ -173,7 +173,7 @@ func TestHTTPAndWorkerGate(t *testing.T) {
 					w.WriteHeader(204)
 				}), nil
 			}, nil))
-			server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []capability.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return listener }})
+			server := plugin.Fixed("http", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Listener, Requires: []capability.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return listener }})
 			other := unit("worker", &testUnit{
 				start: func(g plugin.Tasks) error {
 					return g.Loop("consumer", func(w plugin.Work) error { close(ran); <-w.Intake.Done(); return nil })
@@ -282,7 +282,7 @@ func TestBlockedTaskProtectsDependencies(t *testing.T) {
 			return nil
 		})
 	}}
-	stuck := plugin.Fixed("writer", plugin.Spec{Enabled: true, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, After: []string{"other"}, New: func() plugin.Unit { return worker }})
+	stuck := plugin.Fixed("writer", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, Advanced: plugin.AdvancedOptions{After: []string{"other"}}, New: func() plugin.Unit { return worker }})
 	r := build(t, Options{ShutdownTimeout: 200 * time.Millisecond}, db, resource("other"), stuck)
 	go func() { _ = r.Run(t.Context()) }()
 	wait(t, active)
@@ -350,7 +350,7 @@ func TestLateInitCannotPublish(t *testing.T) {
 	key := capability.Define[string]("late")
 	unblock, closed := make(chan struct{}), make(chan struct{})
 	published := make(chan error, 1)
-	spec := plugin.Spec{Enabled: true, Provides: []capability.Port{key.Port()}, New: func() plugin.Unit {
+	spec := plugin.Spec{Mode: plugin.ModeEnabled, Provides: []capability.Port{key.Port()}, New: func() plugin.Unit {
 		return &plugin.Resource{Open: func(ctx context.Context, s plugin.Scope) error {
 			<-ctx.Done()
 			<-unblock
@@ -415,8 +415,8 @@ func TestInflightHTTPFinishesBeforeDatabaseClose(t *testing.T) {
 			out.WriteHeader(http.StatusNoContent)
 		}), nil
 	}, nil)
-	spec.After = []string{"db"}
-	spec.CloseBefore = []string{"db"}
+	spec.Advanced.After = []string{"db"}
+	spec.Advanced.CloseBefore = []string{"db"}
 	ln := &httpserver.Listener{Server: &http.Server{}, Listen: func(ctx context.Context, network, _ string) (net.Listener, error) {
 		l, err := (&net.ListenConfig{}).Listen(ctx, network, "127.0.0.1:0")
 		if err == nil {
@@ -424,7 +424,7 @@ func TestInflightHTTPFinishesBeforeDatabaseClose(t *testing.T) {
 		}
 		return l, err
 	}}
-	server := plugin.Fixed("http", plugin.Spec{Enabled: true, Entry: plugin.Listener, Requires: []capability.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return ln }})
+	server := plugin.Fixed("http", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Listener, Requires: []capability.Port{httpserver.Handler.Port()}, New: func() plugin.Unit { return ln }})
 	ready := make(chan struct{})
 	observer := unit("watcher", &testUnit{start: func(g plugin.Tasks) error {
 		return g.Loop("wait", func(w plugin.Work) error { close(ready); <-w.Intake.Done(); return nil })

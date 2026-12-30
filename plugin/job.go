@@ -17,7 +17,12 @@ func Job(id string, needs []capability.Port, bind func(Scope) StartFunc) Definit
 
 // JobSpec 用于按配置选择的 Worker，与 Job 共享入口及任务登记约束。
 func JobSpec(needs []capability.Port, bind func(Scope) StartFunc) Spec {
-	return Spec{Entry: Worker, Enabled: true, Requires: needs, New: func() Unit { return &job{bind: bind} }}
+	return Spec{
+		Mode:     ModeEnabled,
+		Entry:    Worker,
+		Requires: needs,
+		New:      func() Unit { return &job{bind: bind} },
+	}
 }
 
 type job struct {

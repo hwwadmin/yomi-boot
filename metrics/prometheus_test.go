@@ -38,7 +38,7 @@ func TestBusyHealthIsVisibleAtShutdown(t *testing.T) {
 						return g.Loop("hold", func(w plugin.Work) error { <-w.Intake.Done(); return nil })
 					}
 				})
-				if err := b.Use(plugin.Fixed("storage", plugin.Spec{Enabled: true, New: func() plugin.Unit { return u }}), job); err != nil {
+				if err := b.Use(plugin.Fixed("storage", plugin.Spec{Mode: plugin.ModeEnabled, New: func() plugin.Unit { return u }}), job); err != nil {
 					t.Fatal(err)
 				}
 				r, err := b.Build(t.Context())
@@ -111,7 +111,7 @@ func TestUnfinishedHealthAtShutdown(t *testing.T) {
 				})
 			}
 		})
-		if err := b.Use(plugin.Fixed("storage", plugin.Spec{Enabled: true, New: func() plugin.Unit { return u }}), job); err != nil {
+		if err := b.Use(plugin.Fixed("storage", plugin.Spec{Mode: plugin.ModeEnabled, New: func() plugin.Unit { return u }}), job); err != nil {
 			t.Fatal(err)
 		}
 		var err error
