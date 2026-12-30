@@ -54,7 +54,7 @@ func TestIdleKeeperStopIdempotent(t *testing.T) {
 
 // TestEnsureMinIdle_TopsUp 验证按 min_idle 补足空闲连接
 func TestEnsureMinIdle_TopsUp(t *testing.T) {
-	sqlDB, _, cleanup := dbtest.NewSQL(t, dbtest.WithTables(idleTestModel{}))
+	sqlDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 	sqlDB.SetMaxOpenConns(5)
 	sqlDB.SetMaxIdleConns(3)
@@ -69,7 +69,7 @@ func TestEnsureMinIdle_TopsUp(t *testing.T) {
 
 // TestEnsureMinIdle_SkipsWhenSaturated 验证池满时不抢连接、不阻塞
 func TestEnsureMinIdle_SkipsWhenSaturated(t *testing.T) {
-	sqlDB, _, cleanup := dbtest.NewSQL(t, dbtest.WithTables(idleTestModel{}))
+	sqlDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
@@ -93,7 +93,7 @@ func TestEnsureMinIdle_SkipsWhenSaturated(t *testing.T) {
 
 // TestEnsureMinIdle_NoOpWhenEnough 验证空闲达标后不再新开连接
 func TestEnsureMinIdle_NoOpWhenEnough(t *testing.T) {
-	sqlDB, _, cleanup := dbtest.NewSQL(t, dbtest.WithTables(idleTestModel{}))
+	sqlDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 	sqlDB.SetMaxOpenConns(5)
 	sqlDB.SetMaxIdleConns(3)
@@ -112,7 +112,7 @@ func TestEnsureMinIdle_NoOpWhenEnough(t *testing.T) {
 
 // TestEnsureMinIdle_RespectsMaxIdle 验证持有量受 max_idle 约束
 func TestEnsureMinIdle_RespectsMaxIdle(t *testing.T) {
-	sqlDB, _, cleanup := dbtest.NewSQL(t, dbtest.WithTables(idleTestModel{}))
+	sqlDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 	sqlDB.SetMaxOpenConns(5)
 	sqlDB.SetMaxIdleConns(1)
@@ -125,10 +125,10 @@ func TestEnsureMinIdle_RespectsMaxIdle(t *testing.T) {
 	}
 }
 
-// idleTestModel 最小空闲保活单测用 GORM 模型
+// idleTestModel 最小空闲保活单测用 SQL 模型
 type idleTestModel struct {
-	ID   int64  `gorm:"column:id;primaryKey"`
-	Name string `gorm:"column:name"`
+	ID   int64  `db:"id"`
+	Name string `db:"name"`
 }
 
 // TableName 返回最小空闲保活单测表名

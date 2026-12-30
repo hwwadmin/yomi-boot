@@ -32,7 +32,7 @@ type Config struct {
 	SlowThresholdMs        *int         // SlowThresholdMs 慢 SQL 阈值(毫秒)，未配置默认500，0关闭
 }
 
-// SlowThreshold 返回 GORM 慢 SQL 阈值；未配置默认 500ms，配置为 0 时关闭慢 SQL 日志
+// SlowThreshold 返回框架仓储的慢 SQL 阈值；未配置默认 500ms，配置为 0 时关闭慢 SQL 日志
 func (c Config) SlowThreshold() time.Duration {
 	if c.SlowThresholdMs == nil {
 		return time.Duration(DefaultSlowThresholdMs) * time.Millisecond

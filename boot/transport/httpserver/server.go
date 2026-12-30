@@ -1,4 +1,4 @@
-// Package httpserver 将 net/http 监听器作为应用入口。无需引入 Gin 或标准插件集合。
+// Package httpserver 将 net/http 监听器作为应用入口。无需引入标准插件集合。
 package httpserver
 
 import (

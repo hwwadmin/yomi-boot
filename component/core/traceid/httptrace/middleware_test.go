@@ -1,25 +1,25 @@
-package gintrace
+package httptrace
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 const sampleTP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
 func TestMiddleware_ContinuesTraceparent(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
+	r := httptestutil.New()
 	r.Use(Middleware())
 	var got traceid.SpanContext
-	r.GET("/ping", func(c *gin.Context) {
-		got = traceid.SpanFromContext(c.Request.Context())
-		c.String(http.StatusOK, "ok")
+	r.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
+		got = traceid.SpanFromContext(req.Context())
+		_, _ = io.WriteString(w, "ok")
 	})
 
 	w := httptest.NewRecorder()
@@ -57,13 +57,12 @@ func TestMiddleware_ContinuesTraceparent(t *testing.T) {
 }
 
 func TestMiddleware_InvalidTraceparentStartsNew(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
+	r := httptestutil.New()
 	r.Use(Middleware())
 	var got string
-	r.GET("/ping", func(c *gin.Context) {
-		got = traceid.FromContext(c.Request.Context())
-		c.Status(http.StatusOK)
+	r.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
+		got = traceid.FromContext(req.Context())
+		w.WriteHeader(http.StatusOK)
 	})
 
 	w := httptest.NewRecorder()
@@ -88,15 +87,15 @@ func TestMiddleware_InvalidTraceparentStartsNew(t *testing.T) {
 
 func TestEmptyTraceparent(t *testing.T) {
 	if GetTraceparent(nil) != "" {
-		t.Fatal("nil gin context 应返回空 traceparent")
+		t.Fatal("nil HTTP request 应返回空 traceparent")
 	}
-	gin.SetMode(gin.TestMode)
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	if GetTraceparent(c) != "" {
+
+	var req *http.Request
+	if GetTraceparent(req) != "" {
 		t.Fatal("没有 Request 时应返回空 traceparent")
 	}
-	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
-	if GetTraceparent(c) != "" {
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	if GetTraceparent(req) != "" {
 		t.Fatal("没有链路时应返回空 traceparent")
 	}
 }

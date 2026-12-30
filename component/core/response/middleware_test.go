@@ -1,27 +1,29 @@
 package response
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/gin-gonic/gin"
 )
 
 type scopedEncoder struct{ DefaultEncoder }
 
 func TestEncoderBoundToRequest(t *testing.T) {
 	custom := &scopedEncoder{}
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	Middleware(custom)(c)
-	if For(c) != custom {
-		t.Fatal("request lost its encoder")
-	}
-	other, _ := gin.CreateTestContext(httptest.NewRecorder())
-	if _, ok := For(other).(DefaultEncoder); !ok {
-		t.Fatal("unrelated request inherited encoder")
-	}
-	Middleware(nil)(other)
-	if _, ok := For(other).(DefaultEncoder); !ok {
-		t.Fatal("missing default encoder")
+	request := httptest.NewRequest("GET", "/", nil)
+	for _, enc := range []Encoder{custom, nil} {
+		Middleware(enc)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if enc != nil && For(r) != enc {
+				t.Fatal("request lost its encoder")
+			}
+			if enc == nil {
+				if _, ok := For(r).(DefaultEncoder); !ok {
+					t.Fatal("missing default encoder")
+				}
+			}
+		})).ServeHTTP(httptest.NewRecorder(), request)
+		if _, ok := For(request).(DefaultEncoder); !ok {
+			t.Fatal("unrelated request inherited encoder")
+		}
 	}
 }

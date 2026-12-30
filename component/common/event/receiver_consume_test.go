@@ -22,14 +22,14 @@ import (
 
 // TestReceiverGuardBranches 覆盖幂等消费的前置校验与并发分支
 func TestReceiverGuardBranches(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInbox{}, model.SysEventInboxDlq{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
-	inboxRepo := repo.NewInboxRepo(gormDB)
+	inboxRepo := repo.NewInboxRepo(poolDB)
 	receiver := NewReceiver(
 		inboxRepo,
-		repo.NewInboxDlqRepo(gormDB),
-		tx.NewLocalRunner(gormDB),
+		repo.NewInboxDlqRepo(poolDB),
+		tx.NewLocalRunner(poolDB),
 		newTestLockFactory(t),
 		newTestRedisService(t),
 		cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 3},
@@ -77,7 +77,7 @@ func TestReceiverGuardBranches(t *testing.T) {
 			t.Fatalf("重复消费应 AckOK，实际 %+v", result)
 		}
 		var count int64
-		if err := gormDB.Model(&model.SysEventInbox{}).Where("event_id = ?", "event-1").Count(&count).Error; err != nil {
+		if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox WHERE delete_time IS NULL AND event_id = ?", "event-1").Scan(&count); err != nil {
 			t.Fatalf("查询收件箱失败: %v", err)
 		}
 		if count != 1 {
@@ -89,8 +89,8 @@ func TestReceiverGuardBranches(t *testing.T) {
 		factory := newTestLockFactory(t)
 		receiver := NewReceiver(
 			inboxRepo,
-			repo.NewInboxDlqRepo(gormDB),
-			tx.NewLocalRunner(gormDB),
+			repo.NewInboxDlqRepo(poolDB),
+			tx.NewLocalRunner(poolDB),
 			factory,
 			newTestRedisService(t),
 			cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 3},
@@ -134,8 +134,8 @@ func TestReceiverGuardBranches(t *testing.T) {
 		redisCleanup()
 		receiver := NewReceiver(
 			inboxRepo,
-			repo.NewInboxDlqRepo(gormDB),
-			tx.NewLocalRunner(gormDB),
+			repo.NewInboxDlqRepo(poolDB),
+			tx.NewLocalRunner(poolDB),
 			factory,
 			nil,
 			cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 3},

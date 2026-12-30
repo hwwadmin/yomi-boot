@@ -73,7 +73,7 @@ opts := app.Options{
 | 示例 | 命令 | 预期结果 |
 | --- | --- | --- |
 | [标准库 HTTP](../examples/minimal-http/main.go) | `go run ./examples/minimal-http` | 访问 `http://127.0.0.1:8080/health` 返回 204 |
-| [Gin 服务](../examples/standard/main.go) | `go run ./examples/standard` | 访问 `http://127.0.0.1:8081/id` 返回自增 ID |
+| [HTTP 服务](../examples/standard/main.go) | `go run ./examples/standard` | 访问 `http://127.0.0.1:8081/id` 返回自增 ID |
 | [后台任务](../examples/worker/main.go) | `go run ./examples/worker` | 每秒输出一次 `tick` |
 | [Stream 消费者](workers.md#用测试消息确认接入) | `go run ./examples/stream-worker` | 需要专用的 Redis 测试库，收到消息后输出消息 ID |
 

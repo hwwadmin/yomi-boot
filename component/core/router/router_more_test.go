@@ -4,27 +4,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/gin-gonic/gin"
 )
 
-type registrarFunc func(*gin.RouterGroup)
+type registrarFunc func(*http.ServeMux)
 
-func (f registrarFunc) Routes(group *gin.RouterGroup) { f(group) }
+func (f registrarFunc) Routes(group *http.ServeMux) { f(group) }
 
 func TestNewRouter_RegistersAndSkipsNil(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	hit := false
 	engine, err := NewRouter("/api", []Registrar{
 		nil,
-		registrarFunc(func(group *gin.RouterGroup) {
-			group.GET("/ping", func(c *gin.Context) {
+		registrarFunc(func(group *http.ServeMux) {
+			group.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
 				hit = true
-				c.Status(http.StatusNoContent)
+				w.WriteHeader(http.StatusNoContent)
 			})
 		}),
-	}, []gin.HandlerFunc{
-		func(c *gin.Context) { c.Next() },
+	}, []func(http.Handler) http.Handler{
+		func(next http.Handler) http.Handler { return next },
 	}, nil)
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
@@ -37,14 +34,12 @@ func TestNewRouter_RegistersAndSkipsNil(t *testing.T) {
 }
 
 func TestNewRouter_BadProxy(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	if _, err := NewRouter("", nil, nil, []string{"bad cidr"}); err == nil {
 		t.Fatal("非法可信代理应失败")
 	}
 }
 
 func TestMustNewRouter_BadProxyPanics(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	defer func() {
 		if recover() == nil {
 			t.Fatal("非法可信代理 MustNewRouter 应 panic")
@@ -76,5 +71,43 @@ func TestConfigEdges(t *testing.T) {
 	cfg.MaxRequestBodyBytes = 32
 	if cfg.MaxRequestBodyBytesOrDefault() != 32 {
 		t.Fatalf("请求体上限 = %d", cfg.MaxRequestBodyBytesOrDefault())
+	}
+}
+
+func TestPrefixRetainsRedirectsAndPathValues(t *testing.T) {
+	reg := registrarFunc(func(m *http.ServeMux) {
+		m.HandleFunc("GET /docs/", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		m.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.PathValue("id"))) })
+		m.HandleFunc("GET /jump", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+		})
+	})
+	h, err := NewRouter("/api", []Registrar{reg}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path     string
+		code     int
+		location string
+	}{
+		{"/api?x=1", 307, "/api/?x=1"},
+		{"/api/docs?q=1", 307, "/api/docs/?q=1"},
+		{"/api/docs/", 204, ""},
+		{"/api//docs/", 307, "/api/docs/"},
+		{"/api/jump", 307, "/other"},
+		{"/api/items/first%2Fsecond", 200, ""},
+		{"/apix/docs/", 404, ""},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		original := r.URL.String()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.code || w.Header().Get("Location") != tc.location || r.URL.String() != original {
+			t.Errorf("%s: status=%d location=%s path=%s", tc.path, w.Code, w.Header().Get("Location"), r.URL)
+		}
+		if tc.code == 200 && w.Body.String() != "first/second" {
+			t.Errorf("id=%q", w.Body.String())
+		}
 	}
 }

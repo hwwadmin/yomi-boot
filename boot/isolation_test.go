@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
@@ -29,11 +28,14 @@ type instanceAPI struct {
 	name string
 }
 
-func (api instanceAPI) EncodeSuccess(c *gin.Context, _ any) { c.String(http.StatusOK, api.name) }
-func (api instanceAPI) Routes(group *gin.RouterGroup) {
-	group.GET("/probe", func(c *gin.Context) {
-		logger.Info(c.Request.Context(), "probe."+api.name, "phone", "unmasked-value")
-		response.For(c).EncodeSuccess(c, nil)
+func (api instanceAPI) EncodeSuccess(w http.ResponseWriter, req *http.Request, _ any) {
+	_, _ = io.WriteString(w, api.name)
+}
+
+func (api instanceAPI) Routes(group *http.ServeMux) {
+	group.HandleFunc("GET /probe", func(w http.ResponseWriter, req *http.Request) {
+		logger.Info(req.Context(), "probe."+api.name, "phone", "unmasked-value")
+		response.For(req).EncodeSuccess(w, req, nil)
 	})
 }
 

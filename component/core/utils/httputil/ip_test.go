@@ -1,29 +1,26 @@
-// Package ginutil IP 工具函数的单元测试
+// Package httputil IP 工具函数的单元测试
 //
 // @author zwei
-package ginutil
+package httputil
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/gin-gonic/gin"
 )
 
 // TestClientIP_ignoresSpoofedHeaderWithoutTrustedProxy 验证未配置可信代理时 ClientIP 忽略 X-Forwarded-For 头，返回 RemoteAddr
 func TestClientIP_ignoresSpoofedHeaderWithoutTrustedProxy(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	// 创建未配置可信代理的 engine
-	engine := gin.New()
-	if err := engine.SetTrustedProxies(nil); err != nil {
+	proxies, err := TrustedProxies(nil)
+	if err != nil {
 		t.Fatalf("SetTrustedProxies: %v", err)
 	}
 
 	var gotIP string
-	engine.GET("/", func(c *gin.Context) {
-		gotIP = ClientIP(c)
-	})
+	engine := proxies(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotIP = ClientIP(req)
+	}))
 
 	// 构造带有伪造 X-Forwarded-For 的请求
 	w := httptest.NewRecorder()
@@ -40,18 +37,16 @@ func TestClientIP_ignoresSpoofedHeaderWithoutTrustedProxy(t *testing.T) {
 
 // TestClientIP_usesForwardedForFromTrustedProxy 验证配置可信代理后 ClientIP 正确返回 X-Forwarded-For 中的客户端 IP
 func TestClientIP_usesForwardedForFromTrustedProxy(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	// 创建配置了可信代理的 engine
-	engine := gin.New()
-	if err := engine.SetTrustedProxies([]string{"127.0.0.1"}); err != nil {
+	proxies, err := TrustedProxies([]string{"127.0.0.1"})
+	if err != nil {
 		t.Fatalf("SetTrustedProxies: %v", err)
 	}
 
 	var gotIP string
-	engine.GET("/", func(c *gin.Context) {
-		gotIP = ClientIP(c)
-	})
+	engine := proxies(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotIP = ClientIP(req)
+	}))
 
 	// 构造来自可信代理的请求
 	w := httptest.NewRecorder()

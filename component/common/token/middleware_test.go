@@ -5,20 +5,18 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 // TestMiddleware_DisabledPassesThrough 验证中间件关闭时直接放行
 func TestMiddleware_DisabledPassesThrough(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	cfg := token.Config{MiddlewareEnabled: false}
 
-	router := gin.New()
+	router := httptestutil.New()
 	router.Use(token.Middleware(nil, cfg))
-	router.GET("/ping", func(c *gin.Context) {
-		c.Status(http.StatusNoContent)
+	router.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/ping", nil)
@@ -32,18 +30,16 @@ func TestMiddleware_DisabledPassesThrough(t *testing.T) {
 
 // TestMiddleware_RequiresToken 验证启用时无 Token 拒绝请求
 func TestMiddleware_RequiresToken(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	cfg := token.Config{
 		MiddlewareEnabled: true,
 		TokenTTLMinutes:   60,
 		StorePrefix:       "test",
 	}
 
-	router := gin.New()
+	router := httptestutil.New()
 	router.Use(token.Middleware(nil, cfg))
-	router.GET("/ping", func(c *gin.Context) {
-		c.Status(http.StatusNoContent)
+	router.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/ping", nil)
@@ -52,5 +48,26 @@ func TestMiddleware_RequiresToken(t *testing.T) {
 
 	if w.Code == http.StatusNoContent {
 		t.Fatal("中间件启用且无 Token 时不应放行")
+	}
+}
+
+func TestAnonymousPathUsesServeMuxSegments(t *testing.T) {
+	cfg := token.Config{MiddlewareEnabled: true, SkipValidatePaths: []string{"/公开", "/docs/index"}}
+	h := token.Middleware(nil, cfg)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, tc := range []struct {
+		path      string
+		anonymous bool
+	}{
+		{"/公开", true},
+		{"/docs/index", true},
+		{"/docs%2Findex", false},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if (rec.Code == http.StatusNoContent) != tc.anonymous {
+			t.Errorf("%s: status=%d", tc.path, rec.Code)
+		}
 	}
 }

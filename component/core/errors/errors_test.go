@@ -29,7 +29,7 @@ func TestNewfCapturesStack(t *testing.T) {
 
 // TestWrapCapturesStack 验证 Wrap 捕获调用栈且 Is 仍匹配根错误
 func TestWrapCapturesStack(t *testing.T) {
-	root := stderrors.New("gorm error")
+	root := stderrors.New("database error")
 	wrapped := Wrap(root, "查询会员失败")
 	stack := Stack(wrapped)
 	if !strings.Contains(stack, "errors_test.go") {

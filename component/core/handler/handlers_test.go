@@ -7,15 +7,50 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
 	"github.com/hwwadmin/yomi-boot/component/core/response"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 type nameInput struct {
 	Name string `json:"name"`
+}
+
+type validatedInput struct {
+	Amount int `json:"amount"`
+}
+
+func (in *validatedInput) Validate() error {
+	if in.Amount <= 0 {
+		return errors.New("private validation detail")
+	}
+	return nil
+}
+
+func TestBindJSONValidatesBeforeBusinessLogic(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		valid bool
+	}{
+		{`{"amount":-1}`, false},
+		{`{"amount":1}`, true},
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+		called := false
+		handler.BindAndHandleVoid(w, req, func(context.Context, *validatedInput) error {
+			called = true
+			return nil
+		})
+		if called != tc.valid || strings.Contains(w.Body.String(), "private validation detail") {
+			t.Fatalf("body=%s called=%v response=%s", tc.body, called, w.Body)
+		}
+		if !tc.valid && !strings.Contains(w.Body.String(), "INVALID_BODY") {
+			t.Fatalf("invalid response: %s", w.Body)
+		}
+	}
 }
 
 func TestBindJSONRequiresSingleDocument(t *testing.T) {
@@ -36,13 +71,12 @@ func TestBindJSONRequiresSingleDocument(t *testing.T) {
 		{good + " ", int64(len(good)), "REQUEST_BODY_TOO_LARGE"},
 	} {
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
 		if tc.limit > 0 {
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, tc.limit)
+			req.Body = http.MaxBytesReader(w, req.Body, tc.limit)
 		}
 		called := false
-		handler.BindAndHandleVoid(c, func(context.Context, *input) error {
+		handler.BindAndHandleVoid(w, req, func(context.Context, *input) error {
 			called = true
 			return nil
 		})
@@ -54,68 +88,66 @@ func TestBindJSONRequiresSingleDocument(t *testing.T) {
 }
 
 func TestHandlersAndHealth(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	engine := gin.New()
-	engine.GET("/ok", func(c *gin.Context) {
-		handler.Handle(c, func(context.Context) (string, error) {
+	engine := httptestutil.New()
+	engine.HandleFunc("GET /ok", func(w http.ResponseWriter, req *http.Request) {
+		handler.Handle(w, req, func(context.Context) (string, error) {
 			return "pong", nil
 		})
 	})
-	engine.GET("/fail", func(c *gin.Context) {
-		handler.HandleVoid(c, func(context.Context) error {
+	engine.HandleFunc("GET /fail", func(w http.ResponseWriter, req *http.Request) {
+		handler.HandleVoid(w, req, func(context.Context) error {
 			return errors.New("nope")
 		})
 	})
-	engine.GET("/fail-data", func(c *gin.Context) {
-		handler.Handle(c, func(context.Context) (string, error) {
+	engine.HandleFunc("GET /fail-data", func(w http.ResponseWriter, req *http.Request) {
+		handler.Handle(w, req, func(context.Context) (string, error) {
 			return "", errors.New("nope")
 		})
 	})
-	engine.POST("/bind", func(c *gin.Context) {
-		handler.BindAndHandle(c, func(_ context.Context, in *nameInput) (string, error) {
+	engine.HandleFunc("POST /bind", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandle(w, req, func(_ context.Context, in *nameInput) (string, error) {
 			return in.Name, nil
 		})
 	})
-	engine.POST("/bind-void", func(c *gin.Context) {
-		handler.BindAndHandleVoid(c, func(_ context.Context, in *nameInput) error {
+	engine.HandleFunc("POST /bind-void", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandleVoid(w, req, func(_ context.Context, in *nameInput) error {
 			if in.Name == "" {
 				return errors.New("empty")
 			}
 			return nil
 		})
 	})
-	engine.POST("/bind-req", func(c *gin.Context) {
-		handler.BindAndHandleWithRequest(c, func(_ context.Context, req *http.Request, in *nameInput) (string, error) {
+	engine.HandleFunc("POST /bind-req", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandleWithRequest(w, req, func(_ context.Context, req *http.Request, in *nameInput) (string, error) {
 			return req.Method + ":" + in.Name, nil
 		})
 	})
-	engine.POST("/bad-void", func(c *gin.Context) {
-		handler.BindAndHandleVoid(c, func(context.Context, *nameInput) error {
+	engine.HandleFunc("POST /bad-void", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandleVoid(w, req, func(context.Context, *nameInput) error {
 			return nil
 		})
 	})
-	engine.POST("/bad-req", func(c *gin.Context) {
-		handler.BindAndHandleWithRequest(c, func(context.Context, *http.Request, *nameInput) (string, error) {
+	engine.HandleFunc("POST /bad-req", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandleWithRequest(w, req, func(context.Context, *http.Request, *nameInput) (string, error) {
 			return "", nil
 		})
 	})
-	engine.POST("/bad", func(c *gin.Context) {
-		handler.BindAndHandle(c, func(context.Context, *nameInput) (string, error) {
+	engine.HandleFunc("POST /bad", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandle(w, req, func(context.Context, *nameInput) (string, error) {
 			return "", nil
 		})
 	})
-	engine.GET("/write", func(c *gin.Context) {
-		handler.WriteSuccess(c, "ok")
+	engine.HandleFunc("GET /write", func(w http.ResponseWriter, req *http.Request) {
+		handler.WriteSuccess(w, req, "ok")
 	})
-	engine.GET("/write-fail", func(c *gin.Context) {
-		handler.WriteFailure(c, errors.New("fail"))
+	engine.HandleFunc("GET /write-fail", func(w http.ResponseWriter, req *http.Request) {
+		handler.WriteFailure(w, req, errors.New("fail"))
 	})
 
 	app := appctx.NewAppCtx("yomi", "test", "1")
-	handler.NewHealthHandler(" /live ", "", nil).Routes(engine.Group(""))
-	handler.NewHealthHandler("", " /ready ", app).Routes(engine.Group(""))
-	handler.NewHealthHandler(" ", " ", nil).Routes(engine.Group(""))
+	handler.NewHealthHandler(" /live ", "", nil).Routes(engine.ServeMux)
+	handler.NewHealthHandler("", " /ready ", app).Routes(engine.ServeMux)
+	handler.NewHealthHandler(" ", " ", nil).Routes(engine.ServeMux)
 
 	if err := handler.JSONBindError(&http.MaxBytesError{Limit: 8}); err == nil {
 		t.Fatal("超限绑定错误不应为空")

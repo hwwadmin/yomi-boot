@@ -1,16 +1,16 @@
 package boot
 
 import (
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot/server"
-	"github.com/hwwadmin/yomi-boot/component/common/httprecord/ginrecord"
+	"github.com/hwwadmin/yomi-boot/component/common/httprecord/recordhttp"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
 	"github.com/hwwadmin/yomi-boot/component/core/config"
 	"github.com/hwwadmin/yomi-boot/component/core/cors"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
 	"github.com/hwwadmin/yomi-boot/component/core/httpguard"
-	"github.com/hwwadmin/yomi-boot/component/core/logger/ginlog"
-	"github.com/hwwadmin/yomi-boot/component/core/traceid/gintrace"
+	"github.com/hwwadmin/yomi-boot/component/core/logger/httplog"
+	"github.com/hwwadmin/yomi-boot/component/core/router"
+	"github.com/hwwadmin/yomi-boot/component/core/traceid/httptrace"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	corsplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/cors"
 	httprecordplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/httprecord"
@@ -29,25 +29,25 @@ func standardMiddleware() []plugin.Definition {
 			if !c.EnabledOrDefault() {
 				return plugin.Disabled("cors.enabled=false")
 			}
-			return server.Middleware(100, nil, func(plugin.Scope) gin.HandlerFunc { return cors.Middleware(c.ToConfig()) })
+			return server.Middleware(100, nil, func(plugin.Scope) router.Middleware { return cors.Middleware(c.ToConfig()) })
 		}).ActivatedBy(corsplugin.SectionKey + ".enabled"),
-		plugin.Fixed("http.trace", server.Middleware(200, nil, func(plugin.Scope) gin.HandlerFunc { return gintrace.Middleware() })),
+		plugin.Fixed("http.trace", server.Middleware(200, nil, func(plugin.Scope) router.Middleware { return httptrace.Middleware() })),
 		recordMiddleware(),
 		sectionMiddleware("http.access", loggerplugin.SectionKey, func(c *loggerplugin.BootConfig) plugin.Spec {
 			if !c.ToConfig().Access.EnabledOrDefault() {
 				return plugin.Disabled("log.access.enabled=false")
 			}
-			return server.Middleware(400, []plugin.Port{base.Log.Port()}, func(plugin.Scope) gin.HandlerFunc { return ginlog.Middleware(c.ToConfig().Access) })
+			return server.Middleware(400, []plugin.Port{base.Log.Port()}, func(plugin.Scope) router.Middleware { return httplog.Middleware(c.ToConfig().Access) })
 		}).ActivatedBy(loggerplugin.SectionKey + ".access.enabled"),
-		plugin.Fixed("http.recovery", server.Middleware(500, nil, func(plugin.Scope) gin.HandlerFunc { return handler.Recovery() })),
+		plugin.Fixed("http.recovery", server.Middleware(500, nil, func(plugin.Scope) router.Middleware { return handler.Recovery() })),
 		plugin.Configured("http.guard", routerplugin.SectionKey, func(c *routerplugin.BootConfig) plugin.Spec {
-			return server.Middleware(600, nil, func(plugin.Scope) gin.HandlerFunc { return httpguard.Middleware(c.ToConfig()) })
+			return server.Middleware(600, nil, func(plugin.Scope) router.Middleware { return httpguard.Middleware(c.ToConfig()) })
 		}),
 		sectionMiddleware("http.token", tokenplugin.SectionKey, func(c *tokenplugin.BootConfig) plugin.Spec {
 			if !c.EnabledOrDefault() {
 				return plugin.Disabled("token.enabled=false")
 			}
-			return server.Middleware(700, []plugin.Port{tokens.Service.Port(), server.Routes.Port()}, func(s plugin.Scope) gin.HandlerFunc {
+			return server.Middleware(700, []plugin.Port{tokens.Service.Port(), server.Routes.Port()}, func(s plugin.Scope) router.Middleware {
 				cfg := c.ToConfig()
 				if paths := plugin.MustGet(s, server.Routes).AnonymousPaths; paths != nil {
 					cfg.SkipValidatePaths = paths
@@ -81,8 +81,8 @@ func recordMiddleware() plugin.Definition {
 			return plugin.Spec{}, err
 		}
 		needs := []plugin.Port{records.Service.Port(), base.App.Port(), base.Masking.Port()}
-		return server.Middleware(300, needs, func(s plugin.Scope) gin.HandlerFunc {
-			return ginrecord.Middleware(plugin.MustGet(s, records.Service), cfg, plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking), token.SessionIdentity)
+		return server.Middleware(300, needs, func(s plugin.Scope) router.Middleware {
+			return recordhttp.Middleware(plugin.MustGet(s, records.Service), cfg, plugin.MustGet(s, base.App), plugin.MustGet(s, base.Masking), token.SessionIdentity)
 		}), nil
 	}}
 	return d.ActivatedBy(key + ".middleware_enabled")

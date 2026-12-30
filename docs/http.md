@@ -1,25 +1,23 @@
-# HTTP 服务和 Gin 中间件
+# HTTP 服务和中间件
 
 [返回使用指南](guide.md)
 
 ## 已经有路由，怎么接入？
 
-项目里的 `*http.ServeMux` 和 `*gin.Engine` 都能直接作为 `http.Handler` 使用。按[首页的快速接入](../README.md#快速接入)把路由交给框架，保留原来的中间件和业务代码。只让框架监听端口，避免同一端口被监听两次。
+任何实现了 `http.Handler` 的路由都可以按[首页的快速接入](../README.md#快速接入)交给框架。监听端口只需启动一次。
 
-如果希望框架帮你创建 Gin 引擎、接入日志和其他中间件，使用下面的标准 Gin 方式。
+## 通过标准库注册路由
 
-## 把业务路由交给 Gin
-
-`boot.Run` 和 `boot.Serve` 默认使用 Gin 的 `release` 模式，启动时隐藏调试警告和路由列表。需要查看路由时，启动前设置 `GIN_MODE=debug`。业务日志和访问日志仍由 `log` 配置控制。直接使用 `Runtime.Run` 的宿主自行管理进程级 Gin 模式。
+标准入口创建一个 `http.ServeMux`，把 `router_prefix` 统一加在注册路径前。用 `GET /orders/{id}` 注册路径参数，通过 `r.PathValue("id")` 读取。中间件和 `AnonymousPaths` 使用带前缀的完整路径。业务处理器里的 `r.URL.Path` 已去掉前缀，原始请求地址保留在 `r.RequestURI`。日志由 `log` 配置控制。
 
 准备好[配置文件](config.md)，在项目中实现 `Routes` 方法，再通过 `server.Wire` 注册。下面的例子增加一个 `GET /ping` 接口。
 
 ```go
 type api struct{}
 
-func (api) Routes(group *gin.RouterGroup) {
-    group.GET("/ping", func(c *gin.Context) {
-        c.String(http.StatusOK, "pong")
+func (api) Routes(mux *http.ServeMux) {
+    mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {
+        _, _ = io.WriteString(w, "pong")
     })
 }
 
@@ -31,9 +29,9 @@ func run() error {
 }
 ```
 
-示例用到框架的 [boot](../boot/boot.go)、[server](../boot/server/server.go)、[plugin](../plugin) 和 [router](../component/core/router) 包。若接口需要 ID 生成器，在 `server.Wire` 第一个参数中声明，再从 `Scope` 取出并交给 `api`。见 [Gin 完整示例](../examples/standard/main.go)。
+示例用到框架的 [boot](../boot/boot.go)、[server](../boot/server/server.go)、[plugin](../plugin) 和 [router](../component/core/router) 包。若接口需要 ID 生成器，在 `server.Wire` 第一个参数中声明，再从 `Scope` 取出并交给 `api`。见 [HTTP 完整示例](../examples/standard/main.go)。
 
-`server.Routing` 还可以指定允许匿名访问的路径 `AnonymousPaths`、业务中间件 `Middlewares` 和响应编码器 `Encoder`。处理请求时用 `response.For(c)` 取得本次请求的编码器。
+`server.Routing` 还可以指定允许匿名访问的路径 `AnonymousPaths`、业务中间件 `Middlewares` 和响应编码器 `Encoder`。处理请求时用 `response.For(r)` 取得本次请求的编码器。
 
 ## 在响应头里添加服务名
 
@@ -44,10 +42,12 @@ b, err := boot.New(app.Options{})
 if err != nil {
     return err
 }
-layer := server.Middleware(250, nil, func(plugin.Scope) gin.HandlerFunc {
-    return func(c *gin.Context) {
-        c.Header("X-Service", "orders")
-        c.Next()
+layer := server.Middleware(250, nil, func(plugin.Scope) func(http.Handler) http.Handler {
+    return func(next http.Handler) http.Handler {
+        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            w.Header().Set("X-Service", "orders")
+            next.ServeHTTP(w, r)
+        })
     }
 })
 if err := b.Use(routes, plugin.Fixed("orders.header", layer)); err != nil {
@@ -68,7 +68,7 @@ return boot.Serve(b)
 
 **只写日志**时，标准预设默认开启 `log.access.enabled`。它和跨域开关 `cors.enabled` 一样，移除对应中间件前要关闭开关或移除不再使用的配置段。
 
-**业务要消费记录**时，从下表选一行填入 `http_record`。`enabled` 控制记录服务，`middleware_enabled` 控制 Gin 采集，默认跟随 `enabled`。`consumer.enabled` 控制是否在本进程消费远端消息。
+**业务要消费记录**时，从下表选一行填入 `http_record`。`enabled` 控制记录服务，`middleware_enabled` 控制 HTTP 采集，默认跟随 `enabled`。`consumer.enabled` 控制是否在本进程消费远端消息。
 
 | 用途 | `http_record` 配置 | 还需要 |
 | --- | --- | --- |

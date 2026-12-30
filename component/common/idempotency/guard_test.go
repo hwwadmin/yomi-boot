@@ -6,10 +6,13 @@ package idempotency
 
 import (
 	"context"
+	"database/sql"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
@@ -18,14 +21,11 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
-
-	"github.com/redis/go-redis/v9"
-	"gorm.io/gorm"
 )
 
 // testEnv 是守卫测试的完整依赖：临时 MySQL（权威 DDL）+ 临时 Redis
 type testEnv struct {
-	db      *gorm.DB
+	db      *sql.DB
 	guard   *Guard
 	runner  tx.Runner
 	client  *redis.Client
@@ -36,7 +36,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
-	gormDB, cleanupDB := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_biz.sql"))
+	poolDB, cleanupDB := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_biz.sql"))
 	client, cleanupRedis := redistest.NewClient(t)
 	factory, err := distlock.NewFactory(client)
 	if err != nil {
@@ -45,9 +45,9 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("构建分布式锁工厂失败: %v", err)
 	}
 	return &testEnv{
-		db:     gormDB,
-		guard:  NewGuard(NewRepository(gormDB), snowflake.MustNewGenerator(1), yomiredis.NewRedisHelper(client), factory),
-		runner: tx.NewLocalRunner(gormDB),
+		db:     poolDB,
+		guard:  NewGuard(NewRepository(poolDB), snowflake.MustNewGenerator(1), yomiredis.NewRedisHelper(client), factory),
+		runner: tx.NewLocalRunner(poolDB),
 		client: client,
 		cleanup: func() {
 			cleanupRedis()
@@ -79,7 +79,7 @@ func TestExecute_FirstCallRunsBusinessAndReplayHitsCache(t *testing.T) {
 	}
 
 	var row SysBiz
-	if err = env.db.Where("biz_id = ? AND biz_sub_id = ?", "biz-k1", "sub-k1").First(&row).Error; err != nil {
+	if err = dbtest.Read(env.db, &row, "delete_time IS NULL AND biz_id = ? AND biz_sub_id = ?", "biz-k1", "sub-k1"); err != nil {
 		t.Fatalf("查询幂等记录失败: %v", err)
 	}
 	if row.Status != StatusCompleted {
@@ -132,7 +132,9 @@ func TestExecute_ReplayReturnsHistoryFromDBAfterCacheLost(t *testing.T) {
 		t.Fatalf("业务不应重复执行, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 1 {
 		t.Fatalf("不应产生重复幂等记录, count=%d", count)
 	}
@@ -190,7 +192,9 @@ func TestExecute_FnErrorRollsBackAndRetryReexecutes(t *testing.T) {
 		t.Fatal("首次业务失败应返回错误")
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("失败后幂等记录应随事务回滚, count=%d", count)
 	}
@@ -293,7 +297,9 @@ func TestExecute_RejectsNestedTx(t *testing.T) {
 		t.Fatalf("业务不应执行, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("不应产生幂等记录, count=%d", count)
 	}
@@ -328,7 +334,7 @@ func TestExecuteInTx_CommitsWithOuterTxAndNoCache(t *testing.T) {
 	}
 
 	var row SysBiz
-	if err := env.db.Where("biz_id = ? AND biz_sub_id = ?", "biz-k8", "sub-k8").First(&row).Error; err != nil {
+	if err := dbtest.Read(env.db, &row, "delete_time IS NULL AND biz_id = ? AND biz_sub_id = ?", "biz-k8", "sub-k8"); err != nil {
 		t.Fatalf("查询幂等记录失败: %v", err)
 	}
 	if row.Status != StatusCompleted {
@@ -374,7 +380,9 @@ func TestExecuteInTx_OuterRollbackDropsRecord(t *testing.T) {
 		t.Fatalf("业务应执行一次, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("幂等记录应随外层回滚消失, count=%d", count)
 	}
@@ -394,7 +402,9 @@ func TestExecuteInTx_OuterRollbackDropsRecord(t *testing.T) {
 	if got != "rolled-back-result" || calls != 2 {
 		t.Fatalf("重试应重新执行业务: got=%q, calls=%d", got, calls)
 	}
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 1 {
 		t.Fatalf("重试后应落一条已完成记录, count=%d", count)
 	}
@@ -449,7 +459,9 @@ func TestExecuteInTx_RequiresTxCtx(t *testing.T) {
 		t.Fatalf("业务不应执行, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("不应产生幂等记录, count=%d", count)
 	}
@@ -553,7 +565,7 @@ func TestExecute_LockLostAfterCommitReturnsResult(t *testing.T) {
 		t.Fatalf("提交后锁丢失应返回业务结果: got=%q, calls=%d, err=%v", got, calls, err)
 	}
 	var row SysBiz
-	if err = env.db.Where("biz_id = ? AND biz_sub_id = ?", key.BizID, key.BizSubID).First(&row).Error; err != nil {
+	if err = dbtest.Read(env.db, &row, "delete_time IS NULL AND biz_id = ? AND biz_sub_id = ?", key.BizID, key.BizSubID); err != nil {
 		t.Fatalf("查询幂等记录失败: %v", err)
 	}
 	if row.Status != StatusCompleted {
@@ -588,7 +600,9 @@ func TestExecute_BusinessErrorWithLockLostRollsBack(t *testing.T) {
 		t.Fatalf("业务应执行一次, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("失败后幂等记录应回滚, count=%d", count)
 	}
@@ -615,7 +629,9 @@ func TestExecuteInTx_LockLostBeforeOuterCommitReturnsError(t *testing.T) {
 		t.Fatalf("业务应已在外层事务内执行, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("外层应回滚幂等记录, count=%d", count)
 	}

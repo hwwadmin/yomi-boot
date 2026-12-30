@@ -27,18 +27,20 @@ func counter() plugin.Definition {
 
 ```go
 func countRequests() plugin.Definition {
-    layer := server.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) gin.HandlerFunc {
+    layer := server.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
         n := plugin.MustGet(s, requests)
-        return func(c *gin.Context) {
-            c.Next()
-            n.Add(1)
+        return func(next http.Handler) http.Handler {
+            return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                next.ServeHTTP(w, r)
+                n.Add(1)
+            })
         }
     })
     return plugin.Fixed("http.count", layer)
 }
 ```
 
-在[标准 Gin 项目](http.md#在响应头里添加服务名)中调用 `b.Use(counter(), countRequests())` 并检查返回的错误。框架会先创建计数器，再把它交给中间件。若还要在停机时保存计数，见[完整示例和测试](../examples/plugins_test.go)。
+在[标准 HTTP 项目](http.md#在响应头里添加服务名)中调用 `b.Use(counter(), countRequests())` 并检查返回的错误。框架会先创建计数器，再把它交给中间件。若还要在停机时保存计数，见[完整示例和测试](../examples/plugins_test.go)。
 
 ## 3. 按需声明依赖
 

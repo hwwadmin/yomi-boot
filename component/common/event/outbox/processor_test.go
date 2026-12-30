@@ -5,10 +5,15 @@ package outbox
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	kg "github.com/segmentio/kafka-go"
+
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
@@ -18,8 +23,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
-	kg "github.com/segmentio/kafka-go"
-	"gorm.io/gorm"
 )
 
 // stubWorker 仅实现容量查询所需方法的工作池桩
@@ -48,7 +51,8 @@ func (s *stubWorker) Close() error { return nil }
 
 // Wait 空实现
 func (s *stubWorker) Drain(context.Context) error { return s.Close() }
-func (s *stubWorker) Wait()                       {}
+
+func (s *stubWorker) Wait() {}
 
 // TestProcessorAvailableCapacity 验证发送队列可用容量的计算与下限保护
 func TestProcessorAvailableCapacity(t *testing.T) {
@@ -86,10 +90,10 @@ func newTestProcessor(
 	t *testing.T,
 	w worker.WorkerService,
 	pub wire.Transport,
-) (*Processor, *gorm.DB, func()) {
+) (*Processor, *sql.DB, func()) {
 	t.Helper()
-	gormDB, outboxRepo, dlqRepo, cleanup := newOutboxTestDB(t)
-	runner := tx.NewLocalRunner(gormDB)
+	poolDB, outboxRepo, dlqRepo, cleanup := newOutboxTestDB(t)
+	runner := tx.NewLocalRunner(poolDB)
 	p := &Processor{
 		cfg:        cfg.Runtime{ServiceName: "svc"},
 		outboxRepo: outboxRepo,
@@ -99,11 +103,11 @@ func newTestProcessor(
 		worker:     w,
 		queueSize:  256,
 	}
-	return p, gormDB, cleanup
+	return p, poolDB, cleanup
 }
 
 // mustInsertFetched 写入一条 FETCHED 状态的发件箱记录并返回
-func mustInsertFetched(t *testing.T, gormDB *gorm.DB, id int64, eventID string) model.SysEventOutbox {
+func mustInsertFetched(t *testing.T, poolDB *sql.DB, id int64, eventID string) model.SysEventOutbox {
 	t.Helper()
 	fetchTime := time.Now().Add(-time.Minute)
 	row := model.SysEventOutbox{
@@ -111,7 +115,7 @@ func mustInsertFetched(t *testing.T, gormDB *gorm.DB, id int64, eventID string) 
 		Status: model.OutboxStatusFetched, FetchTime: &fetchTime,
 	}
 	row.ID = id
-	if err := gormDB.Create(&row).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &row); err != nil {
 		t.Fatalf("初始化发件箱数据失败: %v", err)
 	}
 	return row
@@ -140,7 +144,7 @@ func TestProcessorKeepsFailureAndDeadLetterAtomic(t *testing.T) {
 	pub := &stubPublisher{err: errors.New("send failed")}
 	idErr := errors.New("DLQ ID unavailable")
 	runner := tx.NewLocalRunner(db)
-	other := db.Session(&gorm.Session{})
+	other := dbtest.OtherPool(t)
 	dlq := NewDlqHandler(runtime, r, d, pub, runner, errIDGen{err: idErr})
 	reject := func(handler *DlqHandler, exec tx.Executor) {
 		t.Helper()
@@ -184,7 +188,7 @@ func TestProcessorKeepsFailureAndDeadLetterAtomic(t *testing.T) {
 			t.Fatalf("推送失败应返回 %v，实际 %v", tc.want, err)
 		}
 		var current model.SysEventOutbox
-		if err := db.First(&current, row.ID).Error; err != nil || current.Status != model.OutboxStatusFetched {
+		if err := dbtest.Read(db, &current, "delete_time IS NULL AND id=?", row.ID); err != nil || current.Status != model.OutboxStatusFetched {
 			t.Fatalf("写死信失败不应独立提交状态: %+v err=%v", current, err)
 		}
 		if current.FetchToken == "" || current.FetchToken == row.FetchToken || current.FetchTime == nil || current.FetchTime.Before(time.Now().Add(-time.Minute)) {
@@ -255,9 +259,9 @@ func TestProcessorPush(t *testing.T) {
 
 	t.Run("推送成功", func(t *testing.T) {
 		pub := &stubPublisher{}
-		p, gormDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
+		p, poolDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
 		defer cleanup()
-		row := mustInsertFetched(t, gormDB, 1, "event-1")
+		row := mustInsertFetched(t, poolDB, 1, "event-1")
 
 		if err := p.push(ctx, row); err != nil {
 			t.Fatalf("推送不应报错: %v", err)
@@ -266,7 +270,7 @@ func TestProcessorPush(t *testing.T) {
 			t.Fatalf("期望推送 1 次，实际 %d 次", pub.calls())
 		}
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, row.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", row.ID); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusSentSuccess || stored.SentTime == nil {
@@ -276,22 +280,22 @@ func TestProcessorPush(t *testing.T) {
 
 	t.Run("推送失败写死信", func(t *testing.T) {
 		pub := &stubPublisher{err: errors.New("boom")}
-		p, gormDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
+		p, poolDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
 		defer cleanup()
-		row := mustInsertFetched(t, gormDB, 1, "event-1")
+		row := mustInsertFetched(t, poolDB, 1, "event-1")
 
 		if err := p.push(ctx, row); err == nil {
 			t.Fatal("推送失败应返回错误")
 		}
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, row.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", row.ID); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusSentFail {
 			t.Fatalf("发件箱应标记为发送失败，实际 %s", stored.Status)
 		}
 		var dlqRows []model.SysEventOutboxDlq
-		if err := gormDB.Find(&dlqRows).Error; err != nil {
+		if err := dbtest.Read(poolDB, &dlqRows, "delete_time IS NULL"); err != nil {
 			t.Fatalf("查询死信失败: %v", err)
 		}
 		if len(dlqRows) != 1 || dlqRows[0].EventOutboxID != 1 || dlqRows[0].ErrorMsg != "boom" {
@@ -301,13 +305,13 @@ func TestProcessorPush(t *testing.T) {
 
 	t.Run("推送失败但状态已变化跳过死信", func(t *testing.T) {
 		pub := &stubPublisher{err: errors.New("boom")}
-		p, gormDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
+		p, poolDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
 		defer cleanup()
 		row := model.SysEventOutbox{
 			ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentSuccess,
 		}
 		row.ID = 1
-		if err := gormDB.Create(&row).Error; err != nil {
+		if err := dbtest.Insert(poolDB, &row); err != nil {
 			t.Fatalf("初始化发件箱数据失败: %v", err)
 		}
 
@@ -316,7 +320,7 @@ func TestProcessorPush(t *testing.T) {
 			t.Fatal("推送失败应返回错误")
 		}
 		var dlqCount int64
-		if err := gormDB.Model(&model.SysEventOutboxDlq{}).Count(&dlqCount).Error; err != nil {
+		if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox_dlq WHERE delete_time IS NULL").Scan(&dlqCount); err != nil {
 			t.Fatalf("查询死信失败: %v", err)
 		}
 		if dlqCount != 0 {
@@ -328,13 +332,13 @@ func TestProcessorPush(t *testing.T) {
 // TestProcessorMarkSentSuccessWithRetry 验证回写重试的短路成功与重试耗尽
 func TestProcessorMarkSentSuccessWithRetry(t *testing.T) {
 	t.Run("状态已非 FETCHED 跳过回写", func(t *testing.T) {
-		p, gormDB, cleanup := newTestProcessor(t, &syncWorker{}, &stubPublisher{})
+		p, poolDB, cleanup := newTestProcessor(t, &syncWorker{}, &stubPublisher{})
 		defer cleanup()
 		row := model.SysEventOutbox{
 			ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusPending,
 		}
 		row.ID = 1
-		if err := gormDB.Create(&row).Error; err != nil {
+		if err := dbtest.Insert(poolDB, &row); err != nil {
 			t.Fatalf("初始化发件箱数据失败: %v", err)
 		}
 		if !p.markSentSuccessWithRetry(context.Background(), &row, time.Now()) {
@@ -363,13 +367,13 @@ func TestProcessorOffer(t *testing.T) {
 
 	t.Run("推送成功", func(t *testing.T) {
 		pub := &stubPublisher{}
-		p, gormDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
+		p, poolDB, cleanup := newTestProcessor(t, &syncWorker{}, pub)
 		defer cleanup()
-		row := mustInsertFetched(t, gormDB, 1, "event-1")
+		row := mustInsertFetched(t, poolDB, 1, "event-1")
 
 		p.Offer(ctx, row)
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, row.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", row.ID); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusSentSuccess {
@@ -379,13 +383,13 @@ func TestProcessorOffer(t *testing.T) {
 
 	t.Run("队列满恢复 PENDING", func(t *testing.T) {
 		pub := &stubPublisher{}
-		p, gormDB, cleanup := newTestProcessor(t, &fullWorker{}, pub)
+		p, poolDB, cleanup := newTestProcessor(t, &fullWorker{}, pub)
 		defer cleanup()
-		row := mustInsertFetched(t, gormDB, 1, "event-1")
+		row := mustInsertFetched(t, poolDB, 1, "event-1")
 
 		p.Offer(ctx, row)
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, row.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", row.ID); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusPending || stored.FetchTime != nil {
@@ -398,13 +402,13 @@ func TestProcessorOffer(t *testing.T) {
 
 	t.Run("不可恢复错误仅记录", func(t *testing.T) {
 		pub := &stubPublisher{}
-		p, gormDB, cleanup := newTestProcessor(t, &errWorker{err: errors.New("boom")}, pub)
+		p, poolDB, cleanup := newTestProcessor(t, &errWorker{err: errors.New("boom")}, pub)
 		defer cleanup()
-		row := mustInsertFetched(t, gormDB, 1, "event-1")
+		row := mustInsertFetched(t, poolDB, 1, "event-1")
 
 		p.Offer(ctx, row)
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, row.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", row.ID); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusFetched || stored.FetchTime == nil {
@@ -425,17 +429,17 @@ func TestProcessorOfferBatch(t *testing.T) {
 	t.Run("全部拒绝批量恢复", func(t *testing.T) {
 		pub := &stubPublisher{}
 		gate := &gateWorker{}
-		p, gormDB, cleanup := newTestProcessor(t, gate, pub)
+		p, poolDB, cleanup := newTestProcessor(t, gate, pub)
 		defer cleanup()
-		row1 := mustInsertFetched(t, gormDB, 1, "event-1")
-		row2 := mustInsertFetched(t, gormDB, 2, "event-2")
+		row1 := mustInsertFetched(t, poolDB, 1, "event-1")
+		row2 := mustInsertFetched(t, poolDB, 2, "event-2")
 
 		p.OfferBatch(ctx, []model.SysEventOutbox{row1, row2})
 		if got := gate.rejectedCount(); got != 2 {
 			t.Fatalf("期望拒绝 2 次，实际 %d 次", got)
 		}
 		var stored []model.SysEventOutbox
-		if err := gormDB.Order("id ASC").Find(&stored).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL"); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		for i := range stored {
@@ -448,25 +452,25 @@ func TestProcessorOfferBatch(t *testing.T) {
 	t.Run("部分成功", func(t *testing.T) {
 		pub := &stubPublisher{}
 		gate := &gateWorker{accept: 1}
-		p, gormDB, cleanup := newTestProcessor(t, gate, pub)
+		p, poolDB, cleanup := newTestProcessor(t, gate, pub)
 		defer cleanup()
-		row1 := mustInsertFetched(t, gormDB, 1, "event-1")
-		row2 := mustInsertFetched(t, gormDB, 2, "event-2")
-		row3 := mustInsertFetched(t, gormDB, 3, "event-3")
+		row1 := mustInsertFetched(t, poolDB, 1, "event-1")
+		row2 := mustInsertFetched(t, poolDB, 2, "event-2")
+		row3 := mustInsertFetched(t, poolDB, 3, "event-3")
 
 		p.OfferBatch(ctx, []model.SysEventOutbox{row1, row2, row3})
 		if pub.calls() != 1 {
 			t.Fatalf("期望推送 1 次，实际 %d 次", pub.calls())
 		}
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, 1).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", 1); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusSentSuccess {
 			t.Fatalf("首个事件应推送成功，实际 %s", stored.Status)
 		}
 		var pendingCount int64
-		if err := gormDB.Model(&model.SysEventOutbox{}).Where("status = ?", model.OutboxStatusPending).Count(&pendingCount).Error; err != nil {
+		if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox WHERE delete_time IS NULL AND status = ?", model.OutboxStatusPending).Scan(&pendingCount); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if pendingCount != 2 {
@@ -571,7 +575,7 @@ func TestProcessorRejectsQueuedTaskAfterReclaim(t *testing.T) {
 		t.Fatalf("已发送后旧任务仍发送: calls=%d err=%v", pub.calls(), err)
 	}
 	var saved model.SysEventOutbox
-	if err := db.First(&saved, row.ID).Error; err != nil || saved.Status != model.OutboxStatusSentSuccess {
+	if err := dbtest.Read(db, &saved, "delete_time IS NULL AND id=?", row.ID); err != nil || saved.Status != model.OutboxStatusSentSuccess {
 		t.Fatalf("最终状态异常: %v %v", saved.Status, err)
 	}
 }
@@ -591,20 +595,21 @@ func TestOutboxRecoveryAfterBrokerAck(t *testing.T) {
 	row := mustInsertFetched(t, db, 305, "recovery")
 	unavailable := errors.New("writeback unavailable")
 	var failures int
-	if err := db.Callback().Update().Before("gorm:update").Register("test:fail-writeback", func(txn *gorm.DB) {
-		values, ok := txn.Statement.Dest.(map[string]any)
-		if ok && values["sent_time"] != nil && failures <= sentSuccessPersistRetryTimes {
-			failures++
-			_ = txn.AddError(unavailable)
+	dbtest.BeforeSQL(db, func(ctx context.Context, q string) error {
+		if !strings.HasPrefix(q, "UPDATE ") {
+			return nil
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
+		if strings.Contains(q, "sent_time=") && failures <= sentSuccessPersistRetryTimes {
+			failures++
+			return unavailable
+		}
+		return nil
+	})
 	if err := p.push(ctx, row); !errors.Is(err, unavailable) || failures != 1+sentSuccessPersistRetryTimes {
 		t.Fatalf("failures=%d err=%v", failures, err)
 	}
 	var stalled model.SysEventOutbox
-	if err := db.First(&stalled, row.ID).Error; err != nil || stalled.Status != model.OutboxStatusFetched || stalled.FetchToken == "" {
+	if err := dbtest.Read(db, &stalled, "delete_time IS NULL AND id=?", row.ID); err != nil || stalled.Status != model.OutboxStatusFetched || stalled.FetchToken == "" {
 		t.Fatalf("failed claim: %+v %v", stalled, err)
 	}
 	repo := p.outboxRepo
@@ -623,7 +628,7 @@ func TestOutboxRecoveryAfterBrokerAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	var saved model.SysEventOutbox
-	if err = db.First(&saved, row.ID).Error; err != nil || saved.Status != model.OutboxStatusSentSuccess {
+	if err = dbtest.Read(db, &saved, "delete_time IS NULL AND id=?", row.ID); err != nil || saved.Status != model.OutboxStatusSentSuccess {
 		t.Fatalf("final state: %+v %v", saved, err)
 	}
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)

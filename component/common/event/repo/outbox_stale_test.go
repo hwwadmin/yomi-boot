@@ -44,7 +44,7 @@ func TestOutboxDeletedDlqCannotBeRecreated(t *testing.T) {
 		t.Fatal(err)
 	}
 	var count int64
-	if err := db.Model(&model.SysEventOutboxDlq{}).Count(&count).Error; err != nil {
+	if err := db.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox_dlq WHERE delete_time IS NULL").Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	ready, err := dlq.Fetch(ctx, "s", 10, 3, time.Now().Add(time.Hour))

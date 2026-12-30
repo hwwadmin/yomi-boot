@@ -11,22 +11,16 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/mysql"
 	"github.com/testcontainers/testcontainers-go/wait"
-	gormmysql "gorm.io/driver/mysql"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
-	"gorm.io/gorm/schema"
-
-	_ "github.com/go-sql-driver/mysql"
 )
 
 const (
@@ -45,9 +39,8 @@ const (
 
 // config 单个测试数据库的初始化参数
 type config struct {
-	dbName   string
-	tables   []schema.Tabler
-	data     []any
+	dbName string
+
 	sqlStmts []string
 	sqlFiles []string
 }
@@ -59,20 +52,6 @@ type Option func(*config)
 func WithDBName(name string) Option {
 	return func(c *config) {
 		c.dbName = name
-	}
-}
-
-// WithTables 按 GORM 模型自动建表
-func WithTables(tables ...schema.Tabler) Option {
-	return func(c *config) {
-		c.tables = append(c.tables, tables...)
-	}
-}
-
-// WithData 初始化测试数据，支持单条记录或切片
-func WithData(data ...any) Option {
-	return func(c *config) {
-		c.data = append(c.data, data...)
 	}
 }
 
@@ -102,13 +81,11 @@ var (
 	startErr  error
 )
 
-// New 启动测试数据库并返回 GORM 客户端与清理函数。
-// 清理函数关闭连接并删除该用例的数据库，不停止容器。
-func New(t testing.TB, opts ...Option) (*gorm.DB, func()) {
+// New 返回单个测试独占的连接池和清理函数。
+func New(t testing.TB, opts ...Option) (*sql.DB, func()) {
 	t.Helper()
-
-	_, gormDB, cleanup := NewSQL(t, opts...)
-	return gormDB, cleanup
+	_, _, pool, cleanup := provision(t, opts...)
+	return pool, cleanup
 }
 
 // StartInfo 启动测试数据库并返回监听端口、数据库名与清理函数，
@@ -117,21 +94,12 @@ func New(t testing.TB, opts ...Option) (*gorm.DB, func()) {
 func StartInfo(t testing.TB, opts ...Option) (port int, dbName string, shutdown func()) {
 	t.Helper()
 
-	port, dbName, sqlDB, gormDB, cleanup := provision(t, opts...)
-	closeClients(sqlDB, gormDB)
+	port, dbName, sqlDB, cleanup := provision(t, opts...)
+	_ = sqlDB.Close()
 	return port, dbName, cleanup
 }
 
-// NewSQL 启动测试数据库并返回 database/sql、GORM 客户端与清理函数
-func NewSQL(t testing.TB, opts ...Option) (*sql.DB, *gorm.DB, func()) {
-	t.Helper()
-
-	_, _, sqlDB, gormDB, cleanup := provision(t, opts...)
-	return sqlDB, gormDB, cleanup
-}
-
-// provision 确保容器已启动，创建独立数据库并完成初始化
-func provision(t testing.TB, opts ...Option) (port int, dbName string, sqlDB *sql.DB, gormDB *gorm.DB, cleanup func()) {
+func provision(t testing.TB, opts ...Option) (port int, dbName string, sqlDB *sql.DB, cleanup func()) {
 	t.Helper()
 
 	srv := ensureServer(t)
@@ -149,13 +117,13 @@ func provision(t testing.TB, opts ...Option) (port int, dbName string, sqlDB *sq
 	}
 
 	var openErr error
-	sqlDB, gormDB, openErr = openClient(srv.port, dbName)
+	sqlDB, openErr = openClient(srv.port, dbName)
 	if openErr != nil {
 		_ = srv.dropDatabase(dbName)
 		t.Fatalf("dbtest: 连接 MySQL 失败: %v", openErr)
 	}
-	if err := applySchema(srv.port, dbName, gormDB, cfg); err != nil {
-		closeClients(sqlDB, gormDB)
+	if err := applySchema(srv.port, dbName, sqlDB, cfg); err != nil {
+		_ = sqlDB.Close()
 		_ = srv.dropDatabase(dbName)
 		t.Fatalf("dbtest: 初始化数据库 %s 失败: %v", dbName, err)
 	}
@@ -163,13 +131,13 @@ func provision(t testing.TB, opts ...Option) (port int, dbName string, sqlDB *sq
 	var once sync.Once
 	cleanup = func() {
 		once.Do(func() {
-			closeClients(sqlDB, gormDB)
+			_ = sqlDB.Close()
 			if err := srv.dropDatabase(dbName); err != nil {
 				t.Errorf("dbtest: 删除数据库 %s 失败: %v", dbName, err)
 			}
 		})
 	}
-	return srv.port, dbName, sqlDB, gormDB, cleanup
+	return srv.port, dbName, sqlDB, cleanup
 }
 
 // ensureServer 懒启动当前进程唯一的 MySQL 容器
@@ -279,27 +247,13 @@ func (s *mysqlServer) dropDatabase(dbName string) error {
 	return err
 }
 
-// applySchema 按 WithTables、WithData、WithSQL、WithSQLFiles 的顺序初始化
-func applySchema(port int, dbName string, gormDB *gorm.DB, cfg *config) error {
-	if len(cfg.tables) > 0 {
-		models := make([]any, len(cfg.tables))
-		for i, table := range cfg.tables {
-			models[i] = table
-		}
-		if err := gormDB.AutoMigrate(models...); err != nil {
-			return fmt.Errorf("建表: %w", err)
-		}
-	}
-	for _, row := range cfg.data {
-		if err := gormDB.Create(asPointer(row)).Error; err != nil {
-			return fmt.Errorf("写入初始数据: %w", err)
-		}
-	}
+// applySchema 按 WithSQL、WithSQLFiles 的顺序初始化
+func applySchema(port int, dbName string, pool *sql.DB, cfg *config) error {
 	for _, stmt := range cfg.sqlStmts {
 		if strings.TrimSpace(stmt) == "" {
 			continue
 		}
-		if err := gormDB.Exec(stmt).Error; err != nil {
+		if _, err := pool.Exec(stmt); err != nil {
 			return fmt.Errorf("执行 SQL: %w", err)
 		}
 	}
@@ -336,52 +290,11 @@ func execSQLFile(port int, dbName, path string) error {
 	return nil
 }
 
-// openClient 打开指向指定数据库的 sql.DB 与 GORM 客户端
-func openClient(port int, dbName string) (*sql.DB, *gorm.DB, error) {
-	dsn := dsn(port, dbName)
-	sqlDB, err := sql.Open("mysql", dsn)
-	if err != nil {
-		return nil, nil, err
-	}
-	gormDB, err := gorm.Open(gormmysql.Open(dsn), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
-	})
-	if err != nil {
-		_ = sqlDB.Close()
-		return nil, nil, err
-	}
-	return sqlDB, gormDB, nil
-}
-
+// openClient 打开指向指定数据库的 sql.DB 与 SQL 客户端
 func dsn(port int, dbName string) string {
 	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local", User, Password, Host, port, dbName)
 }
 
-func closeClients(sqlDB *sql.DB, gormDB *gorm.DB) {
-	if sqlDB != nil {
-		_ = sqlDB.Close()
-	}
-	if gormDB == nil {
-		return
-	}
-	raw, err := gormDB.DB()
-	if err != nil {
-		return
-	}
-	_ = raw.Close()
-}
-
 func quoteIdent(name string) string {
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
-}
-
-// asPointer 保证 GORM Create 收到指针。传入指针或切片指针时原样返回。
-func asPointer(v any) any {
-	rv := reflect.ValueOf(v)
-	if !rv.IsValid() || rv.Kind() == reflect.Pointer {
-		return v
-	}
-	ptr := reflect.New(rv.Type())
-	ptr.Elem().Set(rv)
-	return ptr.Interface()
 }

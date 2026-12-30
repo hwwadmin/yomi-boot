@@ -10,11 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
-
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 // newE2ETokenService 构建基于临时 Redis 的真实令牌服务（多端登录模式，无需分布式锁）
@@ -32,21 +31,20 @@ func newE2ETokenService(t *testing.T) token.TokenService {
 }
 
 // newAuthRouter 构建带鉴权中间件的测试路由，业务 handler 透出会话信息
-func newAuthRouter(t *testing.T, svc token.TokenService, cfg token.Config) (*gin.Engine, *int64) {
+func newAuthRouter(t *testing.T, svc token.TokenService, cfg token.Config) (*httptestutil.Mux, *int64) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 
 	var operatorID int64
-	router := gin.New()
+	router := httptestutil.New()
 	router.Use(token.Middleware(svc, cfg))
-	router.GET("/ping", func(c *gin.Context) {
-		if session, ok := token.SessionFromContext(c.Request.Context()); ok && session != nil {
+	router.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
+		if session, ok := token.SessionFromContext(req.Context()); ok && session != nil {
 			operatorID = session.UserID
 		}
-		if tokenValue, ok := token.TokenValueFromContext(c.Request.Context()); ok && tokenValue == "" {
+		if tokenValue, ok := token.TokenValueFromContext(req.Context()); ok && tokenValue == "" {
 			t.Error("上下文中的令牌值不应为空")
 		}
-		c.Status(http.StatusNoContent)
+		w.WriteHeader(http.StatusNoContent)
 	})
 	return router, &operatorID
 }
@@ -102,7 +100,7 @@ func TestMiddlewareSkipsValidatePath(t *testing.T) {
 		SkipValidatePaths: []string{"/public"},
 	}
 	router, _ := newAuthRouter(t, svc, cfg)
-	router.GET("/public", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.HandleFunc("GET /public", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusNoContent) })
 
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/public", nil))

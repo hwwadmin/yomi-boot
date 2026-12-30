@@ -13,7 +13,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
-	"gorm.io/gorm"
 )
 
 type sequentialIDs int64
@@ -49,7 +48,7 @@ func TestReceiverRejectsOuterTransactionBeforeAck(t *testing.T) {
 		t.Fatalf("回滚后出现收件箱记录: ok=%t err=%v", ok, err)
 	}
 	var count int64
-	if err := db.Model(&model.SysEventInboxDlq{}).Count(&count).Error; err != nil || count != 0 {
+	if err := db.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox_dlq WHERE delete_time IS NULL").Scan(&count); err != nil || count != 0 {
 		t.Fatalf("事务边界错误不应消耗死信预算: rows=%d err=%v", count, err)
 	}
 	for range 2 {
@@ -76,14 +75,14 @@ func TestReceiverOnlyConfirmsDurableFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 				if mode == "deleted" {
-					if err := db.Delete(seed).Error; err != nil {
+					if err := dbtest.SoftDelete(db, seed.TableName(), seed.ID); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
 			root := db
 			if mode == "session" {
-				root = db.Session(&gorm.Session{})
+				root = dbtest.OtherPool(t)
 			}
 			runner := tx.NewLocalRunner(root)
 			ids := sequentialIDs(10)
@@ -110,13 +109,13 @@ func TestReceiverOnlyConfirmsDurableFailures(t *testing.T) {
 					t.Fatalf("无关主键冲突不能确认: %v", result)
 				}
 				var other model.SysEventInboxDlq
-				if err := db.First(&other, 12).Error; err != nil || other.EventID != "other" || other.Revision != 0 {
+				if err := dbtest.Read(db, &other, "delete_time IS NULL AND id=?", 12); err != nil || other.EventID != "other" || other.Revision != 0 {
 					t.Fatalf("其他死信被修改: %+v err=%v", other, err)
 				}
 				result = handler(ctx, msg)
 			}
 			var current model.SysEventInboxDlq
-			if err := db.Where("event_id = ?", "current").First(&current).Error; err != nil || result != kafka.ConsumeOK || current.Payload != "value" {
+			if err := dbtest.Read(db, &current, "delete_time IS NULL AND event_id = ?", "current"); err != nil || result != kafka.ConsumeOK || current.Payload != "value" {
 				t.Fatalf("应在死信落库后确认，result=%v row=%+v err=%v", result, current, err)
 			}
 			if mode == "deleted" && (current.Revision != 1 || current.ID != seed.ID) {

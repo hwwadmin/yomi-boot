@@ -9,23 +9,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 // TestMiddleware_RequestTimeout 验证写超时后返回 REQUEST_TIMEOUT
 func TestMiddleware_RequestTimeout(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(Middleware(router.Config{WriteTimeoutSeconds: 3}))
-	engine.GET("/slow", func(c *gin.Context) {
+	engine.HandleFunc("GET /slow", func(w http.ResponseWriter, req *http.Request) {
 		select {
-		case <-c.Request.Context().Done():
+		case <-req.Context().Done():
 			return
 		case <-time.After(2 * time.Second):
-			c.Status(http.StatusOK)
+			w.WriteHeader(http.StatusOK)
 		}
 	})
 
@@ -43,15 +41,13 @@ func TestMiddleware_RequestTimeout(t *testing.T) {
 
 // TestMiddleware_MaxBodyBytes 验证请求体超限返回 REQUEST_BODY_TOO_LARGE
 func TestMiddleware_MaxBodyBytes(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(Middleware(router.Config{
 		WriteTimeoutSeconds: 30,
 		MaxRequestBodyBytes: 8,
 	}))
-	engine.POST("/echo", func(c *gin.Context) {
-		handler.BindAndHandle(c, func(ctx context.Context, input *struct {
+	engine.HandleFunc("POST /echo", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandle(w, req, func(ctx context.Context, input *struct {
 			Data string `json:"data"`
 		},
 		) (struct{}, error) {
@@ -75,15 +71,13 @@ func TestMiddleware_MaxBodyBytes(t *testing.T) {
 
 // TestMiddleware_AllowsSmallBody 验证小请求体正常通过
 func TestMiddleware_AllowsSmallBody(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(Middleware(router.Config{
 		WriteTimeoutSeconds: 30,
 		MaxRequestBodyBytes: 64,
 	}))
-	engine.POST("/echo", func(c *gin.Context) {
-		handler.BindAndHandle(c, func(ctx context.Context, input *struct {
+	engine.HandleFunc("POST /echo", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandle(w, req, func(ctx context.Context, input *struct {
 			Data string `json:"data"`
 		}) (struct {
 			Data string `json:"data"`
@@ -111,13 +105,11 @@ func TestMiddleware_AllowsSmallBody(t *testing.T) {
 
 // TestMiddleware_InjectsDeadline 验证中间件注入请求 deadline
 func TestMiddleware_InjectsDeadline(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	var gotDeadline time.Time
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(Middleware(router.Config{WriteTimeoutSeconds: 5}))
-	engine.GET("/deadline", func(c *gin.Context) {
-		deadline, ok := c.Request.Context().Deadline()
+	engine.HandleFunc("GET /deadline", func(w http.ResponseWriter, req *http.Request) {
+		deadline, ok := req.Context().Deadline()
 		if !ok {
 			t.Error("期望 context 带 deadline")
 			return
@@ -140,12 +132,10 @@ func TestMiddleware_InjectsDeadline(t *testing.T) {
 
 // TestMiddleware_UsesDefaultBodyLimit 验证默认请求体大小限制生效
 func TestMiddleware_UsesDefaultBodyLimit(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(Middleware(router.Config{WriteTimeoutSeconds: 30}))
-	engine.POST("/echo", func(c *gin.Context) {
-		handler.BindAndHandle(c, func(ctx context.Context, input *struct {
+	engine.HandleFunc("POST /echo", func(w http.ResponseWriter, req *http.Request) {
+		handler.BindAndHandle(w, req, func(ctx context.Context, input *struct {
 			Data string `json:"data"`
 		},
 		) (struct{}, error) {

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
@@ -18,8 +17,6 @@ import (
 )
 
 func TestLogRequestError_MasksQueryLikeAccess(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	t.Run("mask on", func(t *testing.T) {
 		log := logRequestQuery(t, true)
 		if strings.Contains(log, "secret-token") {
@@ -39,11 +36,9 @@ func TestLogRequestError_MasksQueryLikeAccess(t *testing.T) {
 }
 
 func TestNormalizeFailureKeepsCauseOutOfWireCode(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	t.Run("timeout", func(t *testing.T) {
-		rec, log := captureFailure(t, func(c *gin.Context) {
-			handler.WriteBusinessError(c, errors.Wrap(context.DeadlineExceeded, "查询订单失败"))
+		rec, log := captureFailure(t, func(w http.ResponseWriter, req *http.Request) {
+			handler.WriteBusinessError(w, req, errors.Wrap(context.DeadlineExceeded, "查询订单失败"))
 		})
 		if !strings.Contains(rec, `"code":"REQUEST_TIMEOUT"`) {
 			t.Fatalf("对外 code 应为 REQUEST_TIMEOUT，实际 %s", rec)
@@ -57,8 +52,8 @@ func TestNormalizeFailureKeepsCauseOutOfWireCode(t *testing.T) {
 	})
 
 	t.Run("max bytes", func(t *testing.T) {
-		rec, log := captureFailure(t, func(c *gin.Context) {
-			handler.WriteBusinessError(c, &http.MaxBytesError{Limit: 128})
+		rec, log := captureFailure(t, func(w http.ResponseWriter, req *http.Request) {
+			handler.WriteBusinessError(w, req, &http.MaxBytesError{Limit: 128})
 		})
 		if !strings.Contains(rec, `"code":"REQUEST_BODY_TOO_LARGE"`) {
 			t.Fatalf("对外 code 应为 REQUEST_BODY_TOO_LARGE，实际 %s", rec)
@@ -72,13 +67,13 @@ func TestNormalizeFailureKeepsCauseOutOfWireCode(t *testing.T) {
 	})
 
 	t.Run("json bind", func(t *testing.T) {
-		rec, log := captureFailure(t, func(c *gin.Context) {
-			c.Request = httptest.NewRequest(http.MethodPost, "/api/orders", strings.NewReader(`{}`))
-			c.Request.Header.Set("Content-Type", "application/json")
+		rec, log := captureFailure(t, func(w http.ResponseWriter, _ *http.Request) {
+			req := httptest.NewRequest(http.MethodPost, "/api/orders", strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
 			var input struct {
 				OrderID string `json:"orderId" binding:"required"`
 			}
-			if handler.BindJSON(c, &input) {
+			if handler.BindJSON(w, req, &input) {
 				t.Fatal("缺少 orderId 时应绑定失败")
 			}
 		})
@@ -118,16 +113,14 @@ func TestNormalizeFailureKeepsCauseOutOfWireCode(t *testing.T) {
 }
 
 func TestWriteBusinessError_NilBizAndFallback(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	t.Run("nil request error", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		handler.LogRequestError(c, nil)
+		req := httptest.NewRequest("GET", "/", nil)
+		handler.LogRequestError(req, nil)
 	})
 
 	t.Run("nil err", func(t *testing.T) {
-		rec, log := captureFailure(t, func(c *gin.Context) {
-			handler.WriteBusinessError(c, nil)
+		rec, log := captureFailure(t, func(w http.ResponseWriter, req *http.Request) {
+			handler.WriteBusinessError(w, req, nil)
 		})
 		if !strings.Contains(rec, `"code":"INTERNAL_ERROR"`) {
 			t.Fatalf("空错误应落成 INTERNAL_ERROR: %s", rec)
@@ -138,8 +131,8 @@ func TestWriteBusinessError_NilBizAndFallback(t *testing.T) {
 	})
 
 	t.Run("nil err with fallback", func(t *testing.T) {
-		rec, _ := captureFailure(t, func(c *gin.Context) {
-			handler.WriteBusinessErrorWithFallback(c, nil, sharederr.ErrRequestTimeout)
+		rec, _ := captureFailure(t, func(w http.ResponseWriter, req *http.Request) {
+			handler.WriteBusinessErrorWithFallback(w, req, nil, sharederr.ErrRequestTimeout)
 		})
 		if !strings.Contains(rec, `"code":"REQUEST_TIMEOUT"`) {
 			t.Fatalf("空错误应改用 fallback: %s", rec)
@@ -147,8 +140,8 @@ func TestWriteBusinessError_NilBizAndFallback(t *testing.T) {
 	})
 
 	t.Run("biz", func(t *testing.T) {
-		rec, log := captureFailure(t, func(c *gin.Context) {
-			handler.WriteBusinessError(c, errors.NewBiz("BIZ_CODE", "业务失败"))
+		rec, log := captureFailure(t, func(w http.ResponseWriter, req *http.Request) {
+			handler.WriteBusinessError(w, req, errors.NewBiz("BIZ_CODE", "业务失败"))
 		})
 		if !strings.Contains(rec, "BIZ_CODE") || !strings.Contains(rec, "业务失败") {
 			t.Fatalf("业务错误应原样输出: %s", rec)
@@ -159,8 +152,8 @@ func TestWriteBusinessError_NilBizAndFallback(t *testing.T) {
 	})
 
 	t.Run("fallback wraps unknown", func(t *testing.T) {
-		rec, log := captureFailure(t, func(c *gin.Context) {
-			handler.WriteBusinessErrorWithFallback(c, errors.New("db down"), sharederr.ErrInternal)
+		rec, log := captureFailure(t, func(w http.ResponseWriter, req *http.Request) {
+			handler.WriteBusinessErrorWithFallback(w, req, errors.New("db down"), sharederr.ErrInternal)
 		})
 		if !strings.Contains(rec, `"code":"INTERNAL_ERROR"`) {
 			t.Fatalf("未知错误应改用 fallback: %s", rec)
@@ -171,7 +164,7 @@ func TestWriteBusinessError_NilBizAndFallback(t *testing.T) {
 	})
 }
 
-func captureFailure(t *testing.T, write func(c *gin.Context)) (body, log string) {
+func captureFailure(t *testing.T, write func(w http.ResponseWriter, req *http.Request)) (body, log string) {
 	t.Helper()
 	dir := t.TempDir()
 	console := false
@@ -194,9 +187,8 @@ func captureFailure(t *testing.T, write func(c *gin.Context)) (body, log string)
 	t.Cleanup(func() { _ = closeFn() })
 
 	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/orders", nil)
-	write(c)
+	req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+	write(rec, req)
 	if err := logger.Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -232,10 +224,8 @@ func logRequestQuery(t *testing.T, maskSensitive bool) string {
 	}
 	t.Cleanup(func() { _ = closeFn() })
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/login?token=secret-token&q=keep", nil)
-	handler.LogRequestError(c, errors.New("TOKEN_REQUIRED"))
+	req := httptest.NewRequest(http.MethodGet, "/api/login?token=secret-token&q=keep", nil)
+	handler.LogRequestError(req, errors.New("TOKEN_REQUIRED"))
 	if err := logger.Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}

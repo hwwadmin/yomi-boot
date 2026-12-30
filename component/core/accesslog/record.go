@@ -19,7 +19,7 @@ type Record struct {
 
 	Method         string            // Method 是 HTTP 方法，如 GET、POST
 	Path           string            // Path 是实际请求路径，如 /admin/api/v1/user
-	Route          string            // Route 是 Gin 路由模板，如 /admin/api/v1/user/:id
+	Route          string            // Route 是 路由模板，如 /admin/api/v1/user/{id}
 	Query          string            // Query 是脱敏后的 URL query string
 	ClientIP       string            // ClientIP 是客户端 IP
 	UserAgent      string            // UserAgent 是客户端 User-Agent

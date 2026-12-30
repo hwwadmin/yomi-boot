@@ -6,7 +6,7 @@
 
 已有路由或只跑后台任务时，可以用 `app.New(app.Options{})`，把参数直接写进 Go 代码。没有注册配置段，也没有指定文件路径时，框架不会读配置文件。见[最小 HTTP 服务](../examples/minimal-http/main.go)和[定时任务](../examples/worker/main.go)。
 
-使用标准 Gin 服务时，`boot.New` 已经注册了常用插件和配置段，需要一份 YAML。可以从下面的本地配置开始。
+使用标准 HTTP 服务时，`boot.New` 已经注册了常用插件和配置段，需要一份 YAML。可以从下面的本地配置开始。
 
 ```yaml
 app:

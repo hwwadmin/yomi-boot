@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
@@ -176,10 +177,10 @@ func TestExecute_DuplicateWithoutRecord(t *testing.T) {
 	// 预置记录后软删除：唯一键仍被占用，但普通查询不可见
 	row := SysBiz{BizID: "biz-dup", BizSubID: "sub-dup", OperationType: "TEST_OP", Status: StatusCompleted}
 	row.ID = 920
-	if err := env.db.Create(&row).Error; err != nil {
+	if err := dbtest.Insert(env.db, &row); err != nil {
 		t.Fatalf("造数失败: %v", err)
 	}
-	if err := env.db.Delete(&SysBiz{}, row.ID).Error; err != nil {
+	if err := dbtest.SoftDelete(env.db, (SysBiz{}).TableName(), row.ID); err != nil {
 		t.Fatalf("软删除造数失败: %v", err)
 	}
 
@@ -247,7 +248,9 @@ func TestExecute_MarshalFailureRollsBack(t *testing.T) {
 		t.Fatal("结果不可序列化应返回错误")
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("序列化失败应随事务回滚, count=%d", count)
 	}
@@ -263,7 +266,7 @@ func TestExecuteInTx_ReplaySkipsCacheWrite(t *testing.T) {
 	row := SysBiz{BizID: "biz-replay-nocache", BizSubID: "sub-replay-nocache", OperationType: "TEST_OP", Status: StatusCompleted}
 	row.ID = 930
 	row.ResponseData = []byte(`"history"`)
-	if err := env.db.Create(&row).Error; err != nil {
+	if err := dbtest.Insert(env.db, &row); err != nil {
 		t.Fatalf("造数失败: %v", err)
 	}
 

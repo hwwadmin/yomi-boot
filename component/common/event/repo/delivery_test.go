@@ -2,6 +2,7 @@ package repo_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"testing"
@@ -12,8 +13,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 )
 
 func TestPostgresPublishConflictTargetsOnlyBusinessKey(t *testing.T) {
@@ -110,19 +109,16 @@ func TestOutboxClaimOwnership(t *testing.T) {
 	}
 }
 
-func newPostgresEventDB(t *testing.T) *gorm.DB {
+func newPostgresEventDB(t *testing.T) *sql.DB {
 	t.Helper()
 	port, name, done := dbtest.PostgresStartInfo(t)
 	t.Cleanup(done)
 	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable", dbtest.Host, port, dbtest.PostgresUser, dbtest.PostgresPassword, name)
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool := db
 	t.Cleanup(func() {
 		if err := pool.Close(); err != nil {
 			t.Error(err)
@@ -141,10 +137,8 @@ func newPostgresEventDB(t *testing.T) *gorm.DB {
 // 先提交发送成功，再让等待行锁的回收器继续更新。
 func TestPostgresResetRechecksStatus(t *testing.T) {
 	db := newPostgresEventDB(t)
-	pool, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
+	var err error
+	pool := db
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	old := time.Now().Add(-time.Hour)
@@ -152,13 +146,16 @@ func TestPostgresResetRechecksStatus(t *testing.T) {
 	if err = r.Insert(ctx, &model.SysEventOutbox{ID: 1, ServiceName: "s", EventID: "abc", Topic: "op", Status: model.OutboxStatusFetched, FetchTime: &old, FetchToken: "first"}); err != nil {
 		t.Fatal(err)
 	}
-	writer := db.WithContext(ctx).Begin()
-	defer writer.Rollback()
-	var pid int
-	if err = writer.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	ok, err := repo.NewOutboxRepo(writer).MarkSentSuccess(ctx, 1, time.Now(), "first")
+	defer func() { _ = writer.Rollback() }()
+	var pid int
+	if err = writer.QueryRow("SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := r.MarkSentSuccess(tx.WithContext(ctx, db, writer), 1, time.Now(), "first")
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
@@ -182,7 +179,7 @@ func TestPostgresResetRechecksStatus(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond * 10)
 	}
-	if err = writer.Commit().Error; err != nil {
+	if err = writer.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	result := <-ch
@@ -224,7 +221,7 @@ func TestPostgresInboxDlqRecovery(t *testing.T) {
 		}
 	}
 	check(1, "first")
-	if err := db.Delete(&first).Error; err != nil {
+	if err := dbtest.SoftDelete(db, first.TableName(), first.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := dlq.Insert(ctx, &next); err != nil {
@@ -276,5 +273,22 @@ func TestPostgresRetentionRechecksBothQueues(t *testing.T) {
 	}
 	if rows, err := out.FindByIDs(ctx, sent); err != nil || len(rows) != 1 || rows[0].ID != 2 {
 		t.Fatal(rows, err)
+	}
+}
+
+func TestPostgresOutboxBatchRoundTrip(t *testing.T) {
+	pool := newPostgresEventDB(t)
+	r := repo.NewOutboxRepo(pool)
+	rows := []model.SysEventOutbox{{ID: 81, ServiceName: "svc", EventID: "first", Topic: "test"}, {ID: 82, ServiceName: "svc", EventID: "second", Topic: "test"}}
+	if err := r.UpdateBatch(t.Context(), rows); err != nil {
+		t.Fatal(err)
+	}
+	rows[0].Payload = "updated"
+	if err := r.UpdateBatch(t.Context(), rows[:1]); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.FindByIDs(t.Context(), []int64{81})
+	if err != nil || len(got) != 1 || got[0].Payload != "updated" || got[0].Status != model.OutboxStatusPending {
+		t.Fatal(got, err)
 	}
 }

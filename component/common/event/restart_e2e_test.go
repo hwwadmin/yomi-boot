@@ -6,13 +6,14 @@ import (
 	"testing"
 	"time"
 
+	kg "github.com/segmentio/kafka-go"
+
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/kafkaadapter"
-	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka"
 	"github.com/hwwadmin/yomi-boot/component/common/kafka/kafkatest"
@@ -20,7 +21,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/plugin"
-	kg "github.com/segmentio/kafka-go"
 )
 
 type inboxSubscription struct {
@@ -38,7 +38,7 @@ func (s *inboxSubscription) Start(ctx context.Context, g plugin.Tasks) error {
 func TestInboxRestartAfterBusinessCommit(t *testing.T) {
 	db, finish := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer finish()
-	if err := db.Exec("CREATE TABLE order_effects (event_id VARCHAR(64) NOT NULL)").Error; err != nil {
+	if _, err := db.Exec("CREATE TABLE order_effects (event_id VARCHAR(64) NOT NULL)"); err != nil {
 		t.Fatal(err)
 	}
 	client, cleanup := redistest.NewClient(t)
@@ -67,7 +67,8 @@ func TestInboxRestartAfterBusinessCommit(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return txn.Exec("INSERT INTO order_effects (event_id) VALUES (?)", evt.EventID).Error
+			_, err = txn.Exec("INSERT INTO order_effects (event_id) VALUES (?)", evt.EventID)
+			return err
 		})
 		var runtime *app.Runtime
 		var deliveries atomic.Int32
@@ -113,10 +114,10 @@ func TestInboxRestartAfterBusinessCommit(t *testing.T) {
 		}
 		part := res.Topics[topic][0]
 		var inbox, effects int64
-		if err = db.Model(&model.SysEventInbox{}).Count(&inbox).Error; err != nil {
+		if err = db.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox WHERE delete_time IS NULL").Scan(&inbox); err != nil {
 			t.Fatal(err)
 		}
-		if err = db.Table("order_effects").Where("event_id = ?", "order").Count(&effects).Error; err != nil {
+		if err = db.QueryRow("SELECT COUNT(*) FROM order_effects WHERE 1=1 AND event_id = ?", "order").Scan(&effects); err != nil {
 			t.Fatal(err)
 		}
 		t.Logf("round=%d offset=%d inbox=%d effects=%d calls=%d", round, part.CommittedOffset, inbox, effects, calls.Load())

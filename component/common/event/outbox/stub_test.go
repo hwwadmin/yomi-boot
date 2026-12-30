@@ -5,27 +5,23 @@ package outbox
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
-	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/worker"
-
-	"gorm.io/driver/mysql"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
-// newOutboxTestDB 启动临时 MySQL 并建发件箱相关表，返回 gorm 客户端与两个仓储
-func newOutboxTestDB(t *testing.T) (*gorm.DB, *repo.OutboxRepo, *repo.OutboxDlqRepo, func()) {
+// newOutboxTestDB 启动临时 MySQL 并建发件箱相关表，返回 SQL 连接池与两个仓储
+func newOutboxTestDB(t *testing.T) (*sql.DB, *repo.OutboxRepo, *repo.OutboxDlqRepo, func()) {
 	t.Helper()
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventOutbox{}, model.SysEventOutboxDlq{}))
-	return gormDB, repo.NewOutboxRepo(gormDB), repo.NewOutboxDlqRepo(gormDB), cleanup
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
+	return poolDB, repo.NewOutboxRepo(poolDB), repo.NewOutboxDlqRepo(poolDB), cleanup
 }
 
 // stubPublisher 记录 Send 调用的发布器桩，err 固定作为发布结果返回
@@ -118,7 +114,8 @@ func (s *syncWorker) Close() error { return nil }
 
 // Wait 空实现
 func (s *syncWorker) Drain(context.Context) error { return s.Close() }
-func (s *syncWorker) Wait()                       {}
+
+func (s *syncWorker) Wait() {}
 
 // submitted 返回已执行的任务数
 func (s *syncWorker) submitted() int {
@@ -166,7 +163,8 @@ func (g *gateWorker) Close() error { return nil }
 
 // Wait 空实现
 func (g *gateWorker) Drain(context.Context) error { return g.Close() }
-func (g *gateWorker) Wait()                       {}
+
+func (g *gateWorker) Wait() {}
 
 // rejectedCount 返回被拒绝的提交次数
 func (g *gateWorker) rejectedCount() int {
@@ -204,7 +202,8 @@ func (f *fullWorker) Close() error { return nil }
 
 // Wait 空实现
 func (f *fullWorker) Drain(context.Context) error { return f.Close() }
-func (f *fullWorker) Wait()                       {}
+
+func (f *fullWorker) Wait() {}
 
 // errWorker 始终返回普通错误的工作池桩（不可恢复类错误）
 type errWorker struct {
@@ -231,7 +230,8 @@ func (e *errWorker) Close() error { return nil }
 
 // Wait 空实现
 func (e *errWorker) Drain(context.Context) error { return e.Close() }
-func (e *errWorker) Wait()                       {}
+
+func (e *errWorker) Wait() {}
 
 // errIDGen 固定返回错误的雪花 ID 生成器桩
 type errIDGen struct {
@@ -241,17 +241,10 @@ type errIDGen struct {
 // NextID 返回预设错误
 func (g errIDGen) NextID() (int64, error) { return 0, g.err }
 
-// newDeadDB 构造一个必然连接失败的 gorm 客户端，用于触发数据库错误路径
-func newDeadDB(t *testing.T) *gorm.DB {
+// newDeadDB 构造一个必然连接失败的 SQL 连接池，用于触发数据库错误路径
+func newDeadDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := gorm.Open(mysql.New(mysql.Config{
-		DSN:                       "root@tcp(127.0.0.1:1)/dead",
-		SkipInitializeWithVersion: true,
-	}), &gorm.Config{
-		Logger:                 gormlogger.Default.LogMode(gormlogger.Silent),
-		DisableAutomaticPing:   true,
-		SkipDefaultTransaction: true,
-	})
+	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:1)/dead")
 	if err != nil {
 		t.Fatalf("构造失效数据库失败: %v", err)
 	}

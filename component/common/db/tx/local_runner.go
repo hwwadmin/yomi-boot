@@ -6,33 +6,32 @@ package tx
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
-
-	"gorm.io/gorm"
 )
 
 // DefaultAutonomousTimeout 是自治事务未指定超时（timeout <= 0）时使用的默认超时
 const DefaultAutonomousTimeout = 3 * time.Second
 
-// LocalRunner 表示绑定单一 GORM 数据源的本地事务执行器，实现 Runner 与 Executor
+// LocalRunner 表示绑定单一 SQL 数据源的本地事务执行器，实现 Runner 与 Executor
 type LocalRunner struct {
-	root *gorm.DB
+	root *sql.DB
 }
 
 var _ Executor = (*LocalRunner)(nil)
 
 // NewLocalRunner 创建本地事务执行器；root 必须是数据源根句柄
-func NewLocalRunner(root *gorm.DB) *LocalRunner {
+func NewLocalRunner(root *sql.DB) *LocalRunner {
 	if root == nil {
 		panic("tx: NewLocalRunner root 不能为 nil")
 	}
 	return &LocalRunner{root: root}
 }
 
-// UsesRoot 判断仓储能否通过同一个根句柄获取本地事务。Session 派生句柄不共享上下文键。
-func (r *LocalRunner) UsesRoot(root *gorm.DB) bool {
+// UsesRoot 判断仓储能否通过同一个根句柄获取本地事务。不同连接池不共享上下文键。
+func (r *LocalRunner) UsesRoot(root *sql.DB) bool {
 	return r != nil && root != nil && r.root == root
 }
 
@@ -47,9 +46,22 @@ func (r *LocalRunner) Run(ctx context.Context, fn func(ctx context.Context) erro
 		return fn(ctx)
 	}
 
-	return r.root.WithContext(ctx).Transaction(func(gtx *gorm.DB) error {
-		return fn(WithContext(ctx, r.root, gtx))
-	})
+	return r.run(ctx, fn)
+}
+
+func (r *LocalRunner) run(ctx context.Context, fn func(context.Context) error) error {
+	if r.root == nil {
+		return errors.New("LocalRunner 未绑定连接池")
+	}
+	active, err := r.root.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = active.Rollback() }()
+	if err := fn(WithContext(ctx, r.root, active)); err != nil {
+		return err
+	}
+	return active.Commit()
 }
 
 // InTx 报告 ctx 是否已绑定本数据源的事务（嵌套复用形态，提交点归最外层所有）
@@ -66,12 +78,6 @@ func (r *LocalRunner) RunAutonomous(ctx context.Context, timeout time.Duration, 
 	if fn == nil {
 		return nil
 	}
-	if r.root.Statement == nil {
-		return errors.New("自治事务不可用：LocalRunner 未绑定连接池")
-	}
-	if IsTransaction(r.root) {
-		return errors.New("自治事务须使用连接池，LocalRunner 不能由事务对象构造")
-	}
 	if timeout <= 0 {
 		timeout = DefaultAutonomousTimeout
 	}
@@ -79,7 +85,5 @@ func (r *LocalRunner) RunAutonomous(ctx context.Context, timeout time.Duration, 
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
-	return r.root.WithContext(actx).Transaction(func(gtx *gorm.DB) error {
-		return fn(WithContext(actx, r.root, gtx))
-	})
+	return r.run(actx, fn)
 }

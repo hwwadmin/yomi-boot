@@ -22,14 +22,14 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	yomiredis "github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
-	"github.com/google/uuid"
 )
 
 const (
@@ -162,11 +162,7 @@ func execute[T any](
 	if txRunner == nil {
 		return zero, errors.Sentinel(ErrGuardNotReady)
 	}
-	// 在缓存和 DB 回放前拒绝错误接线。Session 派生句柄即使共享连接池也使用不同的事务键。
-	// 事务对象不能充当根句柄，否则保存点成功会被当成真正提交并写入 Redis。
-	if tx.IsTransaction(g.repo.DB) {
-		return zero, errors.Sentinel(ErrTransactionMismatch)
-	}
+	// 在缓存和 DB 回放前拒绝绑定了不同连接池的本地事务执行器。
 	if local, ok := txRunner.(*tx.LocalRunner); ok && !local.UsesRoot(g.repo.DB) {
 		return zero, errors.Sentinel(ErrTransactionMismatch)
 	}
@@ -175,7 +171,7 @@ func execute[T any](
 	if !nested && txRunner.InTx(ctx) {
 		return zero, errors.Sentinel(ErrNestedTx)
 	}
-	// 同一池的 Session 可能绑定了外层事务，但 InTx 只认精确句柄。
+	// 自定义执行器的 InTx 可能遗漏上下文中已绑定的外层事务。
 	// 此时另开事务会使幂等结果早于业务提交。
 	if !nested && tx.HasPoolBinding(ctx, g.repo.DB) {
 		return zero, errors.Sentinel(ErrTransactionMismatch)
@@ -183,7 +179,7 @@ func execute[T any](
 	if nested && !txRunner.InTx(ctx) {
 		return zero, errors.Sentinel(ErrNotInTx)
 	}
-	if bound, ok := tx.FromContext(ctx, g.repo.DB); ok != nested || (ok && !tx.IsTransaction(bound)) {
+	if _, ok := tx.FromContext(ctx, g.repo.DB); ok != nested {
 		return zero, errors.Sentinel(ErrTransactionMismatch)
 	}
 	// biz_id、biz_sub_id 先做格式校验，再拼 Redis 键。含冒号的两段会合成同一条缓存。

@@ -2,13 +2,14 @@ package idempotency
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
-	"gorm.io/driver/mysql"
-	"gorm.io/gorm"
 )
 
 type conflictingID int64
@@ -18,17 +19,13 @@ func (id conflictingID) NextID() (int64, error) { return int64(id), nil }
 func TestGuardClientFoundRowsDoesNotClaimDuplicate(t *testing.T) {
 	env := newTestEnv(t)
 	defer env.cleanup()
-	cfg := env.db.Dialector.(*mysql.Dialector).DSNConfig.Clone()
-	cfg.ClientFoundRows = true
-	db, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{})
+	port, name, done := dbtest.StartInfo(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_biz.sql"))
+	defer done()
+	db, err := sql.Open("mysql", fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&clientFoundRows=true", dbtest.User, dbtest.Password, dbtest.Host, port, name))
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	repo := NewRepository(db)
 	row := SysBiz{ID: 993, BizID: "prior", BizSubID: "sub", OperationType: "op", Status: StatusProcessing}

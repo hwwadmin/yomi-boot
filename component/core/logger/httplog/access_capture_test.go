@@ -1,4 +1,4 @@
-package ginlog
+package httplog
 
 import (
 	"bytes"
@@ -12,14 +12,14 @@ import (
 	"testing"
 
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
-	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 type errReadCloser struct{}
 
 func (errReadCloser) Read([]byte) (int, error) { return 0, errors.New("read") }
-func (errReadCloser) Close() error             { return nil }
+
+func (errReadCloser) Close() error { return nil }
 
 type partialRequest struct {
 	closed bool
@@ -128,14 +128,14 @@ func TestAccessMiddleware_MultipartBodyOmitted(t *testing.T) {
 	defer func() { _ = closeFn() }()
 
 	buf, contentType := buildMultipartBody(t)
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
+
+	router := httptestutil.New()
 	router.Use(Middleware(logger.AccessConfig{RecordBody: true, MaxBodyBytes: 1024}))
-	router.POST("/upload", func(c *gin.Context) {
-		if note := c.Request.FormValue("note"); note != "hello" {
+	router.HandleFunc("POST /upload", func(w http.ResponseWriter, req *http.Request) {
+		if note := req.FormValue("note"); note != "hello" {
 			t.Errorf("普通字段应可正常解析: %q", note)
 		}
-		c.Status(http.StatusOK)
+		w.WriteHeader(http.StatusOK)
 	})
 
 	req := httptest.NewRequest(http.MethodPost, "/upload", buf)
@@ -158,7 +158,7 @@ func TestAccessBodyWriter_SecondWriteTruncates(t *testing.T) {
 	}
 }
 
-type failingResponseWriter struct{ gin.ResponseWriter }
+type failingResponseWriter struct{ http.ResponseWriter }
 
 func (w failingResponseWriter) Write(p []byte) (int, error) {
 	n, _ := w.ResponseWriter.Write(p[:2])
@@ -171,13 +171,13 @@ func (w failingResponseWriter) WriteString(s string) (int, error) {
 
 func TestAccessCaptureDiscardsPartialResponse(t *testing.T) {
 	for _, asString := range []bool{false, true} {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		w := newAccessBodyWriter(c.Writer, 128, true)
+		rec := httptest.NewRecorder()
+		w := newAccessBodyWriter(rec, 128, true)
 		if _, err := w.Write([]byte(`{"code":"OK"}`)); err != nil {
 			t.Fatal(err)
 		}
 		// 已写完一个合法 JSON 后再发生短写，也不能将先前的前缀当作完整正文。
-		w.ResponseWriter = failingResponseWriter{c.Writer}
+		w.ResponseWriter = failingResponseWriter{rec}
 		var err error
 		if asString {
 			_, err = w.WriteString("tail")
@@ -230,9 +230,9 @@ func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
 	}
 
 	recorder := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(recorder)
-	engine.GET("/body", func(c *gin.Context) {
-		writer := newAccessBodyWriter(c.Writer, 4, true)
+	engine := httptestutil.New()
+	engine.HandleFunc("GET /body", func(w http.ResponseWriter, req *http.Request) {
+		writer := newAccessBodyWriter(w, 4, true)
 		if _, err := writer.WriteString("hello"); err != nil {
 			t.Fatal(err)
 		}
@@ -255,23 +255,22 @@ func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
 		t.Fatal("错误状态和零采样率应保留日志")
 	}
 
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
+	router := httptestutil.New()
 	disabledAccess := false
 	router.Use(Middleware(logger.AccessConfig{Enabled: &disabledAccess}))
-	router.GET("/off", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.HandleFunc("GET /off", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/off", nil))
 
-	sampled := gin.New()
+	sampled := httptestutil.New()
 	sampled.Use(Middleware(logger.AccessConfig{
 		RecordBody:   false,
 		SkipPaths:    []string{"/skip"},
 		MaxBodyBytes: 32,
 	}))
-	sampled.GET("/skip", func(c *gin.Context) { c.Status(http.StatusOK) })
-	sampled.GET("/live", func(c *gin.Context) {
-		c.Writer.Header().Set("Content-Type", "text/plain")
-		c.String(http.StatusOK, "ok")
+	sampled.HandleFunc("GET /skip", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusOK) })
+	sampled.HandleFunc("GET /live", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
 	})
 	skipReq := httptest.NewRequest(http.MethodGet, "/skip", nil)
 	sampled.ServeHTTP(httptest.NewRecorder(), skipReq)

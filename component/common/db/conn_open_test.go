@@ -10,14 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-
-	"github.com/go-sql-driver/mysql"
-	"github.com/jackc/pgx/v5/pgconn"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
 // mockMySQLConfig 构造指向 Testcontainers MySQL 的数据源配置
@@ -67,26 +65,26 @@ func mockPostgresConfig(port int, dbName string, mutate func(*Config)) Config {
 
 // TestOpen_MySQLMock 验证真实建连、读写与关闭契约
 func TestOpen_MySQLMock(t *testing.T) {
-	port, dbName, shutdown := dbtest.StartInfo(t, dbtest.WithTables(idleTestModel{}))
+	port, dbName, shutdown := dbtest.StartInfo(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer shutdown()
 
 	conn, err := Open(context.Background(), mockMySQLConfig(port, dbName, nil))
 	if err != nil {
 		t.Fatalf("打开数据源失败: %v", err)
 	}
-	if conn.GORM() == nil {
-		t.Fatal("打开后 GORM 句柄不应为 nil")
+	if conn.DB() == nil {
+		t.Fatal("打开后 SQL 句柄不应为 nil")
 	}
 	if got := conn.Type(); got != enums.MySQL {
 		t.Fatalf("Type 期望 mysql，实际 %s", got)
 	}
 
 	row := idleTestModel{ID: 1, Name: "a"}
-	if err := conn.GORM().Create(&row).Error; err != nil {
+	if _, err := conn.DB().Exec("INSERT INTO idle_test_model VALUES(?,?)", row.ID, row.Name); err != nil {
 		t.Fatalf("写入数据失败: %v", err)
 	}
 	var got idleTestModel
-	if err := conn.GORM().First(&got, 1).Error; err != nil {
+	if err := conn.DB().QueryRow("SELECT id,name FROM idle_test_model WHERE id=1").Scan(&got.ID, &got.Name); err != nil {
 		t.Fatalf("查询数据失败: %v", err)
 	}
 	if got.Name != "a" {
@@ -96,8 +94,8 @@ func TestOpen_MySQLMock(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("关闭数据源失败: %v", err)
 	}
-	if conn.GORM() != nil {
-		t.Fatal("关闭后 GORM 句柄应返回 nil")
+	if conn.DB() != nil {
+		t.Fatal("关闭后 SQL 句柄应返回 nil")
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatalf("重复关闭应幂等: %v", err)
@@ -113,15 +111,15 @@ func TestOpen_PostgresMock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("打开数据源失败: %v", err)
 	}
-	if conn.GORM() == nil {
-		t.Fatal("打开后 GORM 句柄不应为 nil")
+	if conn.DB() == nil {
+		t.Fatal("打开后 SQL 句柄不应为 nil")
 	}
 	if got := conn.Type(); got != enums.Postgres {
 		t.Fatalf("Type 期望 postgres，实际 %s", got)
 	}
 
 	var one int
-	if err := conn.GORM().Raw("SELECT 1").Scan(&one).Error; err != nil {
+	if err := conn.DB().QueryRow("SELECT 1").Scan(&one); err != nil {
 		t.Fatalf("SELECT 1 失败: %v", err)
 	}
 	if one != 1 {
@@ -131,14 +129,14 @@ func TestOpen_PostgresMock(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("关闭数据源失败: %v", err)
 	}
-	if conn.GORM() != nil {
-		t.Fatal("关闭后 GORM 句柄应返回 nil")
+	if conn.DB() != nil {
+		t.Fatal("关闭后 SQL 句柄应返回 nil")
 	}
 }
 
 // TestOpen_WithIdleKeeper 验证预热与最小空闲保活随连接启动、随关闭停止
 func TestOpen_WithIdleKeeper(t *testing.T) {
-	port, dbName, shutdown := dbtest.StartInfo(t, dbtest.WithTables(idleTestModel{}))
+	port, dbName, shutdown := dbtest.StartInfo(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer shutdown()
 
 	conn, err := Open(context.Background(), mockMySQLConfig(port, dbName, func(c *Config) {
@@ -147,8 +145,8 @@ func TestOpen_WithIdleKeeper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("打开数据源失败: %v", err)
 	}
-	if conn.GORM() == nil {
-		t.Fatal("打开后 GORM 句柄不应为 nil")
+	if conn.DB() == nil {
+		t.Fatal("打开后 SQL 句柄不应为 nil")
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatalf("关闭数据源失败: %v", err)
@@ -166,11 +164,11 @@ func TestOpen_UnsupportedType(t *testing.T) {
 
 // TestMustOpen_MySQLMock 验证 Fail Fast 初始化成功路径
 func TestMustOpen_MySQLMock(t *testing.T) {
-	port, dbName, shutdown := dbtest.StartInfo(t, dbtest.WithTables(idleTestModel{}))
+	port, dbName, shutdown := dbtest.StartInfo(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer shutdown()
 
 	conn := MustOpen(context.Background(), mockMySQLConfig(port, dbName, nil))
-	if conn == nil || conn.GORM() == nil {
+	if conn == nil || conn.DB() == nil {
 		t.Fatal("MustOpen 应返回可用数据源")
 	}
 	if err := conn.Close(); err != nil {
@@ -232,7 +230,6 @@ func TestIsDuplicateKey(t *testing.T) {
 		err    error
 		want   bool
 	}{
-		{name: "gorm 统一错误", dbType: enums.MySQL, err: gorm.ErrDuplicatedKey, want: true},
 		{name: "mysql 1062", dbType: enums.MySQL, err: &mysql.MySQLError{Number: 1062}, want: true},
 		{name: "mysql 其他错误", dbType: enums.MySQL, err: &mysql.MySQLError{Number: 1045}, want: false},
 		{name: "postgres 23505", dbType: enums.Postgres, err: &pgconn.PgError{Code: "23505"}, want: true},
@@ -249,32 +246,9 @@ func TestIsDuplicateKey(t *testing.T) {
 	}
 }
 
-// TestGormLog_InfoWarnError 验证日志级别门控与输出不 panic
-func TestGormLog_InfoWarnError(t *testing.T) {
-	ctx := context.Background()
-	l := newGormLogger(Config{})
-
-	// 默认 Warn 级别：Info 被门控跳过，Warn/Error 输出
-	l.Info(ctx, "info %s", "x")
-	l.Warn(ctx, "warn %s", "x")
-	l.Error(ctx, "error %s", "x")
-
-	// 提升到 Info 后 Info 输出
-	info := l.LogMode(gormlogger.Info)
-	info.Info(ctx, "info %s", "x")
-	info.Warn(ctx, "warn %s", "x")
-	info.Error(ctx, "error %s", "x")
-
-	// Silent 级别全部跳过
-	silent := l.LogMode(gormlogger.Silent)
-	silent.Info(ctx, "info %s", "x")
-	silent.Warn(ctx, "warn %s", "x")
-	silent.Error(ctx, "error %s", "x")
-}
-
-// TestIdleKeeperLoop 维持最小空闲连接并在停止后退出
+// TestSQLLog_InfoWarnError 验证日志级别门控与输出不 panic
 func TestIdleKeeperLoop(t *testing.T) {
-	sqlDB, _, cleanup := dbtest.NewSQL(t, dbtest.WithTables(idleTestModel{}))
+	sqlDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 	sqlDB.SetMaxOpenConns(5)
 	sqlDB.SetMaxIdleConns(3)
@@ -300,7 +274,7 @@ func TestIdleKeeperLoop(t *testing.T) {
 
 // TestIdleKeeperLoopOnClosedDB 验证关闭数据源后巡检失败只记日志不 panic
 func TestIdleKeeperLoopOnClosedDB(t *testing.T) {
-	sqlDB, _, cleanup := dbtest.NewSQL(t, dbtest.WithTables(idleTestModel{}))
+	sqlDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE idle_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	k := startIdleKeeper(t.Context(), sqlDB, 2, 3, 10*time.Millisecond)
 	cleanup()
 	// 关闭后巡检失败应只记日志，Stop 正常返回

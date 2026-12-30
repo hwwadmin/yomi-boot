@@ -1,7 +1,7 @@
 // HTTP 访问记录脱敏链路的单元测试：经注入的统一脱敏服务按 masking 规则处理
 //
 // @author zwei
-package ginrecord
+package recordhttp
 
 import (
 	"net/http"
@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 )
 
 // TestCollectRequestHeadersWithMasking 验证请求头收集按注入服务脱敏
@@ -68,8 +68,8 @@ func TestMiddlewareStrategyEndToEnd(t *testing.T) {
 	rec := &recorderService{}
 	cfg := httprecord.Config{MiddlewareEnabled: true, RecordRequestBody: true, RecordResponseBody: true, MaskSensitive: true}
 	engine := newTestEngine(t, cfg, rec, mask)
-	engine.POST("/biz", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"phone": "13812345678"})
+	engine.HandleFunc("POST /biz", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusOK, map[string]any{"phone": "13812345678"})
 	})
 
 	req := authenticatedRequest(http.MethodPost, "/biz?contact_phone=13987654321", `{"password":"p@ss","phone":"13812345678"}`)
@@ -118,8 +118,8 @@ func TestMiddlewareTruncatedBodyWithRules(t *testing.T) {
 		MaxResponseBodySize: &tiny,
 	}
 	engine := newTestEngine(t, cfg, rec, mask)
-	engine.POST("/biz", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"phone": "13812345678", "pad": strings.Repeat("x", 64)})
+	engine.HandleFunc("POST /biz", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusOK, map[string]any{"phone": "13812345678", "pad": strings.Repeat("x", 64)})
 	})
 
 	body := `{"password":"p@ss-raw","phone":"13812345678","pad":"` + strings.Repeat("x", 64) + `"}`

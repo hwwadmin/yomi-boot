@@ -199,7 +199,7 @@ func (s *Service) MaskHeaderMap(headers map[string]string) map[string]string {
 	return out
 }
 
-// MaskKV 对成对 key-value 脱敏（zap 风格日志字段）；奇数个视为调用方笔误，
+// MaskKV 对成对 key-value 脱敏（结构化日志字段）；奇数个视为调用方笔误，
 // 仍处理前面的完整对，仅末尾落单的 key 原样保留。
 // 未命中键的值若为 header map / map / JSON 字符串会递归处理。
 func (s *Service) MaskKV(keysAndValues ...any) []any {

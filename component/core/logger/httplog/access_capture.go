@@ -1,4 +1,4 @@
-package ginlog
+package httplog
 
 import (
 	"bytes"
@@ -7,12 +7,9 @@ import (
 	"strings"
 
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/utf8util"
-
-	"github.com/gin-gonic/gin"
 )
 
 // body_omitted_reason / 截断占位（脱敏由注入的 masking 服务负责）
@@ -146,9 +143,9 @@ func collectHeaders(h http.Header, cfg logger.AccessConfig, mask *masking.Servic
 	return out
 }
 
-// accessBodyWriter 包装 gin.ResponseWriter，在写回客户端的同时采集响应体
+// accessBodyWriter 包装 http.ResponseWriter，在写回客户端的同时采集响应体
 type accessBodyWriter struct {
-	gin.ResponseWriter
+	*httputil.Writer
 	body        bytes.Buffer
 	writeFailed bool
 	maxSize     int
@@ -157,13 +154,13 @@ type accessBodyWriter struct {
 }
 
 // newAccessBodyWriter 创建响应体采集包装器；enabled=false 时不采集正文
-func newAccessBodyWriter(w gin.ResponseWriter, maxSize int, enabled bool) *accessBodyWriter {
-	return &accessBodyWriter{ResponseWriter: w, maxSize: maxSize, enabled: enabled}
+func newAccessBodyWriter(w http.ResponseWriter, maxSize int, enabled bool) *accessBodyWriter {
+	return &accessBodyWriter{Writer: &httputil.Writer{ResponseWriter: w}, maxSize: maxSize, enabled: enabled}
 }
 
 // Write 写入响应并同步采集
 func (w *accessBodyWriter) Write(b []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(b)
+	n, err := w.Writer.Write(b)
 	if err != nil || n != len(b) {
 		w.writeFailed = true
 	} else if !w.writeFailed {
@@ -174,13 +171,7 @@ func (w *accessBodyWriter) Write(b []byte) (int, error) {
 
 // WriteString 写入响应字符串并同步采集
 func (w *accessBodyWriter) WriteString(s string) (int, error) {
-	n, err := w.ResponseWriter.WriteString(s)
-	if err != nil || n != len(s) {
-		w.writeFailed = true
-	} else if !w.writeFailed {
-		w.capture([]byte(s))
-	}
-	return n, err
+	return w.Write([]byte(s))
 }
 
 // capture 按 maxSize 限制追加响应体片段

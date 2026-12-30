@@ -1,17 +1,17 @@
-package ginrecord
+package recordhttp
 
 import (
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"unicode/utf8"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord/internal/recordwire"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
-	"github.com/hwwadmin/yomi-boot/component/core/logger/ginlog"
+	"github.com/hwwadmin/yomi-boot/component/core/logger/httplog"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/utf8util"
 )
 
@@ -30,15 +30,15 @@ func TestShortWriteDoesNotRecordBusinessSuccess(t *testing.T) {
 	for _, asString := range []bool{false, true} {
 		svc := &recorderService{}
 		g := newTestEngine(t, httprecord.Config{MiddlewareEnabled: true, RecordResponseBody: true}, svc, newTestMaskService(t))
-		g.Use(ginlog.Middleware(logger.AccessConfig{RecordBody: true}))
-		g.GET("/", func(c *gin.Context) {
+		g.Use(httplog.Middleware(logger.AccessConfig{RecordBody: true}))
+		g.HandleFunc("GET /", func(w http.ResponseWriter, req *http.Request) {
 			const body = `{"code":"OK","msg":"success"}`
 			var n int
 			var err error
 			if asString {
-				n, err = c.Writer.WriteString(body)
+				n, err = io.WriteString(w, body)
 			} else {
-				n, err = c.Writer.Write([]byte(body))
+				n, err = w.Write([]byte(body))
 			}
 			if n != 5 || !errors.Is(err, io.ErrShortWrite) {
 				t.Errorf("底层写入结果被改变: n=%d err=%v", n, err)
@@ -57,10 +57,9 @@ func TestShortWriteDoesNotRecordBusinessSuccess(t *testing.T) {
 }
 
 func newTestBodyWriter(maxSize int) *bodyRecordWriter {
-	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	return newBodyRecordWriter(c.Writer, maxSize)
+
+	return newBodyRecordWriter(rec, maxSize)
 }
 
 func TestBodyRecordWriter_UTF8Boundary(t *testing.T) {
@@ -117,10 +116,9 @@ func TestBodyRecordWriter_Unlimited(t *testing.T) {
 }
 
 func TestBodyRecordWriter_ClientStillReceivesFullBody(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	w := newBodyRecordWriter(c.Writer, 3)
+
+	w := newBodyRecordWriter(rec, 3)
 	payload := []byte("你好")
 	n, err := w.Write(payload)
 	if err != nil {

@@ -34,7 +34,7 @@ func TestExecuteCaseSensitiveKeys(t *testing.T) {
 func TestLegacyCollationCannotReplayWrongResult(t *testing.T) {
 	env := newTestEnv(t)
 	defer env.cleanup()
-	if err := env.db.Exec("ALTER TABLE t_sys_biz CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error; err != nil {
+	if _, err := env.db.Exec("ALTER TABLE t_sys_biz CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()

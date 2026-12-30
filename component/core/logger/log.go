@@ -2,131 +2,97 @@ package logger
 
 import (
 	"context"
-
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
+	"log/slog"
+	"runtime"
+	"time"
 )
 
 // Debug 输出 Debug 级别日志。有链路时写入 traceparent。
 func Debug(ctx context.Context, msg string, keysAndValues ...any) {
-	write(ctx, zapcore.DebugLevel, msg, keysAndValues...)
+	write(ctx, LevelDebug, msg, keysAndValues...)
 }
 
 // DebugWithoutCtx 输出 Debug 级别日志（无请求上下文，仅用于启动等场景）
 func DebugWithoutCtx(msg string, keysAndValues ...any) {
-	write(context.Background(), zapcore.DebugLevel, msg, keysAndValues...)
+	write(context.Background(), LevelDebug, msg, keysAndValues...)
 }
 
 // Info 输出 Info 级别日志。有链路时写入 traceparent。
 func Info(ctx context.Context, msg string, keysAndValues ...any) {
-	write(ctx, zapcore.InfoLevel, msg, keysAndValues...)
+	write(ctx, LevelInfo, msg, keysAndValues...)
 }
 
 // InfoWithoutCtx 输出 Info 级别日志（无请求上下文，仅用于启动等场景）
 func InfoWithoutCtx(msg string, keysAndValues ...any) {
-	write(context.Background(), zapcore.InfoLevel, msg, keysAndValues...)
+	write(context.Background(), LevelInfo, msg, keysAndValues...)
 }
 
 // Warn 输出 Warn 级别日志。有链路时写入 traceparent。
 func Warn(ctx context.Context, msg string, keysAndValues ...any) {
-	write(ctx, zapcore.WarnLevel, msg, keysAndValues...)
+	write(ctx, LevelWarn, msg, keysAndValues...)
 }
 
 // WarnWithoutCtx 输出 Warn 级别日志（无请求上下文，仅用于启动等场景）
 func WarnWithoutCtx(msg string, keysAndValues ...any) {
-	write(context.Background(), zapcore.WarnLevel, msg, keysAndValues...)
+	write(context.Background(), LevelWarn, msg, keysAndValues...)
 }
 
 // Error 输出 Error 级别日志。有链路时写入 traceparent。
 func Error(ctx context.Context, msg string, keysAndValues ...any) {
-	write(ctx, zapcore.ErrorLevel, msg, keysAndValues...)
+	write(ctx, LevelError, msg, keysAndValues...)
 }
 
 // ErrorWithoutCtx 输出 Error 级别日志（无请求上下文，仅用于启动等场景）
 func ErrorWithoutCtx(msg string, keysAndValues ...any) {
-	write(context.Background(), zapcore.ErrorLevel, msg, keysAndValues...)
+	write(context.Background(), LevelError, msg, keysAndValues...)
 }
 
 // Access 写入 access 文件日志（不进入 info/error/debug 文件）
 func Access(ctx context.Context, msg string, keysAndValues ...any) {
-	keysAndValues = fieldsWithTrace(ctx, Masking(ctx).MaskKV(keysAndValues...))
-	if dispatch(ctx, LevelAccess, msg, keysAndValues) {
-		return
-	}
-	fields := kvToFields(keysAndValues...)
-	accessLogger(ctx).Info(msg, fields...)
+	write(ctx, LevelAccess, msg, keysAndValues...)
 }
 
-// write 写入指定级别日志。上下文有链路时写入那条 traceparent；没有时保留调用方传入的非空 traceparent。
-func write(ctx context.Context, level zapcore.Level, msg string, keysAndValues ...any) {
-	keysAndValues = fieldsWithTrace(ctx, Masking(ctx).MaskKV(keysAndValues...))
-	if dispatch(ctx, Level(level.String()), msg, keysAndValues) {
+func write(ctx context.Context, level Level, msg string, kv ...any) {
+	kv = fieldsWithTrace(ctx, Masking(ctx).MaskKV(kv...))
+	if dispatch(ctx, level, msg, kv) {
 		return
 	}
-	fields := kvToFields(keysAndValues...)
-
+	severity := slog.LevelInfo
 	switch level {
-	case zapcore.DebugLevel:
-		debugLogger(ctx).Debug(msg, fields...)
-	case zapcore.InfoLevel:
-		infoLogger(ctx).Info(msg, fields...)
-	case zapcore.WarnLevel:
-		infoLogger(ctx).Warn(msg, fields...)
-	case zapcore.ErrorLevel:
-		errorLogger(ctx).Error(msg, fields...)
-	default:
-		infoLogger(ctx).Warn(msg, append(fields, zap.String("unexpected_level", level.String()))...)
+	case LevelDebug:
+		severity = slog.LevelDebug
+	case LevelWarn:
+		severity = slog.LevelWarn
+	case LevelError:
+		severity = slog.LevelError
 	}
-}
-
-// accessLogger 返回 access 文件 logger，未初始化时回退开发模式 logger
-func accessLogger(ctx context.Context) *zap.Logger {
-	if hub := fromContext(ctx); hub != nil && hub.access != nil {
-		return hub.access
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return fallbackLogger()
-}
-
-// infoLogger 返回 info 文件 logger（含控制台 Tee）
-func infoLogger(ctx context.Context) *zap.Logger {
-	if hub := fromContext(ctx); hub != nil && hub.info != nil {
-		return hub.info
+	h := fromContext(ctx)
+	if h == nil {
+		slog.Default().Log(ctx, severity, msg, kv...)
+		return
 	}
-	return fallbackLogger()
-}
-
-// errorLogger 返回 error 文件 logger（含控制台 Tee）
-func errorLogger(ctx context.Context) *zap.Logger {
-	if hub := fromContext(ctx); hub != nil && hub.errorL != nil {
-		return hub.errorL
+	file, console := h.files[level], h.console
+	if level == LevelAccess && !h.cfg.Access.ToConsole {
+		console = nil
 	}
-	return fallbackLogger()
-}
-
-// debugLogger 返回 debug logger（文件或仅控制台）
-func debugLogger(ctx context.Context) *zap.Logger {
-	if hub := fromContext(ctx); hub != nil && hub.debug != nil {
-		return hub.debug
+	enabled := func(out slog.Handler) bool { return out != nil && out.Enabled(ctx, severity) }
+	if !enabled(file) && !enabled(console) {
+		return
 	}
-	return fallbackLogger()
-}
-
-// fallbackLogger 未 Init 时的开发模式兜底
-func fallbackLogger() *zap.Logger {
-	fallback, _ := zap.NewDevelopment()
-	return fallback
-}
-
-// kvToFields 将 fieldsWithTrace 已规范化的键值对转为 zap.Field。
-func kvToFields(keysAndValues ...any) []zap.Field {
-	if len(keysAndValues) == 0 {
-		return nil
+	var pc [1]uintptr
+	runtime.Callers(3, pc[:])
+	record := slog.NewRecord(time.Now().In(h.location), severity, msg, pc[0])
+	// 始终成对添加字段，避免业务值中的 slog.Attr 改变键值结构。
+	for i := 0; i < len(kv); i += 2 {
+		record.AddAttrs(slog.Any(kv[i].(string), kv[i+1]))
 	}
-
-	fields := make([]zap.Field, 0, len(keysAndValues)/2)
-	for i := 0; i < len(keysAndValues); i += 2 {
-		key := keysAndValues[i].(string)
-		fields = append(fields, zap.Any(key, keysAndValues[i+1]))
+	if enabled(file) {
+		_ = file.Handle(ctx, record)
 	}
-	return fields
+	if enabled(console) {
+		_ = console.Handle(ctx, record)
+	}
 }

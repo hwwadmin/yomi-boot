@@ -5,25 +5,23 @@ package model
 
 import (
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // SysEventOutboxDlq 映射 t_sys_event_outbox_dlq 发件箱死信表
 type SysEventOutboxDlq struct {
-	ID             int64          `gorm:"column:id;primaryKey" json:"id,string"` // ID 是主键
-	ServiceName    string         `gorm:"column:service_name;size:100;not null"`
-	EventOutboxID  int64          `gorm:"column:event_outbox_id;not null"`
-	ErrorMsg       string         `gorm:"column:error_msg;type:text"`
-	RetryCount     int            `gorm:"column:retry_count;not null;default:0"`
-	RetryLastTime  *time.Time     `gorm:"column:retry_last_time"`
-	RetryAfterTime *time.Time     `gorm:"column:retry_after_time"`
-	CreateTime     time.Time      `gorm:"column:create_time;autoCreateTime" json:"createTime"`  // CreateTime 是创建时间
-	CreateBy       *int64         `gorm:"column:create_by" json:"createBy,omitempty"`           // CreateBy 是创建人
-	UpdateTime     time.Time      `gorm:"column:update_time;autoUpdateTime" json:"updateTime"`  // UpdateTime 是更新时间
-	UpdateBy       *int64         `gorm:"column:update_by" json:"updateBy,omitempty"`           // UpdateBy 是更新人
-	DeleteTime     gorm.DeletedAt `gorm:"column:delete_time;index" json:"deleteTime,omitempty"` // DeleteTime 是软删除时间
-	DeleteBy       *int64         `gorm:"column:delete_by" json:"deleteBy,omitempty"`           // DeleteBy 是删除人
+	ID             int64      `db:"id" json:"id,string"` // ID 是主键
+	ServiceName    string     `db:"service_name"`
+	EventOutboxID  int64      `db:"event_outbox_id"`
+	ErrorMsg       string     `db:"error_msg"`
+	RetryCount     int        `db:"retry_count"`
+	RetryLastTime  *time.Time `db:"retry_last_time"`
+	RetryAfterTime *time.Time `db:"retry_after_time"`
+	CreateTime     time.Time  `db:"create_time" json:"createTime"`           // CreateTime 是创建时间
+	CreateBy       *int64     `db:"create_by" json:"createBy,omitempty"`     // CreateBy 是创建人
+	UpdateTime     time.Time  `db:"update_time" json:"updateTime"`           // UpdateTime 是更新时间
+	UpdateBy       *int64     `db:"update_by" json:"updateBy,omitempty"`     // UpdateBy 是更新人
+	DeleteTime     *time.Time `db:"delete_time" json:"deleteTime,omitempty"` // DeleteTime 是软删除时间
+	DeleteBy       *int64     `db:"delete_by" json:"deleteBy,omitempty"`     // DeleteBy 是删除人
 }
 
 // TableName 返回发件箱死信表名

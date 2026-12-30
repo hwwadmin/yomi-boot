@@ -7,7 +7,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/banner"
 	"github.com/hwwadmin/yomi-boot/boot/server"
@@ -54,10 +53,6 @@ func Serve(b *app.Builder) error {
 	r, err := b.Build(ctx)
 	if err != nil {
 		return err
-	}
-	// Gin 模式是进程级设置，只在进程入口关闭默认的调试输出。
-	if os.Getenv(gin.EnvGinMode) == "" && gin.Mode() == gin.DebugMode {
-		gin.SetMode(gin.ReleaseMode)
 	}
 	banner.Banner()
 	return r.Run(ctx)

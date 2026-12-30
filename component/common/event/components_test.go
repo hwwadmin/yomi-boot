@@ -5,6 +5,7 @@ package event
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -25,11 +26,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-
-	"gorm.io/driver/mysql"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
-	"gorm.io/gorm/schema"
 )
 
 // stubDistLockFactory 永不实际取锁的分布式锁工厂桩（仅用于启动前置校验路径）
@@ -54,17 +50,10 @@ func (passthroughExecutor) RunAutonomous(_ context.Context, _ time.Duration, fn 
 	return fn(context.Background())
 }
 
-// newDeadDB 构造一个必然连接失败的 gorm 客户端，用于触发数据库错误路径
-func newDeadDB(t *testing.T) *gorm.DB {
+// newDeadDB 构造一个必然连接失败的 SQL 连接池，用于触发数据库错误路径
+func newDeadDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := gorm.Open(mysql.New(mysql.Config{
-		DSN:                       "root@tcp(127.0.0.1:1)/dead",
-		SkipInitializeWithVersion: true,
-	}), &gorm.Config{
-		Logger:                 gormlogger.Default.LogMode(gormlogger.Silent),
-		DisableAutomaticPing:   true,
-		SkipDefaultTransaction: true,
-	})
+	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:1)/dead")
 	if err != nil {
 		t.Fatalf("构造失效数据库失败: %v", err)
 	}
@@ -131,8 +120,8 @@ func TestEventRejectsKafkaWithoutBrokerAcknowledgements(t *testing.T) {
 
 // TestNewComponentsValidation 覆盖装配阶段的依赖校验分支
 func TestNewComponentsValidation(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(modelSysEventTables()...),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -144,7 +133,7 @@ func TestNewComponentsValidation(t *testing.T) {
 
 	buildDeps := func(mutate func(*Deps)) Deps {
 		deps := Deps{
-			DB:              gormDB,
+			DB:              poolDB,
 			TxExecutor:      executor,
 			Transport:       pub,
 			DistLockFactory: factory,
@@ -220,12 +209,12 @@ func TestNewComponentsValidation(t *testing.T) {
 
 // TestNewComponentsAndClose 验证按开关装配出全部子组件并可安全关闭
 func TestNewComponentsAndClose(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	c, err := NewComponents(
 		Deps{
-			DB:              gormDB,
+			DB:              poolDB,
 			TxExecutor:      passthroughExecutor{},
 			Transport:       &stubPublisher{},
 			DistLockFactory: newTestLockFactory(t),
@@ -271,12 +260,12 @@ func TestNewComponentsAndClose(t *testing.T) {
 
 // TestComponentsResetDlqRequiresOutbox 验证发布侧未启用时无 DLQ 能力
 func TestComponentsResetDlqRequiresOutbox(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	c, err := NewComponents(
 		Deps{
-			DB:              gormDB,
+			DB:              poolDB,
 			TxExecutor:      passthroughExecutor{},
 			Transport:       &stubPublisher{},
 			DistLockFactory: newTestLockFactory(t),
@@ -297,12 +286,12 @@ func TestComponentsResetDlqRequiresOutbox(t *testing.T) {
 
 // TestComponentsStartRequiresFactory 验证后台任务启动前校验分布式锁工厂
 func TestComponentsStartRequiresFactory(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	c, err := NewComponents(
 		Deps{
-			DB:          gormDB,
+			DB:          poolDB,
 			TxExecutor:  passthroughExecutor{},
 			Transport:   &stubPublisher{},
 			IDGenerator: snowflaketest.NewTestGenerator(),
@@ -324,12 +313,12 @@ func TestComponentsStartRequiresFactory(t *testing.T) {
 
 // TestNewAndStartFailureClosesComponents 验证启动失败时释放已创建资源
 func TestNewAndStartFailureClosesComponents(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	c, err := NewAndStart(
 		Deps{
-			DB:          gormDB,
+			DB:          poolDB,
 			TxExecutor:  passthroughExecutor{},
 			Transport:   &stubPublisher{},
 			IDGenerator: snowflaketest.NewTestGenerator(),
@@ -350,13 +339,13 @@ func TestNewAndStartFailureClosesComponents(t *testing.T) {
 // TestNewAndStartSuccessRunsOutboxPipeline 验证创建并启动成功时返回运行中的组件：
 // 发布一条事件后，后台抓取-发送流水线应把它推送到 Kafka 并回写发送成功
 func TestNewAndStartSuccessRunsOutboxPipeline(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	pub := &stubPublisher{}
 	c, err := NewAndStart(
 		Deps{
-			DB:              gormDB,
+			DB:              poolDB,
 			TxExecutor:      passthroughExecutor{},
 			Transport:       pub,
 			DistLockFactory: newTestLockFactory(t),
@@ -391,7 +380,7 @@ func TestNewAndStartSuccessRunsOutboxPipeline(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, "event_id = ?", "evt-start-ok").Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND event_id = ?", "evt-start-ok"); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status == model.OutboxStatusSentSuccess {
@@ -413,7 +402,7 @@ func TestNewAndStartSuccessRunsOutboxPipeline(t *testing.T) {
 
 // TestComponentsStartAndClose 验证后台任务可正常启动并关闭
 func TestComponentsStartAfterCanceledContext(t *testing.T) {
-	db, done := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	db, done := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer done()
 	c, err := NewComponents(Deps{
 		DB: db, TxExecutor: tx.NewLocalRunner(db), Transport: &stubPublisher{},
@@ -446,7 +435,7 @@ func TestComponentsStartAfterCanceledContext(t *testing.T) {
 	}
 	for {
 		var row model.SysEventOutbox
-		if err := db.WithContext(ctx).First(&row, "event_id = ?", "after-retry").Error; err != nil {
+		if err := dbtest.Read(db, &row, "delete_time IS NULL AND event_id = ?", "after-retry"); err != nil {
 			t.Fatal(err)
 		}
 		if row.Status == model.OutboxStatusSentSuccess {
@@ -463,12 +452,12 @@ func TestComponentsStartAfterCanceledContext(t *testing.T) {
 }
 
 func TestComponentsStartAndClose(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(modelSysEventTables()...))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	c, err := NewComponents(
 		Deps{
-			DB:              gormDB,
+			DB:              poolDB,
 			TxExecutor:      passthroughExecutor{},
 			Transport:       &stubPublisher{},
 			DistLockFactory: newTestLockFactory(t),
@@ -507,18 +496,11 @@ func TestMustNewAndStartPanicsOnFailure(t *testing.T) {
 }
 
 // modelSysEventTables 返回事件组件所需的全部数据表模型
-func modelSysEventTables() []schema.Tabler {
-	return []schema.Tabler{
-		model.SysEventOutbox{},
-		model.SysEventOutboxDlq{},
-		model.SysEventInbox{},
-		model.SysEventInboxDlq{},
-	}
-}
 
 type edgePublisher struct{}
 
-func (edgePublisher) WaitsForAck() bool                      { return false }
+func (edgePublisher) WaitsForAck() bool { return false }
+
 func (edgePublisher) Send(context.Context, wire.Event) error { return errors.New("publish") }
 
 func TestScheduler_StartGuards(t *testing.T) {

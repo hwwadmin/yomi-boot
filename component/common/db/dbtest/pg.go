@@ -17,10 +17,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
-
-	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 const (
@@ -51,7 +50,7 @@ var (
 // PostgresStartInfo 启动测试 Postgres 并返回监听端口、数据库名与清理函数，
 // 供需要自行建立连接的使用方（如 db.Open 的 Postgres 集成测试）使用。
 // 连接地址为 Host，账号为 PostgresUser / PostgresPassword。
-// 仅支持 WithDBName 指定库名；建表与数据初始化仍走 MySQL 入口（dbtest.New/NewSQL）。
+// 仅支持 WithDBName 指定库名；建表与数据初始化仍走 MySQL 入口（dbtest.New）。
 func PostgresStartInfo(t testing.TB, opts ...Option) (port int, dbName string, shutdown func()) {
 	t.Helper()
 
@@ -60,7 +59,7 @@ func PostgresStartInfo(t testing.TB, opts ...Option) (port int, dbName string, s
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	if len(cfg.tables) > 0 || len(cfg.data) > 0 || len(cfg.sqlStmts) > 0 || len(cfg.sqlFiles) > 0 {
+	if len(cfg.sqlStmts) > 0 || len(cfg.sqlFiles) > 0 {
 		t.Fatal("dbtest: Postgres 入口不支持建表与数据初始化选项，请改用 MySQL 入口")
 	}
 	dbName = cfg.dbName

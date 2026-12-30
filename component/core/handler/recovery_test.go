@@ -1,23 +1,20 @@
 package handler_test
 
 import (
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 func TestRecovery_PanicUsesFailureEnvelope(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	discardRecoveryLog(t)
-
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(handler.Recovery())
-	engine.GET("/panic", func(c *gin.Context) {
+	engine.HandleFunc("GET /panic", func(w http.ResponseWriter, req *http.Request) {
 		panic("secret-panic-detail")
 	})
 
@@ -37,13 +34,10 @@ func TestRecovery_PanicUsesFailureEnvelope(t *testing.T) {
 }
 
 func TestRecovery_SkipsWhenResponseWritten(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	discardRecoveryLog(t)
-
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(handler.Recovery())
-	engine.GET("/partial", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"code": "OK", "msg": "success"})
+	engine.HandleFunc("GET /partial", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusOK, map[string]any{"code": "OK", "msg": "success"})
 		panic("secret-panic-detail")
 	})
 
@@ -57,13 +51,4 @@ func TestRecovery_SkipsWhenResponseWritten(t *testing.T) {
 	if !strings.Contains(body, `"code":"OK"`) || strings.Contains(body, "INTERNAL_ERROR") || strings.Contains(body, "secret-panic-detail") {
 		t.Fatalf("已写出的响应不应再被失败信封覆盖: %s", body)
 	}
-}
-
-// discardRecoveryLog 丢掉 Gin Recovery 打到 DefaultErrorWriter 的栈，避免测试输出被刷屏。
-// CustomRecovery 在创建时拷贝 writer，必须在 handler.Recovery() 之前调用。
-func discardRecoveryLog(t *testing.T) {
-	t.Helper()
-	old := gin.DefaultErrorWriter
-	gin.DefaultErrorWriter = io.Discard
-	t.Cleanup(func() { gin.DefaultErrorWriter = old })
 }

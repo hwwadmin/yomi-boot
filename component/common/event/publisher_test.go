@@ -17,8 +17,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-
-	"gorm.io/gorm"
 )
 
 func TestPublisherRequiresMatchingTransaction(t *testing.T) {
@@ -31,10 +29,10 @@ func TestPublisherRequiresMatchingTransaction(t *testing.T) {
 	if err := pub.PublishInTx(ctx, evt); !errors.Is(err, ErrTransactionMismatch) {
 		t.Fatalf("裸上下文不能用于事务发布: %v", err)
 	}
-	if err := pub.Publish(tx.WithContext(ctx, conn, conn), evt); !errors.Is(err, ErrTransactionMismatch) {
+	if err := pub.Publish(tx.WithContext(ctx, conn, nil), evt); !errors.Is(err, ErrTransactionMismatch) {
 		t.Fatalf("不能将连接池作为事务绑定: %v", err)
 	}
-	wrong := tx.NewLocalRunner(conn.Session(&gorm.Session{}))
+	wrong := tx.NewLocalRunner(dbtest.OtherPool(t))
 	if err := wrong.Run(ctx, func(c context.Context) error { return pub.Publish(c, evt) }); !errors.Is(err, ErrTransactionMismatch) {
 		t.Fatalf("错配的业务事务不应退回独立发布: %v", err)
 	}
@@ -49,7 +47,7 @@ func TestPublisherRequiresMatchingTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int64
-	if err := conn.Model(&model.SysEventOutbox{}).Count(&n).Error; err != nil || n != 0 {
+	if err := conn.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox WHERE delete_time IS NULL").Scan(&n); err != nil || n != 0 {
 		t.Fatalf("回滚后残留发件箱记录=%d err=%v", n, err)
 	}
 	if err := pub.Publish(ctx, evt); err != nil {
@@ -71,7 +69,7 @@ func TestPublisherDistinguishesPrimaryConflictAndDeletedEvent(t *testing.T) {
 	if err := p.Publish(ctx, Event{EventID: "B", Topic: "orders"}); !db.IsDuplicateKey(err, enums.MySQL) || errors.Is(err, ErrDuplicatePublish) {
 		t.Fatalf("事件 B 的内部主键冲突应保留原始数据库错误: %v", err)
 	}
-	if err := conn.Delete(&model.SysEventOutbox{}, 101).Error; err != nil {
+	if err := dbtest.SoftDelete(conn, (model.SysEventOutbox{}).TableName(), 101); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Publish(ctx, a); err == nil || errors.Is(err, ErrDuplicatePublish) {
@@ -81,11 +79,11 @@ func TestPublisherDistinguishesPrimaryConflictAndDeletedEvent(t *testing.T) {
 
 // TestPublisherPublish 验证事件写入发件箱与参数校验
 func TestPublisherPublish(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventOutbox{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	p := NewPublisher(
-		repo.NewOutboxRepo(gormDB),
+		repo.NewOutboxRepo(poolDB),
 		cfg.Runtime{ServiceName: "svc"},
 		snowflaketest.NewTestGenerator(),
 		enums.MySQL,
@@ -96,7 +94,7 @@ func TestPublisherPublish(t *testing.T) {
 		t.Fatalf("发布事件失败: %v", err)
 	}
 	var stored model.SysEventOutbox
-	if err := gormDB.First(&stored, "event_id = ?", "event-1").Error; err != nil {
+	if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND event_id = ?", "event-1"); err != nil {
 		t.Fatalf("查询发件箱失败: %v", err)
 	}
 	if stored.ServiceName != "svc" || stored.Topic != "topic" || stored.Payload != "payload-1" {
@@ -129,14 +127,13 @@ func TestPublisherPublish(t *testing.T) {
 
 // TestPublisherPublishDuplicate 验证同一服务下重复 eventId 返回 ErrDuplicatePublish
 func TestPublisherPublishDuplicate(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventOutbox{}),
-		dbtest.WithSQL("ALTER TABLE t_sys_event_outbox ADD UNIQUE KEY uk_outbox_svc_event (service_name, event_id)"),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
 	p := NewPublisher(
-		repo.NewOutboxRepo(gormDB),
+		repo.NewOutboxRepo(poolDB),
 		cfg.Runtime{ServiceName: "svc"},
 		snowflaketest.NewTestGenerator(),
 		enums.MySQL,
@@ -153,11 +150,11 @@ func TestPublisherPublishDuplicate(t *testing.T) {
 
 // TestPublisherPublishIDGenFailure 验证 ID 生成失败时错误透传
 func TestPublisherPublishIDGenFailure(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventOutbox{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	p := NewPublisher(
-		repo.NewOutboxRepo(gormDB),
+		repo.NewOutboxRepo(poolDB),
 		cfg.Runtime{ServiceName: "svc"},
 		errIDGen{err: errTestPublish},
 		enums.MySQL,

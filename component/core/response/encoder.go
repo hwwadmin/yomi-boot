@@ -2,8 +2,7 @@ package response
 
 import (
 	"encoding/json"
-
-	"github.com/gin-gonic/gin"
+	"net/http"
 )
 
 // Response 是 Encoder 解析结果：Code / Msg / Data。
@@ -18,8 +17,8 @@ type Response struct {
 // 字段形状、成败语义与 HTTP 状态码均由实现决定；脚手架只调用本接口。
 // 标准预设由 server.Routing.Encoder 注入并绑定至请求。
 type Encoder interface {
-	EncodeSuccess(c *gin.Context, data any)
-	EncodeFailure(c *gin.Context, err error)
+	EncodeSuccess(w http.ResponseWriter, req *http.Request, data any)
+	EncodeFailure(w http.ResponseWriter, req *http.Request, err error)
 	// Parse 解析本实现写出的 body；无法识别时 ok=false。
 	Parse(body []byte) (resp Response, ok bool)
 	// IsSuccess 判断本实现契约下 code 是否表示成功。

@@ -70,7 +70,7 @@ func NewProcessor(
 		return nil, errors.New("event: txExecutor 不能为 nil")
 	}
 	root := outboxRepo.DB
-	if root == nil || tx.IsTransaction(root) || dlq.outboxRepo == nil || dlq.outboxRepo.DB != root ||
+	if root == nil || dlq.outboxRepo == nil || dlq.outboxRepo.DB != root ||
 		dlq.dlqRepo == nil || dlq.dlqRepo.DB != root {
 		return nil, ErrTransactionMismatch
 	}

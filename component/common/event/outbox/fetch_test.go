@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
@@ -45,7 +46,7 @@ func TestFetcherFetchSize(t *testing.T) {
 func TestFetcherDoTask(t *testing.T) {
 	pub := &stubPublisher{}
 	w := &syncWorker{}
-	p, gormDB, cleanup := newTestProcessor(t, w, pub)
+	p, poolDB, cleanup := newTestProcessor(t, w, pub)
 	defer cleanup()
 
 	rows := []model.SysEventOutbox{
@@ -58,7 +59,7 @@ func TestFetcherDoTask(t *testing.T) {
 		rows[i].ID = int64(i + 1)
 	}
 	rows[0].CreateTime = time.Now().Add(-time.Minute)
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化发件箱数据失败: %v", err)
 	}
 
@@ -82,7 +83,7 @@ func TestFetcherDoTask(t *testing.T) {
 		t.Fatalf("期望推送 2 次，实际 %d 次", pub.calls())
 	}
 	var stored []model.SysEventOutbox
-	if err := gormDB.Order("id ASC").Find(&stored).Error; err != nil {
+	if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL"); err != nil {
 		t.Fatalf("查询发件箱失败: %v", err)
 	}
 	if stored[0].Status != model.OutboxStatusSentSuccess || stored[0].SentTime == nil {
@@ -102,16 +103,16 @@ func TestFetcherDoTask(t *testing.T) {
 // TestFetcherDoTaskSkipsWhenNoCapacity 验证无抓取配额时直接返回
 func TestFetcherDoTaskSkipsWhenNoCapacity(t *testing.T) {
 	t.Run("配置抓取量为 0", func(t *testing.T) {
-		p, gormDB, cleanup := newTestProcessor(t, &syncWorker{}, &stubPublisher{})
+		p, poolDB, cleanup := newTestProcessor(t, &syncWorker{}, &stubPublisher{})
 		defer cleanup()
-		mustInsertFetched(t, gormDB, 1, "event-1")
+		mustInsertFetched(t, poolDB, 1, "event-1")
 
 		f := &Fetcher{cfg: cfg.Runtime{ServiceName: "svc", FetchSize: 0}, outboxRepo: p.outboxRepo, processor: p}
 		if err := f.doTask(context.Background()); err != nil {
 			t.Fatalf("抓取任务不应报错: %v", err)
 		}
 		var count int64
-		if err := gormDB.Model(&model.SysEventOutbox{}).Count(&count).Error; err != nil {
+		if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox WHERE delete_time IS NULL").Scan(&count); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if count != 1 {
@@ -121,9 +122,9 @@ func TestFetcherDoTaskSkipsWhenNoCapacity(t *testing.T) {
 
 	t.Run("发送队列已满", func(t *testing.T) {
 		pub := &stubPublisher{}
-		p, gormDB, cleanup := newTestProcessor(t, &fullWorker{pending: 256}, pub)
+		p, poolDB, cleanup := newTestProcessor(t, &fullWorker{pending: 256}, pub)
 		defer cleanup()
-		mustInsertFetched(t, gormDB, 1, "event-1")
+		mustInsertFetched(t, poolDB, 1, "event-1")
 
 		f := &Fetcher{cfg: cfg.Runtime{ServiceName: "svc", FetchSize: 10}, outboxRepo: p.outboxRepo, processor: p}
 		if err := f.doTask(context.Background()); err != nil {
@@ -133,7 +134,7 @@ func TestFetcherDoTaskSkipsWhenNoCapacity(t *testing.T) {
 			t.Fatalf("队列已满不应推送，实际推送 %d 次", pub.calls())
 		}
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, 1).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", 1); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusFetched {

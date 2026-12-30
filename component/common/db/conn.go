@@ -6,6 +6,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"sync"
@@ -15,16 +16,13 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-
-	"gorm.io/driver/mysql"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
+	"github.com/hwwadmin/yomi-boot/internal/sqlmeta"
 )
 
-// Conn 表示已初始化的数据源，持有 GORM 句柄、数据库类型与连接池保活。
-// GORM/Close 均并发安全，可在关停阶段与业务读并发调用
+// Conn 表示已初始化的数据源，持有 SQL 句柄、数据库类型与连接池保活。
+// DB/Close 均并发安全，可在关停阶段与业务读并发调用
 type Conn struct {
-	db   atomic.Pointer[gorm.DB]
+	db   atomic.Pointer[sql.DB]
 	typ  enums.DbType
 	stop func()
 
@@ -54,36 +52,18 @@ func open(ctx context.Context, cfg Config) (*Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var dialector gorm.Dialector
-	switch cfg.Type {
-	case enums.MySQL:
-		// GORM 的版本探测固定使用 Background，按 MySQL 8 默认能力初始化。
-		dialector = mysql.New(mysql.Config{DSN: dsn, SkipInitializeWithVersion: true})
-	case enums.Postgres:
-		dialector = postgres.Open(dsn)
-	default:
-		return nil, errors.Newf("不支持的数据库类型: %s", cfg.Type)
-	}
-
-	gormDB, err := gorm.Open(dialector, &gorm.Config{
-		Logger:               newGormLogger(cfg),
-		DisableAutomaticPing: true,
-	})
+	connector, err := sqlmeta.New(cfg.Type, dsn, cfg.SlowThreshold())
 	if err != nil {
 		return nil, errors.Wrap(err, "初始化数据库连接失败")
 	}
-
-	sqlDB, err := gormDB.DB()
-	if err != nil {
-		return nil, errors.Wrap(err, "获取底层 sql.DB 失败")
-	}
+	sqlDB := sql.OpenDB(connector)
 	sqlDB.SetMaxOpenConns(cfg.MaxOpenConns)
 	sqlDB.SetMaxIdleConns(cfg.MaxIdleConns)
 	sqlDB.SetConnMaxLifetime(time.Duration(cfg.ConnMaxLifetimeMinutes) * time.Minute)
 	idleTimeout := time.Duration(cfg.ConnMaxIdleTimeMinutes) * time.Minute
 	sqlDB.SetConnMaxIdleTime(idleTimeout)
 
-	// 禁用 GORM 无上下文的自动 Ping，保留启动时的连通性检查。
+	// 使用启动上下文检查连接，支持超时和取消。
 	if err := sqlDB.PingContext(ctx); err != nil {
 		_ = sqlDB.Close()
 		if ctx.Err() != nil {
@@ -119,12 +99,12 @@ func open(ctx context.Context, cfg Config) (*Conn, error) {
 	)
 
 	conn := &Conn{typ: cfg.Type, stop: stop}
-	conn.db.Store(gormDB)
+	conn.db.Store(sqlDB)
 	return conn, nil
 }
 
-// GORM 返回数据源的 GORM 句柄；未初始化或已 Close 时返回 nil
-func (c *Conn) GORM() *gorm.DB {
+// DB 返回数据源的连接池；未初始化或已 Close 时返回 nil
+func (c *Conn) DB() *sql.DB {
 	if c == nil {
 		return nil
 	}
@@ -139,7 +119,7 @@ func (c *Conn) Type() enums.DbType {
 	return c.typ
 }
 
-// Close 停止空闲保活并关闭连接池，可重复调用；与 GORM 并发调用安全，关闭后 GORM 返回 nil
+// Close 停止空闲保活并关闭连接池，可重复调用；与 DB 并发调用安全，关闭后 DB 返回 nil
 func (c *Conn) Close() error {
 	if c == nil {
 		return nil
@@ -150,15 +130,8 @@ func (c *Conn) Close() error {
 			c.stop()
 			c.stop = nil
 		}
-		gormDB := c.db.Load()
-		if gormDB == nil {
-			return
-		}
-		// 先置空句柄再关池：让并发读方尽早看到 nil（关闭后 GORM 返回 nil 的既定契约）
-		c.db.Store(nil)
-		sqlDB, dbErr := gormDB.DB()
-		if dbErr != nil {
-			c.closeErr = errors.Wrap(dbErr, "获取底层 sql.DB 失败")
+		sqlDB := c.db.Swap(nil)
+		if sqlDB == nil {
 			return
 		}
 		c.closeErr = sqlDB.Close()

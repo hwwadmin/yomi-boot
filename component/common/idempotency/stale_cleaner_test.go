@@ -5,21 +5,18 @@ package idempotency
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
-
-	"gorm.io/driver/mysql"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
 // cleanerEnv 清理器测试依赖
 type cleanerEnv struct {
-	db      *gorm.DB
+	db      *sql.DB
 	repo    *Repository
 	factory distlock.DistLockFactory
 	cleanup func()
@@ -29,7 +26,7 @@ type cleanerEnv struct {
 func newCleanerEnv(t *testing.T) *cleanerEnv {
 	t.Helper()
 
-	gormDB, cleanupDB := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_biz.sql"))
+	poolDB, cleanupDB := dbtest.New(t, dbtest.WithSQLFiles("../../../sql/mysql/t_sys_biz.sql"))
 	client, cleanupRedis := redistest.NewClient(t)
 	factory, err := distlock.NewFactory(client)
 	if err != nil {
@@ -38,8 +35,8 @@ func newCleanerEnv(t *testing.T) *cleanerEnv {
 		t.Fatalf("构建分布式锁工厂失败: %v", err)
 	}
 	return &cleanerEnv{
-		db:      gormDB,
-		repo:    NewRepository(gormDB),
+		db:      poolDB,
+		repo:    NewRepository(poolDB),
 		factory: factory,
 		cleanup: func() {
 			cleanupRedis()
@@ -48,17 +45,10 @@ func newCleanerEnv(t *testing.T) *cleanerEnv {
 	}
 }
 
-// newDeadDB 构造一个必然连接失败的 gorm 客户端，用于触发数据库错误路径
-func newDeadDBForIdempotency(t *testing.T) *gorm.DB {
+// newDeadDB 构造一个必然连接失败的 SQL 连接池，用于触发数据库错误路径
+func newDeadDBForIdempotency(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := gorm.Open(mysql.New(mysql.Config{
-		DSN:                       "root@tcp(127.0.0.1:1)/dead",
-		SkipInitializeWithVersion: true,
-	}), &gorm.Config{
-		Logger:                 gormlogger.Default.LogMode(gormlogger.Silent),
-		DisableAutomaticPing:   true,
-		SkipDefaultTransaction: true,
-	})
+	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:1)/dead")
 	if err != nil {
 		t.Fatalf("构造失效数据库失败: %v", err)
 	}
@@ -66,12 +56,12 @@ func newDeadDBForIdempotency(t *testing.T) *gorm.DB {
 }
 
 // mustSeedProcessing 写入一条处理中记录并返回主键
-func mustSeedProcessing(t *testing.T, db *gorm.DB, id int64, bizID string, updateTime time.Time) {
+func mustSeedProcessing(t *testing.T, db *sql.DB, id int64, bizID string, updateTime time.Time) {
 	t.Helper()
 	row := SysBiz{BizID: bizID, BizSubID: "sub-" + bizID, OperationType: "TEST_OP", Status: StatusProcessing}
 	row.ID = id
 	row.UpdateTime = updateTime
-	if err := db.Create(&row).Error; err != nil {
+	if err := dbtest.Insert(db, &row); err != nil {
 		t.Fatalf("造数失败: %v", err)
 	}
 }
@@ -88,7 +78,7 @@ func TestStaleCleanerDoTask(t *testing.T) {
 	completed := SysBiz{BizID: "done-1", BizSubID: "sub-done-1", OperationType: "TEST_OP", Status: StatusCompleted}
 	completed.ID = 3
 	completed.UpdateTime = old
-	if err := env.db.Create(&completed).Error; err != nil {
+	if err := dbtest.Insert(env.db, &completed); err != nil {
 		t.Fatalf("造数失败: %v", err)
 	}
 
@@ -102,14 +92,14 @@ func TestStaleCleanerDoTask(t *testing.T) {
 	}
 
 	var count int64
-	if err := env.db.Unscoped().Model(&SysBiz{}).Count(&count).Error; err != nil {
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE 1=1").Scan(&count); err != nil {
 		t.Fatalf("统计记录失败: %v", err)
 	}
 	if count != 2 {
 		t.Fatalf("期望仅清理超时 Processing 记录，实际剩余 %d 条", count)
 	}
 	var remain []SysBiz
-	if err := env.db.Unscoped().Order("id ASC").Find(&remain).Error; err != nil {
+	if err := dbtest.Read(env.db, &remain, "1=1"); err != nil {
 		t.Fatalf("查询记录失败: %v", err)
 	}
 	if remain[0].ID != 2 || remain[1].ID != 3 {

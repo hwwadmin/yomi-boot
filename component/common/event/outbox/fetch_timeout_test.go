@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
@@ -19,7 +20,7 @@ func ptrTime(t time.Time) *time.Time { return &t }
 
 // TestFetchTimeoutDoTask 验证只重置停留 FETCHED 超时的记录
 func TestFetchTimeoutDoTask(t *testing.T) {
-	gormDB, outboxRepo, _, cleanup := newOutboxTestDB(t)
+	poolDB, outboxRepo, _, cleanup := newOutboxTestDB(t)
 	defer cleanup()
 
 	oldTime := time.Now().Add(-10 * time.Minute)
@@ -33,7 +34,7 @@ func TestFetchTimeoutDoTask(t *testing.T) {
 	for i := range rows {
 		rows[i].ID = int64(i + 1)
 	}
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化发件箱数据失败: %v", err)
 	}
 
@@ -43,7 +44,7 @@ func TestFetchTimeoutDoTask(t *testing.T) {
 	}
 
 	var stored []model.SysEventOutbox
-	if err := gormDB.Order("id ASC").Find(&stored).Error; err != nil {
+	if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL"); err != nil {
 		t.Fatalf("查询发件箱失败: %v", err)
 	}
 	if stored[0].Status != model.OutboxStatusPending || stored[0].FetchTime != nil {

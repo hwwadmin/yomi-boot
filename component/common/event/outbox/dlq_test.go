@@ -5,20 +5,20 @@ package outbox
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
 	"github.com/hwwadmin/yomi-boot/component/common/event/wire"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake/snowflaketest"
-
-	"gorm.io/gorm"
 )
 
 // TestCoreErrorMessage 验证死信错误信息按字符截断且不破坏 UTF-8
@@ -56,9 +56,9 @@ func newTestDlqHandler(
 	t *testing.T,
 	publisher wire.Transport,
 	executor tx.Executor,
-) (*DlqHandler, *gorm.DB, *repo.OutboxRepo, *repo.OutboxDlqRepo, func()) {
+) (*DlqHandler, *sql.DB, *repo.OutboxRepo, *repo.OutboxDlqRepo, func()) {
 	t.Helper()
-	gormDB, outboxRepo, dlqRepo, cleanup := newOutboxTestDB(t)
+	poolDB, outboxRepo, dlqRepo, cleanup := newOutboxTestDB(t)
 	runtime := cfg.Runtime{
 		ServiceName:        "svc",
 		OutboxDlqFrequency: time.Second,
@@ -66,21 +66,24 @@ func newTestDlqHandler(
 		OutboxDlqMaxRetry:  3,
 	}
 	h := NewDlqHandler(runtime, outboxRepo, dlqRepo, publisher, executor, snowflaketest.NewTestGenerator())
-	return h, gormDB, outboxRepo, dlqRepo, cleanup
+	return h, poolDB, outboxRepo, dlqRepo, cleanup
 }
 
 // mustInsertOutboxRow 写入一条显式主键的发件箱记录
-func mustInsertOutboxRow(t *testing.T, gormDB *gorm.DB, row model.SysEventOutbox) {
+func mustInsertOutboxRow(t *testing.T, poolDB *sql.DB, row model.SysEventOutbox) {
 	t.Helper()
-	if err := gormDB.Create(&row).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &row); err != nil {
 		t.Fatalf("初始化发件箱数据失败: %v", err)
 	}
 }
 
 // mustInsertDlqRow 写入一条显式主键的死信记录
-func mustInsertDlqRow(t *testing.T, gormDB *gorm.DB, row model.SysEventOutboxDlq) {
+func mustInsertDlqRow(t *testing.T, poolDB *sql.DB, row model.SysEventOutboxDlq) {
 	t.Helper()
-	if err := gormDB.Create(&row).Error; err != nil {
+	if row.ID == 0 {
+		row.ID = row.EventOutboxID
+	}
+	if err := dbtest.Insert(poolDB, &row); err != nil {
 		t.Fatalf("初始化死信数据失败: %v", err)
 	}
 }
@@ -99,10 +102,10 @@ func fetchDueDlq(t *testing.T, dlqRepo *repo.OutboxDlqRepo) model.SysEventOutbox
 }
 
 // countDlqRows 统计死信记录数
-func countDlqRows(t *testing.T, gormDB *gorm.DB) int64 {
+func countDlqRows(t *testing.T, poolDB *sql.DB) int64 {
 	t.Helper()
 	var count int64
-	if err := gormDB.Model(&model.SysEventOutboxDlq{}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox_dlq WHERE delete_time IS NULL").Scan(&count); err != nil {
 		t.Fatalf("统计死信记录失败: %v", err)
 	}
 	return count
@@ -110,7 +113,7 @@ func countDlqRows(t *testing.T, gormDB *gorm.DB) int64 {
 
 // TestDlqHandlerEnqueue 验证失败事件写入 DLQ 及 ID 生成失败时的错误传递
 func TestDlqHandlerEnqueue(t *testing.T) {
-	h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
+	h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
 	defer cleanup()
 
 	row := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic"}
@@ -119,7 +122,7 @@ func TestDlqHandlerEnqueue(t *testing.T) {
 		t.Fatalf("写入死信失败: %v", err)
 	}
 	var got []model.SysEventOutboxDlq
-	if err := gormDB.Find(&got).Error; err != nil {
+	if err := dbtest.Read(poolDB, &got, "delete_time IS NULL"); err != nil {
 		t.Fatalf("查询死信失败: %v", err)
 	}
 	if len(got) != 1 {
@@ -143,12 +146,12 @@ func TestDlqHandlerEnqueue(t *testing.T) {
 
 // TestDlqHandlerResetRetryCountInTimeRange 验证按服务过滤的重试计数重置
 func TestDlqHandlerResetRetryCountInTimeRange(t *testing.T) {
-	h, gormDB, _, _, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
+	h, poolDB, _, _, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
 	defer cleanup()
 
 	base := time.Now().Add(-time.Hour)
-	mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, RetryCount: 2})
-	mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "other", EventOutboxID: 2, RetryCount: 5})
+	mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{CreateTime: base.Add(time.Minute), ServiceName: "svc", EventOutboxID: 1, RetryCount: 2})
+	mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{CreateTime: base.Add(time.Minute), ServiceName: "other", EventOutboxID: 2, RetryCount: 5})
 
 	affected, err := h.ResetRetryCountInTimeRange(context.Background(), base, time.Now())
 	if err != nil {
@@ -158,7 +161,7 @@ func TestDlqHandlerResetRetryCountInTimeRange(t *testing.T) {
 		t.Fatalf("期望重置 1 条，实际 %d 条", affected)
 	}
 	var got []model.SysEventOutboxDlq
-	if err := gormDB.Order("id ASC").Find(&got).Error; err != nil {
+	if err := dbtest.Read(poolDB, &got, "delete_time IS NULL"); err != nil {
 		t.Fatalf("查询死信失败: %v", err)
 	}
 	if got[0].RetryCount != 0 {
@@ -174,29 +177,29 @@ func TestDlqHandlerProcessOne(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("孤立死信清理", func(t *testing.T) {
-		h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
+		h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
 		defer cleanup()
-		mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 99, ErrorMsg: "orphan"})
+		mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 99, ErrorMsg: "orphan"})
 
 		dlq := fetchDueDlq(t, dlqRepo)
 		h.processOne(ctx, dlq, model.SysEventOutbox{})
-		if got := countDlqRows(t, gormDB); got != 0 {
+		if got := countDlqRows(t, poolDB); got != 0 {
 			t.Fatalf("孤立死信应被删除，实际 %d 条", got)
 		}
 	})
 
 	t.Run("已成功事件清理死信", func(t *testing.T) {
 		pub := &stubPublisher{}
-		h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
+		h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
 		defer cleanup()
 		outbox := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentSuccess}
 		outbox.ID = 1
-		mustInsertOutboxRow(t, gormDB, outbox)
-		mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "stale"})
+		mustInsertOutboxRow(t, poolDB, outbox)
+		mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "stale"})
 
 		dlq := fetchDueDlq(t, dlqRepo)
 		h.processOne(ctx, dlq, outbox)
-		if got := countDlqRows(t, gormDB); got != 0 {
+		if got := countDlqRows(t, poolDB); got != 0 {
 			t.Fatalf("已成功事件的死信应被删除，实际 %d 条", got)
 		}
 		if pub.calls() != 0 {
@@ -206,18 +209,18 @@ func TestDlqHandlerProcessOne(t *testing.T) {
 
 	t.Run("重试失败更新计数", func(t *testing.T) {
 		pub := &stubPublisher{err: errors.New("boom")}
-		h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
+		h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
 		defer cleanup()
 		outbox := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentFail}
 		outbox.ID = 1
-		mustInsertOutboxRow(t, gormDB, outbox)
-		mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
+		mustInsertOutboxRow(t, poolDB, outbox)
+		mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
 
 		dlq := fetchDueDlq(t, dlqRepo)
 		h.processOne(ctx, dlq, outbox)
 
 		var got model.SysEventOutboxDlq
-		if err := gormDB.First(&got, dlq.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &got, "delete_time IS NULL AND id=?", dlq.ID); err != nil {
 			t.Fatalf("查询死信失败: %v", err)
 		}
 		if got.RetryCount != 1 {
@@ -233,18 +236,18 @@ func TestDlqHandlerProcessOne(t *testing.T) {
 
 	t.Run("重试耗尽标记", func(t *testing.T) {
 		pub := &stubPublisher{err: errors.New("boom")}
-		h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
+		h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
 		defer cleanup()
 		outbox := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentFail}
 		outbox.ID = 1
-		mustInsertOutboxRow(t, gormDB, outbox)
-		mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom", RetryCount: 2})
+		mustInsertOutboxRow(t, poolDB, outbox)
+		mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom", RetryCount: 2})
 
 		dlq := fetchDueDlq(t, dlqRepo)
 		h.processOne(ctx, dlq, outbox)
 
 		var got model.SysEventOutboxDlq
-		if err := gormDB.First(&got, dlq.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &got, "delete_time IS NULL AND id=?", dlq.ID); err != nil {
 			t.Fatalf("查询死信失败: %v", err)
 		}
 		if got.RetryCount != 3 {
@@ -272,21 +275,21 @@ func TestDlqHandlerProcessOne(t *testing.T) {
 
 	t.Run("重投成功回写", func(t *testing.T) {
 		pub := &stubPublisher{}
-		h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
+		h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(t, pub, passthroughExecutor{})
 		defer cleanup()
 		outbox := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentFail}
 		outbox.ID = 1
-		mustInsertOutboxRow(t, gormDB, outbox)
-		mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
+		mustInsertOutboxRow(t, poolDB, outbox)
+		mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
 
 		dlq := fetchDueDlq(t, dlqRepo)
 		h.processOne(ctx, dlq, outbox)
 
-		if got := countDlqRows(t, gormDB); got != 0 {
+		if got := countDlqRows(t, poolDB); got != 0 {
 			t.Fatalf("重投成功的死信应被删除，实际 %d 条", got)
 		}
 		var stored model.SysEventOutbox
-		if err := gormDB.First(&stored, outbox.ID).Error; err != nil {
+		if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", outbox.ID); err != nil {
 			t.Fatalf("查询发件箱失败: %v", err)
 		}
 		if stored.Status != model.OutboxStatusSentSuccess || stored.SentTime == nil {
@@ -297,32 +300,32 @@ func TestDlqHandlerProcessOne(t *testing.T) {
 
 // TestDlqHandlerProcessDlq 验证从拉取到分发的整体流程
 func TestDlqHandlerProcessDlq(t *testing.T) {
-	h, gormDB, _, _, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
+	h, poolDB, _, _, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
 	defer cleanup()
 
 	outbox1 := model.SysEventOutbox{
 		ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentFail,
 	}
 	outbox1.ID = 1
-	mustInsertOutboxRow(t, gormDB, outbox1)
+	mustInsertOutboxRow(t, poolDB, outbox1)
 	outbox2 := model.SysEventOutbox{
 		ServiceName: "svc", EventID: "event-2", Topic: "topic", Status: model.OutboxStatusSentSuccess,
 	}
 	outbox2.ID = 2
-	mustInsertOutboxRow(t, gormDB, outbox2)
-	mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "e1"})
-	mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 2, ErrorMsg: "e2"})
-	mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 99, ErrorMsg: "e3"})
+	mustInsertOutboxRow(t, poolDB, outbox2)
+	mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "e1"})
+	mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 2, ErrorMsg: "e2"})
+	mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 99, ErrorMsg: "e3"})
 
 	if err := h.processDlq(context.Background()); err != nil {
 		t.Fatalf("处理死信失败: %v", err)
 	}
 
-	if got := countDlqRows(t, gormDB); got != 0 {
+	if got := countDlqRows(t, poolDB); got != 0 {
 		t.Fatalf("处理后死信应清空，实际 %d 条", got)
 	}
 	var stored []model.SysEventOutbox
-	if err := gormDB.Order("id ASC").Find(&stored).Error; err != nil {
+	if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL"); err != nil {
 		t.Fatalf("查询发件箱失败: %v", err)
 	}
 	for i := range stored {
@@ -337,37 +340,37 @@ func TestDlqHandlerMarkSentSuccessAndClearDlqWithRetry(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("成功", func(t *testing.T) {
-		h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
+		h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(t, &stubPublisher{}, passthroughExecutor{})
 		defer cleanup()
 		outbox := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentFail}
 		outbox.ID = 1
-		mustInsertOutboxRow(t, gormDB, outbox)
-		mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
+		mustInsertOutboxRow(t, poolDB, outbox)
+		mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
 		dlq := fetchDueDlq(t, dlqRepo)
 
 		if !h.markSentSuccessAndClearDlqWithRetry(ctx, &outbox, &dlq, time.Now()) {
 			t.Fatal("回写应成功")
 		}
-		if got := countDlqRows(t, gormDB); got != 0 {
+		if got := countDlqRows(t, poolDB); got != 0 {
 			t.Fatalf("死信应被删除，实际 %d 条", got)
 		}
 	})
 
 	t.Run("重试耗尽", func(t *testing.T) {
-		h, gormDB, _, dlqRepo, cleanup := newTestDlqHandler(
+		h, poolDB, _, dlqRepo, cleanup := newTestDlqHandler(
 			t, &stubPublisher{}, failExecutor{err: errors.New("db down")},
 		)
 		defer cleanup()
 		outbox := model.SysEventOutbox{ServiceName: "svc", EventID: "event-1", Topic: "topic", Status: model.OutboxStatusSentFail}
 		outbox.ID = 1
-		mustInsertOutboxRow(t, gormDB, outbox)
-		mustInsertDlqRow(t, gormDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
+		mustInsertOutboxRow(t, poolDB, outbox)
+		mustInsertDlqRow(t, poolDB, model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 1, ErrorMsg: "boom"})
 		dlq := fetchDueDlq(t, dlqRepo)
 
 		if h.markSentSuccessAndClearDlqWithRetry(ctx, &outbox, &dlq, time.Now()) {
 			t.Fatal("事务持续失败时回写应返回 false")
 		}
-		if got := countDlqRows(t, gormDB); got != 1 {
+		if got := countDlqRows(t, poolDB); got != 1 {
 			t.Fatalf("回写失败死信应保留，实际 %d 条", got)
 		}
 	})
@@ -442,25 +445,29 @@ func TestOutboxDlqCompletesAfterAckOnShutdown(t *testing.T) {
 
 	// 首次清理失败后，补偿只应重试数据库事务，不能再次发布消息。
 	attempts := 0
-	if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail-first-cleanup", func(stmt *gorm.DB) {
+	dbtest.BeforeSQL(db, func(ctx context.Context, q string) error {
+		if !strings.HasPrefix(q, "DELETE ") {
+			return nil
+		}
+
 		attempts++
-		persistCtx := stmt.Statement.Context
+		persistCtx := ctx
 		bound, ok := tx.FromContext(persistCtx, db)
 		_, bounded := persistCtx.Deadline()
-		if !ok || !tx.IsTransaction(bound) || !bounded || persistCtx.Err() != nil {
+		if !ok || bound == nil || !bounded || persistCtx.Err() != nil {
 			t.Errorf("第 %d 次清理没有使用有效的限时事务", attempts)
 		}
 		if attempts == 1 {
-			_ = stmt.AddError(errors.New("transient delete error"))
+			return errors.New("transient delete error")
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
+
+		return nil
+	})
 	if err := h.processDlq(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var after model.SysEventOutbox
-	if err := db.First(&after, 1).Error; err != nil {
+	if err := dbtest.Read(db, &after, "delete_time IS NULL AND id=?", 1); err != nil {
 		t.Fatal(err)
 	}
 	pending := countDlqRows(t, db)

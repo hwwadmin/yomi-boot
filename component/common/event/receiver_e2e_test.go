@@ -3,9 +3,12 @@ package event
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	kg "github.com/segmentio/kafka-go"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
@@ -20,8 +23,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/common/redis"
 	"github.com/hwwadmin/yomi-boot/component/common/redis/redistest"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
-	kg "github.com/segmentio/kafka-go"
-	"gorm.io/gorm"
 )
 
 // TestReceiverCommittedOffsets 在真实 Kafka 上检查已提交位点和持久化结果。
@@ -119,7 +120,7 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 			}
 			count := func(m any) int64 {
 				var n int64
-				if err := db.Model(m).Count(&n).Error; err != nil {
+				if err := db.QueryRow("SELECT COUNT(*) FROM " + m.(interface{ TableName() string }).TableName() + " WHERE delete_time IS NULL").Scan(&n); err != nil {
 					t.Fatal(err)
 				}
 				return n
@@ -129,9 +130,13 @@ func TestReceiverCommittedOffsets(t *testing.T) {
 					t.Fatalf("expected 1 dlq, got %d", n)
 				}
 				// 延迟旧版本的删除，强制新消息先失败并完成位点提交。
-				if err := db.Callback().Delete().Before("gorm:begin_transaction").Register("test:wait-for-replay", func(*gorm.DB) { awaitCommit(2) }); err != nil {
-					t.Fatal(err)
-				}
+				dbtest.BeforeSQL(db, func(ctx context.Context, q string) error {
+					if !strings.HasPrefix(q, "DELETE ") {
+						return nil
+					}
+					awaitCommit(2)
+					return nil
+				})
 				replay := NewInboxDlqHandler(rc, dlq, inbox, kafkaadapter.Transport{Sender: pub})
 				if err := replay.processDlq(ctx); err != nil {
 					t.Fatal(err)

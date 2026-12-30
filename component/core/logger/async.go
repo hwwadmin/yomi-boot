@@ -76,7 +76,7 @@ func newAsyncSink(name string, dst io.Writer, queueSize int) *asyncSink {
 }
 
 // Write 非阻塞入队，队列满时丢弃并计数；绝不阻塞调用方。
-// zap 传入的缓冲在 Write 返回后即被复用，必须在此拷贝字节快照。
+// slog 传入的缓冲在 Write 返回后即被复用，必须在此拷贝字节快照。
 // 停机后同步直写底层兜底（文件已关时错误忽略）。
 func (s *asyncSink) Write(p []byte) (int, error) {
 	s.admission.RLock()

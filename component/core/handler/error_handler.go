@@ -8,29 +8,27 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/response"
 	sharederr "github.com/hwwadmin/yomi-boot/component/core/shared/error"
-	"github.com/hwwadmin/yomi-boot/component/core/utils/ginutil"
-
-	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 )
 
 // WriteBusinessError 输出失败响应
-func WriteBusinessError(c *gin.Context, err error) {
-	WriteBusinessErrorWithFallback(c, err, nil)
+func WriteBusinessError(w http.ResponseWriter, req *http.Request, err error) {
+	WriteBusinessErrorWithFallback(w, req, err, nil)
 }
 
 // WriteBusinessErrorWithFallback 输出失败响应；无法识别的 err 在提供 fallback 时改用 fallback
-func WriteBusinessErrorWithFallback(c *gin.Context, err error, fallback error) {
+func WriteBusinessErrorWithFallback(w http.ResponseWriter, req *http.Request, err error, fallback error) {
 	out := normalizeFailure(err, fallback)
-	logFailure(c, out)
-	response.For(c).EncodeFailure(c, out)
+	logFailure(req, out)
+	response.For(req).EncodeFailure(w, req, out)
 }
 
 // LogRequestError 记录接口请求异常日志
-func LogRequestError(c *gin.Context, err error) {
+func LogRequestError(req *http.Request, err error) {
 	if err == nil {
 		return
 	}
-	logFailure(c, normalizeFailure(err, nil))
+	logFailure(req, normalizeFailure(err, nil))
 }
 
 // normalizeFailure 将超时/超限等收成框架哨兵供对外 code 使用。
@@ -65,7 +63,7 @@ func normalizeFailure(err, fallback error) error {
 
 // logFailure 记录接口失败日志，附带请求信息、业务码与堆栈。
 // 收口为哨兵时，error/stack 打原始原因，code 仍为对外哨兵。
-func logFailure(c *gin.Context, err error) {
+func logFailure(req *http.Request, err error) {
 	if err == nil {
 		return
 	}
@@ -90,12 +88,12 @@ func logFailure(c *gin.Context, err error) {
 	}
 
 	logCtx := context.Background()
-	if r := c.Request; r != nil {
+	if r := req; r != nil {
 		logCtx = r.Context()
 		keysAndValues = append([]any{
 			"method", r.Method,
 			"path", r.URL.Path,
-			"clientIP", ginutil.ClientIP(c),
+			"clientIP", httputil.ClientIP(req),
 		}, keysAndValues...)
 		if r.URL.RawQuery != "" {
 			keysAndValues = append(keysAndValues, "query", logger.Masking(logCtx).MaskQuery(r.URL.RawQuery))

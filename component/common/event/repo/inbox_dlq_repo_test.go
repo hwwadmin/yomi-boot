@@ -15,10 +15,10 @@ import (
 
 // TestInboxDlqRepoInsertIdempotent 验证同一服务下重复事件只保留首条死信
 func TestInboxDlqRepoInsertIdempotent(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInboxDlq{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
-	r := repo.NewInboxDlqRepo(gormDB)
+	r := repo.NewInboxDlqRepo(poolDB)
 	ctx := context.Background()
 	first := &model.SysEventInboxDlq{
 		ServiceName: "svc",
@@ -47,7 +47,7 @@ func TestInboxDlqRepoInsertIdempotent(t *testing.T) {
 	}
 
 	var rows []model.SysEventInboxDlq
-	if err := gormDB.Find(&rows).Error; err != nil {
+	if err := dbtest.Read(poolDB, &rows, "delete_time IS NULL"); err != nil {
 		t.Fatalf("查询死信失败: %v", err)
 	}
 	if len(rows) != 1 {
@@ -63,7 +63,7 @@ func TestInboxDlqRepoInsertIdempotent(t *testing.T) {
 
 // TestInboxDlqRepoFetchDue 验证只返回已到重投时间的死信
 func TestInboxDlqRepoFetchDue(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInboxDlq{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	now := time.Now()
@@ -77,11 +77,11 @@ func TestInboxDlqRepoFetchDue(t *testing.T) {
 	for i := range rows {
 		rows[i].ID = int64(i + 1)
 	}
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化死信失败: %v", err)
 	}
 
-	r := repo.NewInboxDlqRepo(gormDB)
+	r := repo.NewInboxDlqRepo(poolDB)
 	got, err := r.Fetch(context.Background(), "svc", 10, now)
 	if err != nil {
 		t.Fatalf("查询到期死信失败: %v", err)
@@ -98,10 +98,10 @@ func TestInboxDlqRepoFetchDue(t *testing.T) {
 
 // TestInboxDlqRepoUpdateRetry 验证更新重投次数与重投时间字段
 func TestInboxDlqRepoUpdateRetry(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInboxDlq{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
-	r := repo.NewInboxDlqRepo(gormDB)
+	r := repo.NewInboxDlqRepo(poolDB)
 	row := model.SysEventInboxDlq{ServiceName: "svc", EventID: "event-1", Topic: "topic"}
 	row.ID = 1
 	if err := r.Insert(context.Background(), &row); err != nil {
@@ -115,7 +115,7 @@ func TestInboxDlqRepoUpdateRetry(t *testing.T) {
 	}
 
 	var stored model.SysEventInboxDlq
-	if err := gormDB.First(&stored, row.ID).Error; err != nil {
+	if err := dbtest.Read(poolDB, &stored, "delete_time IS NULL AND id=?", row.ID); err != nil {
 		t.Fatalf("查询死信失败: %v", err)
 	}
 	if stored.RetryCount != 3 {
@@ -131,7 +131,7 @@ func TestInboxDlqRepoUpdateRetry(t *testing.T) {
 
 // TestInboxDlqRepoDelete 验证硬删除死信记录
 func TestInboxDlqRepoDelete(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInboxDlq{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
 
 	rows := []model.SysEventInboxDlq{
@@ -141,17 +141,17 @@ func TestInboxDlqRepoDelete(t *testing.T) {
 	for i := range rows {
 		rows[i].ID = int64(i + 1)
 	}
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化死信失败: %v", err)
 	}
 
-	r := repo.NewInboxDlqRepo(gormDB)
+	r := repo.NewInboxDlqRepo(poolDB)
 	if err := r.Delete(context.Background(), 1); err != nil {
 		t.Fatalf("删除死信失败: %v", err)
 	}
 
 	var all []model.SysEventInboxDlq
-	if err := gormDB.Unscoped().Find(&all).Error; err != nil {
+	if err := dbtest.Read(poolDB, &all, "1=1"); err != nil {
 		t.Fatalf("查询死信失败: %v", err)
 	}
 	if len(all) != 1 || all[0].ID != 2 {

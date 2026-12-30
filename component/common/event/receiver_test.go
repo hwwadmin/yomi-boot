@@ -178,8 +178,8 @@ func TestInvokeEventHandlerRecoversPanic(t *testing.T) {
 
 // TestReceiverMovesToInboxDlqAfterRetryExhausted 验证业务连续失败后写入死信并 ack
 func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventInbox{}, model.SysEventInboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -196,9 +196,9 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 	}
 
 	receiver := NewReceiver(
-		repo.NewInboxRepo(gormDB),
-		repo.NewInboxDlqRepo(gormDB),
-		tx.NewLocalRunner(gormDB),
+		repo.NewInboxRepo(poolDB),
+		repo.NewInboxDlqRepo(poolDB),
+		tx.NewLocalRunner(poolDB),
 		factory,
 		yomiredis.NewRedisHelper(client),
 		cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 2},
@@ -225,7 +225,7 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 	}
 
 	var dlqRows []model.SysEventInboxDlq
-	if err := gormDB.Find(&dlqRows).Error; err != nil {
+	if err := dbtest.Read(poolDB, &dlqRows, "delete_time IS NULL"); err != nil {
 		t.Fatalf("查询收件箱死信失败: %v", err)
 	}
 	if len(dlqRows) != 1 {
@@ -239,7 +239,7 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 	}
 
 	var inboxCount int64
-	if err := gormDB.Model(&model.SysEventInbox{}).Count(&inboxCount).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox WHERE delete_time IS NULL").Scan(&inboxCount); err != nil {
 		t.Fatalf("查询收件箱失败: %v", err)
 	}
 	if inboxCount != 0 {
@@ -256,8 +256,8 @@ func TestReceiverMovesToInboxDlqAfterRetryExhausted(t *testing.T) {
 
 // TestReceiverRetryCountSharedAcrossReceivers 验证分区换到另一个接收器后失败次数继续累加
 func TestReceiverRetryCountSharedAcrossReceivers(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventInbox{}, model.SysEventInboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -276,9 +276,9 @@ func TestReceiverRetryCountSharedAcrossReceivers(t *testing.T) {
 			t.Fatalf("创建雪花 ID 生成器失败: %v", genErr)
 		}
 		return NewReceiver(
-			repo.NewInboxRepo(gormDB),
-			repo.NewInboxDlqRepo(gormDB),
-			tx.NewLocalRunner(gormDB),
+			repo.NewInboxRepo(poolDB),
+			repo.NewInboxDlqRepo(poolDB),
+			tx.NewLocalRunner(poolDB),
 			factory,
 			redisSvc,
 			runtime,
@@ -306,7 +306,7 @@ func TestReceiverRetryCountSharedAcrossReceivers(t *testing.T) {
 	}
 
 	var count int64
-	if err := gormDB.Model(&model.SysEventInboxDlq{}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox_dlq WHERE delete_time IS NULL").Scan(&count); err != nil {
 		t.Fatalf("查询收件箱死信失败: %v", err)
 	}
 	if count != 1 {
@@ -316,8 +316,8 @@ func TestReceiverRetryCountSharedAcrossReceivers(t *testing.T) {
 
 // TestReceiverRetryCountRedisFailureStaysRetry 验证计数写入失败时不进死信、不提交
 func TestReceiverRetryCountRedisFailureStaysRetry(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventInbox{}, model.SysEventInboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -335,9 +335,9 @@ func TestReceiverRetryCountRedisFailureStaysRetry(t *testing.T) {
 		t.Fatalf("创建雪花 ID 生成器失败: %v", err)
 	}
 	receiver := NewReceiver(
-		repo.NewInboxRepo(gormDB),
-		repo.NewInboxDlqRepo(gormDB),
-		tx.NewLocalRunner(gormDB),
+		repo.NewInboxRepo(poolDB),
+		repo.NewInboxDlqRepo(poolDB),
+		tx.NewLocalRunner(poolDB),
 		factory,
 		yomiredis.NewRedisHelper(dead),
 		cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 0},
@@ -357,7 +357,7 @@ func TestReceiverRetryCountRedisFailureStaysRetry(t *testing.T) {
 	}
 
 	var count int64
-	if err := gormDB.Model(&model.SysEventInboxDlq{}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox_dlq WHERE delete_time IS NULL").Scan(&count); err != nil {
 		t.Fatalf("查询收件箱死信失败: %v", err)
 	}
 	if count != 0 {
@@ -367,8 +367,8 @@ func TestReceiverRetryCountRedisFailureStaysRetry(t *testing.T) {
 
 // TestCanceledFailureDoesNotConsumeRetryBudget 验证停机或重平衡造成的取消不消耗重试额度
 func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventInbox{}, model.SysEventInboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -383,9 +383,9 @@ func TestCanceledFailureDoesNotConsumeRetryBudget(t *testing.T) {
 		t.Fatalf("创建雪花 ID 生成器失败: %v", err)
 	}
 	receiver := NewReceiver(
-		repo.NewInboxRepo(gormDB),
-		repo.NewInboxDlqRepo(gormDB),
-		tx.NewLocalRunner(gormDB),
+		repo.NewInboxRepo(poolDB),
+		repo.NewInboxDlqRepo(poolDB),
+		tx.NewLocalRunner(poolDB),
 		factory,
 		yomiredis.NewRedisHelper(client),
 		cfg.Runtime{ServiceName: "svc", InboxDlqMaxRetry: 1},
@@ -433,15 +433,21 @@ type scriptRedis struct {
 }
 
 func (scriptRedis) OpsStr4Set(context.Context, string, string, time.Duration) error { return nil }
-func (scriptRedis) OpsStr4SetNoTTL(context.Context, string, string) error           { return nil }
+
+func (scriptRedis) OpsStr4SetNoTTL(context.Context, string, string) error { return nil }
+
 func (scriptRedis) OpsStr4SetJSON(context.Context, string, any, time.Duration) error {
 	return nil
 }
+
 func (scriptRedis) OpsStr4SetJSONNoTTL(context.Context, string, any) error { return nil }
+
 func (scriptRedis) OpsStr4Get(context.Context, string) (string, bool, error) {
 	return "", false, nil
 }
+
 func (scriptRedis) OpsStr4GetJSON(context.Context, string, any) (bool, error) { return false, nil }
+
 func (scriptRedis) OpsHash4Set(context.Context, string, map[string]any, time.Duration) error {
 	return nil
 }
@@ -453,7 +459,9 @@ func (scriptRedis) OpsHash4Get(context.Context, string, string) (string, bool, e
 func (scriptRedis) OpsHash4GetAll(context.Context, string) (map[string]string, bool, error) {
 	return nil, false, nil
 }
+
 func (s scriptRedis) OpsKey4Delete(context.Context, ...string) error { return s.delErr }
+
 func (scriptRedis) OpsKey4Exists(context.Context, string) (bool, error) {
 	return false, nil
 }
@@ -461,8 +469,11 @@ func (scriptRedis) OpsKey4Exists(context.Context, string) (bool, error) {
 func (scriptRedis) OpsKey4Expire(context.Context, string, time.Duration) (bool, error) {
 	return false, nil
 }
-func (scriptRedis) OpsSet4Add(context.Context, string, ...string) error    { return nil }
+
+func (scriptRedis) OpsSet4Add(context.Context, string, ...string) error { return nil }
+
 func (scriptRedis) OpsSet4Remove(context.Context, string, ...string) error { return nil }
+
 func (s scriptRedis) OpsScript4Eval(context.Context, string, []string, ...any) (any, error) {
 	return s.result, s.evalErr
 }
@@ -470,6 +481,7 @@ func (s scriptRedis) OpsScript4Eval(context.Context, string, []string, ...any) (
 func (scriptRedis) OpsRateLimit4Allow(context.Context, string, int64, int64, time.Duration) (bool, error) {
 	return false, nil
 }
+
 func (scriptRedis) OpsSet4Members(context.Context, string) ([]string, error) { return nil, nil }
 
 type failIDGen struct{}
@@ -556,7 +568,7 @@ func TestReceiverChildTimeoutHonorsZeroRetryBudget(t *testing.T) {
 		}
 	}
 	var dead model.SysEventInboxDlq
-	if err := db.First(&dead).Error; err != nil || dead.EventID != "slow" || dead.RetryCount != 0 {
+	if err := dbtest.Read(db, &dead, "delete_time IS NULL"); err != nil || dead.EventID != "slow" || dead.RetryCount != 0 {
 		t.Fatalf("超时事件死信错误: %+v %v", dead, err)
 	}
 	if exists, err := r.inboxRepo.Exists(ctx, "svc", "next"); err != nil || !exists {

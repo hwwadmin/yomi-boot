@@ -3,6 +3,7 @@ package logger
 import (
 	"context"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -11,30 +12,15 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
-
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
 
-const (
-	colorCyan        = "\033[36m"
-	colorYellow      = "\033[33m"
-	colorGray        = "\033[90m"
-	colorBrightGreen = "\033[92m"
-	colorReset       = "\033[0m"
-)
-
-// callerSkip 日志调用者跳过层级，补偿 component/core/logger、log.go 中 write/get 等包装层
-const callerSkip = 2
-
-// Logger 持有分流后的 zap logger 与异步 sink / 文件滚动器
+// Logger 管理各级日志的输出、异步队列及文件生命周期。
 type Logger struct {
 	closeOnce sync.Once
 	closeErr  error
-	access    *zap.Logger
-	info      *zap.Logger
-	errorL    *zap.Logger
-	debug     *zap.Logger
+	files     map[Level]slog.Handler
+	console   slog.Handler
+	location  *time.Location
 	maskSvc   *masking.Service
 	rotators  []*FileRotator // rotators 是全部文件滚动器，停机时 flush 后 sync+close
 	sinks     []*asyncSink   // sinks 是全部异步 sink，停机时统一 flush/stop
@@ -149,11 +135,6 @@ func (hub *Logger) Close() error {
 	return hub.closeErr
 }
 
-type logClock struct{ location *time.Location }
-
-func (c logClock) Now() time.Time                       { return time.Now().In(c.location) }
-func (logClock) NewTicker(d time.Duration) *time.Ticker { return time.NewTicker(d) }
-
 // newLogHub 构建控制台 + 四文件分流的日志枢纽
 func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*Logger, error) {
 	location := time.Local
@@ -164,36 +145,23 @@ func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*
 		}
 		location = loc
 	}
-	clock := zap.WithClock(logClock{location})
-	fileLevel := parseLevel(cfg.Level, zapcore.InfoLevel)
-
-	hub := &Logger{cfg: cfg, maskSvc: maskSvc}
-	queueSize := cfg.AsyncQueueSize
-
-	// 控制台关闭时不构建 consoleCore，所有 Tee 仅挂文件 core；
-	// 控制台等级跟随 level，debug 日志仅 level=debug 时上控制台
-	var consoleCore zapcore.Core
-	if cfg.ConsoleEnabledOrDefault() {
-		var consoleWriter io.Writer = &colorConsoleWriter{w: os.Stdout}
+	minLevel := parseLevel(cfg.Level, slog.LevelInfo)
+	hub := &Logger{cfg: cfg, maskSvc: maskSvc, files: make(map[Level]slog.Handler), location: location}
+	writer := func(name string, w io.Writer) io.Writer {
 		if cfg.AsyncEnabledOrDefault() {
-			consoleWriter = hub.addSink("console", consoleWriter, queueSize)
+			return hub.addSink(name, w, cfg.AsyncQueueSize)
 		}
-		consoleCore = newConsoleCore(consoleWriter, levelEnablerFrom(fileLevel))
+		return w
 	}
-
-	commonFields := []zap.Field{
-		zap.String("service", serviceName),
-		zap.String("env", env),
-	}
+	attrs := []slog.Attr{slog.String("service", serviceName), slog.String("env", env)}
 	for k, v := range cfg.Fields {
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
-		if key == "" || val == "" {
-			continue
+		if k, v = strings.TrimSpace(k), strings.TrimSpace(v); k != "" && v != "" {
+			attrs = append(attrs, slog.String(k, v))
 		}
-		commonFields = append(commonFields, zap.String(key, val))
 	}
-
+	if cfg.ConsoleEnabledOrDefault() {
+		hub.console = newConsoleHandler(writer("console", &consoleWriter{w: os.Stdout}), minLevel).WithAttrs(attrs)
+	}
 	makeRot := func(logType string) (*FileRotator, error) {
 		return NewFileRotator(RotatorOptions{
 			RootDir:       cfg.Dir,
@@ -207,72 +175,27 @@ func newLogHub(serviceName, env string, cfg Config, maskSvc *masking.Service) (*
 		})
 	}
 
-	accessRot, err := makeRot(LogTypeAccess)
-	if err != nil {
-		// 控制台 sink 已启动；失败必须先停掉，再把错误交回启动流程
-		hub.abort()
-		return nil, errors.Wrap(err, "初始化 access 日志失败")
-	}
-	hub.rotators = append(hub.rotators, accessRot)
-	infoRot, err := makeRot(LogTypeInfo)
-	if err != nil {
-		hub.abort()
-		return nil, errors.Wrap(err, "初始化 info 日志失败")
-	}
-	hub.rotators = append(hub.rotators, infoRot)
-	errorRot, err := makeRot(LogTypeError)
-	if err != nil {
-		hub.abort()
-		return nil, errors.Wrap(err, "初始化 error 日志失败")
-	}
-	hub.rotators = append(hub.rotators, errorRot)
-
-	// wrapSink 按异步开关包装文件目标；异步关闭时直连（同步直写语义）
-	wrapSink := func(logType string, rot *FileRotator) io.Writer {
-		if !cfg.AsyncEnabledOrDefault() {
-			return rot
+	for _, level := range []Level{LevelAccess, LevelInfo, LevelError, LevelDebug} {
+		if level == LevelDebug && minLevel > slog.LevelDebug {
+			continue
 		}
-		return hub.addSink(logType, rot, queueSize)
-	}
-
-	accessCores := []zapcore.Core{
-		newJSONFileCore(wrapSink(LogTypeAccess, accessRot), exactLevel(zapcore.InfoLevel), LogTypeAccess),
-	}
-	if cfg.Access.ToConsole && consoleCore != nil {
-		accessCores = append(accessCores, consoleCore)
-	}
-	hub.access = zap.New(zapcore.NewTee(accessCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
-
-	infoFileEnabler := andLevel(infoOrWarnLevel(), levelEnablerFrom(fileLevel))
-	infoCores := []zapcore.Core{newJSONFileCore(wrapSink(LogTypeInfo, infoRot), infoFileEnabler, LogTypeInfo)}
-	if consoleCore != nil {
-		infoCores = append(infoCores, consoleCore)
-	}
-	hub.info = zap.New(zapcore.NewTee(infoCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
-
-	errorCores := []zapcore.Core{newJSONFileCore(wrapSink(LogTypeError, errorRot), errorAndAbove(), LogTypeError)}
-	if consoleCore != nil {
-		errorCores = append(errorCores, consoleCore)
-	}
-	hub.errorL = zap.New(zapcore.NewTee(errorCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
-
-	if fileLevel <= zapcore.DebugLevel {
-		debugRot, err := makeRot(LogTypeDebug)
+		name := string(level)
+		rot, err := makeRot(name)
 		if err != nil {
 			hub.abort()
-			return nil, errors.Wrap(err, "初始化 debug 日志失败")
+			return nil, errors.Wrap(err, "初始化 %s 日志失败", name)
 		}
-		hub.rotators = append(hub.rotators, debugRot)
-		debugCores := []zapcore.Core{newJSONFileCore(wrapSink(LogTypeDebug, debugRot), exactLevel(zapcore.DebugLevel), LogTypeDebug)}
-		if consoleCore != nil {
-			debugCores = append(debugCores, consoleCore)
+		hub.rotators = append(hub.rotators, rot)
+		threshold := minLevel
+		if level == LevelAccess {
+			threshold = slog.LevelInfo
 		}
-		hub.debug = zap.New(zapcore.NewTee(debugCores...), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
-	} else {
-		// level 高于 debug 时 debug 日志无处输出；保留空 logger 维持调用方 nil 安全
-		hub.debug = zap.New(zapcore.NewTee(), clock, zap.AddCaller(), zap.AddCallerSkip(callerSkip)).With(commonFields...)
+		h := slog.NewJSONHandler(writer(name, rot), &slog.HandlerOptions{
+			Level: threshold, AddSource: true, ReplaceAttr: logAttribute,
+		}).WithAttrs([]slog.Attr{slog.String("log_type", name)}).WithAttrs(attrs)
+		hub.files[level] = h
 	}
-
+	hub.files[LevelWarn] = hub.files[LevelInfo]
 	return hub, nil
 }
 
@@ -293,104 +216,29 @@ func (h *Logger) abort() {
 	}
 }
 
-// newConsoleCore 创建控制台彩色文本输出 core
-func newConsoleCore(writer io.Writer, level zapcore.LevelEnabler) zapcore.Core {
-	encCfg := zap.NewDevelopmentEncoderConfig()
-	encCfg.EncodeTime = colorTimeEncoder
-	encCfg.EncodeLevel = zapcore.CapitalColorLevelEncoder
-	encCfg.EncodeCaller = colorCallerEncoder
-	encCfg.EncodeName = colorNameEncoder
-	return zapcore.NewCore(
-		newTracingConsoleEncoder(encCfg),
-		zapcore.AddSync(writer),
-		level,
-	)
-}
-
-// newJSONFileCore 创建带 log_type 字段的 NDJSON 文件 core（ELK 字段合同）
-func newJSONFileCore(writer io.Writer, level zapcore.LevelEnabler, logType string) zapcore.Core {
-	encCfg := zap.NewProductionEncoderConfig()
-	encCfg.TimeKey = "time"
-	encCfg.MessageKey = "message"
-	encCfg.LevelKey = "level"
-	encCfg.EncodeLevel = zapcore.LowercaseLevelEncoder
-	encCfg.EncodeTime = zapcore.ISO8601TimeEncoder
-	core := zapcore.NewCore(
-		zapcore.NewJSONEncoder(encCfg),
-		zapcore.AddSync(writer),
-		level,
-	)
-	return core.With([]zap.Field{zap.String("log_type", logType)})
-}
-
-// parseLevel 将级别字符串解析为 zapcore.Level，无法识别时返回 defaultLevel
-func parseLevel(levelText string, defaultLevel zapcore.Level) zapcore.Level {
+// parseLevel 将级别字符串解析为 slog.Level，无法识别时返回 defaultLevel
+func parseLevel(levelText string, defaultLevel slog.Level) slog.Level {
 	switch strings.ToLower(strings.TrimSpace(levelText)) {
 	case "debug":
-		return zapcore.DebugLevel
+		return slog.LevelDebug
 	case "info":
-		return zapcore.InfoLevel
+		return slog.LevelInfo
 	case "warn", "warning":
-		return zapcore.WarnLevel
+		return slog.LevelWarn
 	case "error":
-		return zapcore.ErrorLevel
+		return slog.LevelError
 	default:
 		return defaultLevel
 	}
 }
 
-// exactLevel 仅放行指定级别
-func exactLevel(level zapcore.Level) zapcore.LevelEnabler {
-	return zap.LevelEnablerFunc(func(l zapcore.Level) bool { return l == level })
-}
-
-// infoOrWarnLevel 放行 Info 与 Warn（写入 info 文件）
-func infoOrWarnLevel() zapcore.LevelEnabler {
-	return zap.LevelEnablerFunc(func(l zapcore.Level) bool {
-		return l == zapcore.InfoLevel || l == zapcore.WarnLevel
-	})
-}
-
-// errorAndAbove 放行 Error 及以上
-func errorAndAbove() zapcore.LevelEnabler {
-	return zap.LevelEnablerFunc(func(l zapcore.Level) bool { return l >= zapcore.ErrorLevel })
-}
-
-// levelEnablerFrom 放行不低于 min 的级别
-func levelEnablerFrom(min zapcore.Level) zapcore.LevelEnabler {
-	return zap.LevelEnablerFunc(func(l zapcore.Level) bool { return l >= min })
-}
-
-// andLevel 同时满足两个 LevelEnabler
-func andLevel(a, b zapcore.LevelEnabler) zapcore.LevelEnabler {
-	return zap.LevelEnablerFunc(func(l zapcore.Level) bool { return a.Enabled(l) && b.Enabled(l) })
-}
-
-// colorTimeEncoder 输出带青色的时间
-func colorTimeEncoder(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
-	enc.AppendString(colorCyan + t.Format("2006-01-02T15:04:05.000-0700") + colorReset)
-}
-
-// colorCallerEncoder 输出带黄色的调用者路径
-func colorCallerEncoder(caller zapcore.EntryCaller, enc zapcore.PrimitiveArrayEncoder) {
-	enc.AppendString(colorYellow + caller.TrimmedPath() + colorReset)
-}
-
-// colorNameEncoder 输出带灰色的 logger 名称
-func colorNameEncoder(name string, enc zapcore.PrimitiveArrayEncoder) {
-	if name == "" {
-		return
-	}
-	enc.AppendString(colorGray + name + colorReset)
-}
-
-// colorConsoleWriter 控制台 Writer 包装，便于统一错误包装
-type colorConsoleWriter struct {
+// consoleWriter 控制台 Writer 包装，便于统一错误包装
+type consoleWriter struct {
 	w io.Writer
 }
 
 // Write 写入控制台
-func (c *colorConsoleWriter) Write(p []byte) (int, error) {
+func (c *consoleWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	if err != nil {
 		return n, errors.Wrap(err, "写入控制台日志失败")

@@ -7,9 +7,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	sharederr "github.com/hwwadmin/yomi-boot/component/core/shared/error"
-
-	"github.com/gin-gonic/gin"
-	ginjson "github.com/gin-gonic/gin/codec/json"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 )
 
 // DefaultEncoder 当前 API 风格的预制 Encoder。请求未指定编码器时使用此实现。
@@ -29,7 +27,7 @@ type defaultBody struct {
 
 // EncodeSuccess 编码成功响应（code=OK）。
 // 分页等业务载荷形状由业务出参决定，随 data 落地。
-func (enc DefaultEncoder) EncodeSuccess(c *gin.Context, data any) {
+func (enc DefaultEncoder) EncodeSuccess(w http.ResponseWriter, req *http.Request, data any) {
 	body := map[string]any{
 		"code":      "OK",
 		"msg":       "success",
@@ -38,23 +36,22 @@ func (enc DefaultEncoder) EncodeSuccess(c *gin.Context, data any) {
 	if data != nil {
 		body["data"] = data
 	}
-	// Gin 渲染失败只记录 c.Errors，不触发 Recovery。先编码，避免返回空的成功响应。
-	raw, err := ginjson.API.Marshal(body)
+	// 先编码再写入响应，避免编码失败时发送空的成功响应。
+	raw, err := json.Marshal(body)
 	if err != nil {
-		_ = c.Error(err)
-		c.Abort()
-		if !c.Writer.Written() {
-			enc.EncodeFailure(c, sharederr.ErrInternal)
+		if !httputil.Written(w) {
+			enc.EncodeFailure(w, req, sharederr.ErrInternal)
 		}
 		return
 	}
-	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(raw)
 }
 
 // EncodeFailure 编码失败响应；code/msg 直接来自 err。
-func (DefaultEncoder) EncodeFailure(c *gin.Context, err error) {
+func (DefaultEncoder) EncodeFailure(w http.ResponseWriter, req *http.Request, err error) {
 	code, msg := wireFromErr(err)
-	c.JSON(http.StatusOK, map[string]any{
+	httputil.JSON(w, http.StatusOK, map[string]any{
 		"code":      code,
 		"msg":       msg,
 		"timestamp": time.Now().UnixMilli(),

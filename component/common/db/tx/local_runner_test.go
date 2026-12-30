@@ -10,31 +10,30 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
-
-	"gorm.io/gorm"
 )
 
 // TestLocalRunner_Run_CommitAndRollback 验证事务提交与回滚行为
 func TestLocalRunner_Run_CommitAndRollback(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
 	type countRow struct {
-		C int64 `gorm:"column:c"`
+		C int64 `db:"c"`
 	}
 
-	runner := NewLocalRunner(gormDB)
+	runner := NewLocalRunner(poolDB)
 	ctx := context.Background()
 
 	err := runner.Run(ctx, func(txCtx context.Context) error {
-		return Exec(txCtx, gormDB).Create(&txTestModel{ID: 1, Name: "committed"}).Error
+		_, err := Exec(txCtx, poolDB).ExecContext(txCtx, "INSERT INTO tx_test_model VALUES(?,?)", 1, "committed")
+		return err
 	})
 	if err != nil {
 		t.Fatalf("提交事务失败: %v", err)
 	}
 
 	var committed countRow
-	if err := gormDB.Raw("SELECT COUNT(*) AS c FROM tx_test_model WHERE id = ?", 1).Scan(&committed).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) AS c FROM tx_test_model WHERE id = ?", 1).Scan(&committed.C); err != nil {
 		t.Fatalf("查询提交结果失败: %v", err)
 	}
 	if committed.C != 1 {
@@ -42,7 +41,7 @@ func TestLocalRunner_Run_CommitAndRollback(t *testing.T) {
 	}
 
 	rollbackErr := runner.Run(ctx, func(txCtx context.Context) error {
-		if err := Exec(txCtx, gormDB).Create(&txTestModel{ID: 2, Name: "rolled-back"}).Error; err != nil {
+		if _, err := Exec(txCtx, poolDB).ExecContext(txCtx, "INSERT INTO tx_test_model VALUES(?,?)", 2, "rolled-back"); err != nil {
 			return err
 		}
 		return context.Canceled
@@ -52,7 +51,7 @@ func TestLocalRunner_Run_CommitAndRollback(t *testing.T) {
 	}
 
 	var rolledBack countRow
-	if err := gormDB.Raw("SELECT COUNT(*) AS c FROM tx_test_model WHERE id = ?", 2).Scan(&rolledBack).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) AS c FROM tx_test_model WHERE id = ?", 2).Scan(&rolledBack.C); err != nil {
 		t.Fatalf("查询回滚结果失败: %v", err)
 	}
 	if rolledBack.C != 0 {
@@ -62,18 +61,19 @@ func TestLocalRunner_Run_CommitAndRollback(t *testing.T) {
 
 // TestLocalRunner_Run_NestedCommit 验证嵌套 Run 复用同一事务，内外层写入随外层一并提交
 func TestLocalRunner_Run_NestedCommit(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
-	runner := NewLocalRunner(gormDB)
+	runner := NewLocalRunner(poolDB)
 	ctx := context.Background()
 
 	err := runner.Run(ctx, func(outerCtx context.Context) error {
-		if err := Exec(outerCtx, gormDB).Create(&txTestModel{ID: 11, Name: "outer"}).Error; err != nil {
+		if _, err := Exec(outerCtx, poolDB).ExecContext(outerCtx, "INSERT INTO tx_test_model VALUES(?,?)", 11, "outer"); err != nil {
 			return err
 		}
 		return runner.Run(outerCtx, func(innerCtx context.Context) error {
-			return Exec(innerCtx, gormDB).Create(&txTestModel{ID: 12, Name: "inner"}).Error
+			_, err := Exec(innerCtx, poolDB).ExecContext(innerCtx, "INSERT INTO tx_test_model VALUES(?,?)", 12, "inner")
+			return err
 		})
 	})
 	if err != nil {
@@ -81,7 +81,7 @@ func TestLocalRunner_Run_NestedCommit(t *testing.T) {
 	}
 
 	var count int64
-	if err := gormDB.Model(&txTestModel{}).Where("id IN ?", []int64{11, 12}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM tx_test_model WHERE 1=1 AND id IN (?,?)", 11, 12).Scan(&count); err != nil {
 		t.Fatalf("查询提交结果失败: %v", err)
 	}
 	if count != 2 {
@@ -91,18 +91,19 @@ func TestLocalRunner_Run_NestedCommit(t *testing.T) {
 
 // TestLocalRunner_Run_NestedRollback 验证嵌套 Run 不新开事务：外层回滚时内层写入一并回滚
 func TestLocalRunner_Run_NestedRollback(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
-	runner := NewLocalRunner(gormDB)
+	runner := NewLocalRunner(poolDB)
 	ctx := context.Background()
 
 	err := runner.Run(ctx, func(outerCtx context.Context) error {
-		if err := Exec(outerCtx, gormDB).Create(&txTestModel{ID: 21, Name: "outer"}).Error; err != nil {
+		if _, err := Exec(outerCtx, poolDB).ExecContext(outerCtx, "INSERT INTO tx_test_model VALUES(?,?)", 21, "outer"); err != nil {
 			return err
 		}
 		if err := runner.Run(outerCtx, func(innerCtx context.Context) error {
-			return Exec(innerCtx, gormDB).Create(&txTestModel{ID: 22, Name: "inner"}).Error
+			_, err := Exec(innerCtx, poolDB).ExecContext(innerCtx, "INSERT INTO tx_test_model VALUES(?,?)", 22, "inner")
+			return err
 		}); err != nil {
 			return err
 		}
@@ -113,7 +114,7 @@ func TestLocalRunner_Run_NestedRollback(t *testing.T) {
 	}
 
 	var count int64
-	if err := gormDB.Model(&txTestModel{}).Where("id IN ?", []int64{21, 22}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM tx_test_model WHERE 1=1 AND id IN (?,?)", 21, 22).Scan(&count); err != nil {
 		t.Fatalf("查询回滚结果失败: %v", err)
 	}
 	if count != 0 {
@@ -123,22 +124,23 @@ func TestLocalRunner_Run_NestedRollback(t *testing.T) {
 
 // TestExec_AppliesCallerCtxInsideTx 验证事务内 Exec 使用调用方 ctx：已取消的 ctx 不得写库
 func TestExec_AppliesCallerCtxInsideTx(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
-	runner := NewLocalRunner(gormDB)
+	runner := NewLocalRunner(poolDB)
 
 	err := runner.Run(context.Background(), func(txCtx context.Context) error {
 		canceled, cancel := context.WithCancel(txCtx)
 		cancel()
-		return Exec(canceled, gormDB).Create(&txTestModel{ID: 31, Name: "canceled"}).Error
+		_, err := Exec(canceled, poolDB).ExecContext(canceled, "INSERT INTO tx_test_model VALUES(?,?)", 31, "canceled")
+		return err
 	})
 	if err == nil {
 		t.Fatal("事务内使用已取消的 ctx 仍写入成功")
 	}
 
 	var count int64
-	if err := gormDB.Model(&txTestModel{}).Where("id = ?", 31).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM tx_test_model WHERE 1=1 AND id = ?", 31).Scan(&count); err != nil {
 		t.Fatalf("查询回滚结果失败: %v", err)
 	}
 	if count != 0 {
@@ -148,18 +150,19 @@ func TestExec_AppliesCallerCtxInsideTx(t *testing.T) {
 
 // TestLocalRunner_RunAutonomous_OuterRollbackKeepsWrite 验证自治事务独立提交：外层回滚不撤销自治写入
 func TestLocalRunner_RunAutonomous_OuterRollbackKeepsWrite(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
-	runner := NewLocalRunner(gormDB)
+	runner := NewLocalRunner(poolDB)
 	ctx := context.Background()
 
 	err := runner.Run(ctx, func(txCtx context.Context) error {
-		if err := Exec(txCtx, gormDB).Create(&txTestModel{ID: 41, Name: "outer"}).Error; err != nil {
+		if _, err := Exec(txCtx, poolDB).ExecContext(txCtx, "INSERT INTO tx_test_model VALUES(?,?)", 41, "outer"); err != nil {
 			return err
 		}
 		if err := runner.RunAutonomous(txCtx, 0, func(actx context.Context) error {
-			return Exec(actx, gormDB).Create(&txTestModel{ID: 42, Name: "autonomous"}).Error
+			_, err := Exec(actx, poolDB).ExecContext(actx, "INSERT INTO tx_test_model VALUES(?,?)", 42, "autonomous")
+			return err
 		}); err != nil {
 			return err
 		}
@@ -170,7 +173,7 @@ func TestLocalRunner_RunAutonomous_OuterRollbackKeepsWrite(t *testing.T) {
 	}
 
 	var rows []txTestModel
-	if err := gormDB.Where("id IN ?", []int64{41, 42}).Find(&rows).Error; err != nil {
+	if err := dbtest.Read(poolDB, &rows, "1=1 AND id IN (?,?)", 41, 42); err != nil {
 		t.Fatalf("查询结果失败: %v", err)
 	}
 	if len(rows) != 1 || rows[0].ID != 42 {
@@ -180,16 +183,17 @@ func TestLocalRunner_RunAutonomous_OuterRollbackKeepsWrite(t *testing.T) {
 
 // TestLocalRunner_RunAutonomous_IgnoresCanceledCtx 验证自治事务不随调用方取消：取消后仍提交
 func TestLocalRunner_RunAutonomous_IgnoresCanceledCtx(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
-	runner := NewLocalRunner(gormDB)
+	runner := NewLocalRunner(poolDB)
 
 	err := runner.Run(context.Background(), func(txCtx context.Context) error {
 		canceled, cancel := context.WithCancel(txCtx)
 		cancel()
 		return runner.RunAutonomous(canceled, 0, func(actx context.Context) error {
-			return Exec(actx, gormDB).Create(&txTestModel{ID: 51, Name: "autonomous"}).Error
+			_, err := Exec(actx, poolDB).ExecContext(actx, "INSERT INTO tx_test_model VALUES(?,?)", 51, "autonomous")
+			return err
 		})
 	})
 	if err != nil {
@@ -197,7 +201,7 @@ func TestLocalRunner_RunAutonomous_IgnoresCanceledCtx(t *testing.T) {
 	}
 
 	var count int64
-	if err := gormDB.Model(&txTestModel{}).Where("id = ?", 51).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM tx_test_model WHERE 1=1 AND id = ?", 51).Scan(&count); err != nil {
 		t.Fatalf("查询结果失败: %v", err)
 	}
 	if count != 1 {
@@ -205,41 +209,46 @@ func TestLocalRunner_RunAutonomous_IgnoresCanceledCtx(t *testing.T) {
 	}
 }
 
-// TestLocalRunner_RunAutonomous_RejectsTransactionRoot 验证用事务对象构造的 LocalRunner 拒绝自治事务
-func TestLocalRunner_RunAutonomous_RejectsTransactionRoot(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
-	defer cleanup()
-
-	runner := NewLocalRunner(gormDB)
-
-	err := runner.Run(context.Background(), func(txCtx context.Context) error {
-		gtx, ok := FromContext(txCtx, gormDB)
-		if !ok {
-			t.Fatal("期望上下文中存在事务")
+// SQL 事务对象不能作为根连接池，自治事务必须拥有独立的 *sql.Tx。
+func TestLocalRunnerAutonomousHasOwnTransaction(t *testing.T) {
+	pool, done := dbtest.New(t)
+	defer done()
+	runner := NewLocalRunner(pool)
+	err := runner.Run(t.Context(), func(ctx context.Context) error {
+		outer, err := Require(ctx, pool)
+		if err != nil {
+			return err
 		}
-		return NewLocalRunner(gtx).RunAutonomous(txCtx, 0, func(context.Context) error {
+		return runner.RunAutonomous(ctx, 0, func(inner context.Context) error {
+			active, err := Require(inner, pool)
+			if err != nil {
+				return err
+			}
+			if active == outer {
+				t.Fatal("自治事务复用了外层事务")
+			}
 			return nil
 		})
 	})
-	if err == nil {
-		t.Fatal("用事务对象构造的 LocalRunner 应拒绝自治事务")
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
 // TestExec_ScopesTransactionByRoot 验证事务按数据源根句柄隔离：A 库事务不会被 B 库读取
 func TestExec_ScopesTransactionByRoot(t *testing.T) {
-	gormA, cleanupA := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolA, cleanupA := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanupA()
-	gormB, cleanupB := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolB, cleanupB := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanupB()
 
-	runnerA := NewLocalRunner(gormA)
+	runnerA := NewLocalRunner(poolA)
 
 	err := runnerA.Run(context.Background(), func(txCtx context.Context) error {
-		if _, ok := FromContext(txCtx, gormB); ok {
+		if _, ok := FromContext(txCtx, poolB); ok {
 			t.Fatal("B 库不应读到 A 库的事务")
 		}
-		if _, ok := FromContext(txCtx, gormA); !ok {
+		if _, ok := FromContext(txCtx, poolA); !ok {
 			t.Fatal("A 库应读到自己的事务")
 		}
 		return nil
@@ -251,15 +260,15 @@ func TestExec_ScopesTransactionByRoot(t *testing.T) {
 
 // TestExec_OutsideTxWritesOnRoot 验证不在事务中时 Exec 直接使用数据源根句柄
 func TestExec_OutsideTxWritesOnRoot(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
-	if err := Exec(context.Background(), gormDB).Create(&txTestModel{ID: 61, Name: "outside"}).Error; err != nil {
+	if _, err := Exec(context.Background(), poolDB).ExecContext(context.Background(), "INSERT INTO tx_test_model VALUES(?,?)", 61, "outside"); err != nil {
 		t.Fatalf("事务外写入失败: %v", err)
 	}
 
 	var count int64
-	if err := gormDB.Model(&txTestModel{}).Where("id = ?", 61).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM tx_test_model WHERE 1=1 AND id = ?", 61).Scan(&count); err != nil {
 		t.Fatalf("查询写入结果失败: %v", err)
 	}
 	if count != 1 {
@@ -267,10 +276,10 @@ func TestExec_OutsideTxWritesOnRoot(t *testing.T) {
 	}
 }
 
-// txTestModel 本地事务执行器单测用 GORM 模型
+// txTestModel 本地事务执行器单测用 SQL 模型
 type txTestModel struct {
-	ID   int64  `gorm:"column:id;primaryKey"`
-	Name string `gorm:"column:name"`
+	ID   int64  `db:"id"`
+	Name string `db:"name"`
 }
 
 // TableName 返回事务单测表名
@@ -280,10 +289,10 @@ func (txTestModel) TableName() string {
 
 // TestLocalRunner_InTx 验证事务绑定标记在事务内外的报告结果
 func TestLocalRunner_InTx(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer cleanup()
 
-	runner := NewLocalRunner(gormDB)
+	runner := NewLocalRunner(poolDB)
 	ctx := context.Background()
 	if runner.InTx(ctx) {
 		t.Fatal("事务外 InTx 应返回 false")
@@ -311,29 +320,29 @@ func TestNewLocalRunner_PanicsOnNil(t *testing.T) {
 
 // TestLocalRunner_RunAutonomous_NilStatement 验证未绑定连接池时自治事务报错
 func TestLocalRunner_RunAutonomous_NilStatement(t *testing.T) {
-	runner := &LocalRunner{root: &gorm.DB{}}
+	runner := &LocalRunner{root: nil}
 	err := runner.RunAutonomous(context.Background(), 0, func(context.Context) error { return nil })
 	if err == nil {
 		t.Fatal("未绑定连接池应返回错误")
 	}
 }
 
-func TestPoolBindingRecognizesAliasesWithoutSharingTransactions(t *testing.T) {
-	root, done := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+func TestPoolBindingIsolatesPools(t *testing.T) {
+	root, done := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer done()
-	other, closeOther := dbtest.New(t, dbtest.WithTables(txTestModel{}))
+	other, closeOther := dbtest.New(t, dbtest.WithSQL("CREATE TABLE tx_test_model(id BIGINT PRIMARY KEY,name varchar(80))"))
 	defer closeOther()
-	alias := root.Session(&gorm.Session{PrepareStmt: true})
+	alias := root
 	ctx := context.Background()
 	if HasPoolBinding(ctx, root) {
 		t.Fatal("裸上下文不应有绑定")
 	}
 	if err := NewLocalRunner(root).Run(ctx, func(outer context.Context) error {
 		if !HasPoolBinding(outer, alias) || HasPoolBinding(outer, other) {
-			t.Fatal("派生句柄与独立连接池判定错误")
+			t.Fatal("相同句柄与独立连接池判定错误")
 		}
-		if _, ok := FromContext(outer, alias); ok {
-			t.Fatal("不应按池共享事务")
+		if _, ok := FromContext(outer, alias); !ok {
+			t.Fatal("同一根句柄应复用事务")
 		}
 		return NewLocalRunner(other).Run(outer, func(inner context.Context) error {
 			if !HasPoolBinding(inner, alias) || !HasPoolBinding(inner, other) {

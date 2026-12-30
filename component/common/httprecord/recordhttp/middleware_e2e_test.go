@@ -1,7 +1,7 @@
-// HTTP 访问记录中间件的端到端测试：真实 gin 引擎 + 记录收集服务
+// HTTP 访问记录中间件的端到端测试：真实 HTTP 路由 + 记录收集服务
 //
 // @author zwei
-package ginrecord
+package recordhttp
 
 import (
 	"context"
@@ -13,12 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/common/token"
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 // stubApp 测试用应用上下文
@@ -83,10 +84,10 @@ func newTestMaskService(t *testing.T) *masking.Service {
 	return svc
 }
 
-// newTestEngine 构建带记录中间件的 gin 引擎与收集服务；mask 为注入的脱敏服务，nil 表示不脱敏
-func newTestEngine(t *testing.T, cfg httprecord.Config, svc accesslog.Service, mask *masking.Service) *gin.Engine {
+// newTestEngine 构建带记录中间件的 HTTP 路由与收集服务；mask 为注入的脱敏服务，nil 表示不脱敏
+func newTestEngine(t *testing.T, cfg httprecord.Config, svc accesslog.Service, mask *masking.Service) *httptestutil.Mux {
 	t.Helper()
-	engine := gin.New()
+	engine := httptestutil.New()
 	engine.Use(Middleware(svc, cfg, stubApp{}, mask, token.SessionIdentity))
 	return engine
 }
@@ -116,8 +117,8 @@ func TestMiddlewareCapturesFullRecord(t *testing.T) {
 		SkipPaths:          []string{"/health"},
 	}
 	engine := newTestEngine(t, cfg, rec, newTestMaskService(t))
-	engine.POST("/api/v1/login/:id", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"code": "OK", "msg": "success", "token": "resp-secret"})
+	engine.HandleFunc("POST /api/v1/login/{id}", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusOK, map[string]any{"code": "OK", "msg": "success", "token": "resp-secret"})
 	})
 
 	body := `{"name":"u","password":"p@ss","big":12345678901234567890}`
@@ -139,7 +140,7 @@ func TestMiddlewareCapturesFullRecord(t *testing.T) {
 	if record.TraceParent != "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" {
 		t.Fatalf("链路 ID 不符: %q", record.TraceParent)
 	}
-	if record.Method != http.MethodPost || record.Path != "/api/v1/login/42" || record.Route != "/api/v1/login/:id" {
+	if record.Method != http.MethodPost || record.Path != "/api/v1/login/42" || record.Route != "/api/v1/login/{id}" {
 		t.Fatalf("请求行不符: %+v", record)
 	}
 	if !strings.Contains(record.Query, "q=1") || strings.Contains(record.Query, "secret") {
@@ -179,15 +180,15 @@ func TestMiddlewareSkipsDisabledAndSkipPaths(t *testing.T) {
 		SkipPaths:         []string{"/health"},
 	}
 	engine := newTestEngine(t, cfg, rec, nil)
-	engine.GET("/health", func(c *gin.Context) { c.Status(http.StatusOK) })
-	engine.GET("/api/ping", func(c *gin.Context) { c.Status(http.StatusOK) })
+	engine.HandleFunc("GET /health", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusOK) })
+	engine.HandleFunc("GET /api/ping", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	// 总开关关闭
 	disabledRec := &recorderService{}
 	disabledCfg := cfg
 	disabledCfg.MiddlewareEnabled = false
 	disabledEngine := newTestEngine(t, disabledCfg, disabledRec, nil)
-	disabledEngine.GET("/api/ping", func(c *gin.Context) { c.Status(http.StatusOK) })
+	disabledEngine.HandleFunc("GET /api/ping", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/health/", nil))
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/health", nil))
@@ -215,8 +216,8 @@ func TestMiddlewareWithoutMasking(t *testing.T) {
 		RecordResponseBody: true,
 	}
 	engine := newTestEngine(t, cfg, rec, newTestMaskService(t))
-	engine.POST("/plain", func(c *gin.Context) {
-		c.String(http.StatusOK, "plain-body")
+	engine.HandleFunc("POST /plain", func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.WriteString(w, "plain-body")
 	})
 
 	req := authenticatedRequest(http.MethodPost, "/plain?token=raw-secret", `{"password":"raw-pass"}`)
@@ -256,8 +257,8 @@ func TestMiddlewareTruncationFlags(t *testing.T) {
 		MaxResponseBodySize: &four,
 	}
 	engine := newTestEngine(t, cfg, rec, nil)
-	engine.POST("/big", func(c *gin.Context) {
-		_, _ = c.Writer.Write([]byte("1234567890"))
+	engine.HandleFunc("POST /big", func(w http.ResponseWriter, req *http.Request) {
+		_, _ = w.Write([]byte("1234567890"))
 	})
 
 	engine.ServeHTTP(httptest.NewRecorder(), authenticatedRequest(http.MethodPost, "/big", "abcdefghij"))
@@ -277,7 +278,7 @@ func TestMiddlewareSafeInvokeRecoversPanic(t *testing.T) {
 	rec := &recorderService{panicOnHandle: true}
 	cfg := httprecord.Config{MiddlewareEnabled: true}
 	engine := newTestEngine(t, cfg, rec, nil)
-	engine.GET("/boom", func(c *gin.Context) { c.Status(http.StatusOK) })
+	engine.HandleFunc("GET /boom", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/boom", nil))
@@ -290,7 +291,7 @@ func TestMiddlewareSafeInvokeRecoversPanic(t *testing.T) {
 func TestMiddlewareNilService(t *testing.T) {
 	cfg := httprecord.Config{MiddlewareEnabled: true}
 	engine := newTestEngine(t, cfg, nil, nil)
-	engine.GET("/no-svc", func(c *gin.Context) { c.Status(http.StatusOK) })
+	engine.HandleFunc("GET /no-svc", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/no-svc", nil))
@@ -305,9 +306,9 @@ func TestMiddlewareRecordsBodyReadFailure(t *testing.T) {
 	cfg := httprecord.Config{MiddlewareEnabled: true, RecordRequestBody: true, RecordResponseBody: true}
 	engine := newTestEngine(t, cfg, rec, nil)
 	called := false
-	engine.POST("/api", func(c *gin.Context) {
+	engine.HandleFunc("POST /api", func(w http.ResponseWriter, req *http.Request) {
 		called = true
-		c.Status(http.StatusOK)
+		w.WriteHeader(http.StatusOK)
 	})
 
 	w := httptest.NewRecorder()
@@ -350,15 +351,17 @@ func TestMiddlewareOmitsBinaryBodies(t *testing.T) {
 				MaxResponseBodySize: &four,
 			}
 			engine := newTestEngine(t, cfg, rec, newTestMaskService(t))
-			engine.POST("/upload", func(c *gin.Context) {
-				got, err := io.ReadAll(c.Request.Body)
+			engine.HandleFunc("POST /upload", func(w http.ResponseWriter, req *http.Request) {
+				got, err := io.ReadAll(req.Body)
 				if err != nil {
 					t.Errorf("业务读取正文失败: %v", err)
 				}
 				if string(got) != raw {
 					t.Errorf("业务应读到原始正文 %q，实际 %q", raw, got)
 				}
-				c.Data(http.StatusCreated, "image/png", []byte("png-image-bytes"))
+				w.Header().Set("Content-Type", "image/png")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte("png-image-bytes"))
 			})
 
 			req := httptest.NewRequest(http.MethodPost, "/upload?q=1", strings.NewReader(raw))
@@ -396,8 +399,8 @@ func TestMiddlewareSkipsResponseCaptureWhenDisabled(t *testing.T) {
 		MaskSensitive:      true,
 	}
 	engine := newTestEngine(t, cfg, rec, newTestMaskService(t))
-	engine.POST("/meta", func(c *gin.Context) {
-		c.JSON(http.StatusCreated, gin.H{"code": "OK", "msg": "success", "password": "resp-secret"})
+	engine.HandleFunc("POST /meta", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusCreated, map[string]any{"code": "OK", "msg": "success", "password": "resp-secret"})
 	})
 
 	req := authenticatedRequest(http.MethodPost, "/meta", `{"password":"req-secret"}`)

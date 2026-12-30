@@ -124,7 +124,7 @@ func (r *Receiver) Receive(ctx context.Context, msg wire.Delivery, fn wire.Handl
 	}
 
 	// 在抢锁和重复查询前拒绝外层事务，避免未提交的 inbox 被当成已消费。
-	if _, bound := tx.FromContext(ctx, r.inboxRepo.DB); bound || r.txExecutor.InTx(ctx) || tx.IsTransaction(r.inboxRepo.DB) {
+	if _, bound := tx.FromContext(ctx, r.inboxRepo.DB); bound || r.txExecutor.InTx(ctx) {
 		logger.Error(ctx, "[消息队列事件]消费不能复用外层事务", "eventId", evt.EventID, "topic", evt.Topic)
 		return wire.Retry
 	}

@@ -2,38 +2,30 @@ package response
 
 import (
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/dto"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 )
-
-// newTestContext 构造测试用 gin 上下文
-func newTestContext(rec *httptest.ResponseRecorder) *gin.Context {
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
-	return c
-}
 
 func TestDefaultEncoderMarshalFailure(t *testing.T) {
 	enc := DefaultEncoder{}
 	for _, prefix := range []string{"", "already written"} {
 		w := httptest.NewRecorder()
-		c := newTestContext(w)
+		out := &httputil.Writer{ResponseWriter: w}
 		if prefix != "" {
-			if _, err := c.Writer.WriteString(prefix); err != nil {
+			if _, err := io.WriteString(out, prefix); err != nil {
 				t.Fatal(err)
 			}
 		}
-		enc.EncodeSuccess(c, math.NaN())
-		if !c.IsAborted() || c.Errors.Last() == nil {
-			t.Fatal("编码失败应保留错误并终止后续处理")
-		}
+		enc.EncodeSuccess(out, httptest.NewRequest("GET", "/", nil), math.NaN())
+
 		if prefix != "" {
 			if w.Body.String() != prefix {
 				t.Fatalf("已写出的响应不可再追加失败信封: %s", w.Body)
@@ -49,17 +41,15 @@ func TestDefaultEncoderMarshalFailure(t *testing.T) {
 
 // TestDefaultEncoder_SuccessAndFailure 验证成功与失败响应编码
 func TestDefaultEncoder_SuccessAndFailure(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	rec := httptest.NewRecorder()
-	(DefaultEncoder{}).EncodeSuccess(newTestContext(rec), map[string]string{"id": "1"})
+	(DefaultEncoder{}).EncodeSuccess(rec, httptest.NewRequest("GET", "/", nil), map[string]string{"id": "1"})
 	body := rec.Body.String()
 	if !strings.Contains(body, `"code":"OK"`) || !strings.Contains(body, `"msg":"success"`) {
 		t.Fatalf("成功响应: %s", body)
 	}
 
 	rec2 := httptest.NewRecorder()
-	(DefaultEncoder{}).EncodeFailure(newTestContext(rec2), errors.New("TOKEN_REQUIRED"))
+	(DefaultEncoder{}).EncodeFailure(rec2, httptest.NewRequest("GET", "/", nil), errors.New("TOKEN_REQUIRED"))
 	if !strings.Contains(rec2.Body.String(), `"code":"TOKEN_REQUIRED"`) {
 		t.Fatalf("失败响应: %s", rec2.Body.String())
 	}
@@ -88,10 +78,8 @@ func TestWireFromErr_NilAndBiz(t *testing.T) {
 
 // TestDefaultEncoder_PageUnderData 验证分页载荷整体落在 data 下，顶层不出现 total
 func TestDefaultEncoder_PageUnderData(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	rec := httptest.NewRecorder()
-	(DefaultEncoder{}).EncodeSuccess(newTestContext(rec), dto.NewPageOutput([]string{"a"}, 1))
+	(DefaultEncoder{}).EncodeSuccess(rec, httptest.NewRequest("GET", "/", nil), dto.NewPageOutput([]string{"a"}, 1))
 
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {

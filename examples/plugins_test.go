@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
@@ -31,11 +30,13 @@ func counter(save func(context.Context, int64) error) plugin.Definition {
 
 // 中间件模板。只在绑定时读取 Scope，业务代码只持有声明的计数器。
 func countRequests() plugin.Definition {
-	return plugin.Fixed("http.count", server.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) gin.HandlerFunc {
+	return plugin.Fixed("http.count", server.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
 		n := plugin.MustGet(s, requests)
-		return func(c *gin.Context) {
-			c.Next()
-			n.Add(1)
+		return func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				next.ServeHTTP(w, req)
+				n.Add(1)
+			})
 		}
 	}))
 }
@@ -73,10 +74,14 @@ func TestPluginTemplates(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) {
-		return server.Routing{Middlewares: []gin.HandlerFunc{func(c *gin.Context) {
-			if c.Request.URL.Path == "/ready" {
-				c.AbortWithStatus(http.StatusNoContent)
-			}
+		return server.Routing{Middlewares: []func(http.Handler) http.Handler{func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/ready" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				next.ServeHTTP(w, req)
+			})
 		}}}, nil
 	})
 	var saved int64

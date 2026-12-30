@@ -28,15 +28,12 @@ func Definition() plugin.Definition {
 						return err
 					}
 					r.Release = func(context.Context) error { return conn.Close() }
-					pool, err := conn.GORM().DB()
-					if err != nil {
-						return err
-					}
+					pool := conn.DB()
 					r.Probe = pool.PingContext
 					if meter := telemetry.From(ctx); meter != nil {
 						meter.TrackPool(func() (int64, time.Duration) { stats := pool.Stats(); return stats.WaitCount, stats.WaitDuration })
 					}
-					return plugin.Provide(s, database.Primary, database.Source{Root: conn.GORM(), Dialect: conn.Type()})
+					return plugin.Provide(s, database.Primary, database.Source{Root: pool, Dialect: conn.Type()})
 				}
 				return r
 			},

@@ -1,7 +1,7 @@
-// Gin 中间件辅助函数测试
+// HTTP 中间件辅助函数测试
 //
 // @author zwei
-package ginrecord
+package recordhttp
 
 import (
 	"errors"
@@ -9,16 +9,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/gin-gonic/gin"
 )
 
 // TestBodyRecordWriter_WriteString 验证 WriteString 同步采集且客户端收到完整内容
 func TestBodyRecordWriter_WriteString(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	w := newBodyRecordWriter(c.Writer, 3)
+
+	w := newBodyRecordWriter(rec, 3)
 
 	n, err := w.WriteString("你好")
 	if err != nil || n != len("你好") {
@@ -100,10 +97,9 @@ func TestRecordBodyHelpers_Edges(t *testing.T) {
 		t.Fatalf("空正文应返回空: %q %v %v", body, truncated, err)
 	}
 
-	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	w := &bodyRecordWriter{ResponseWriter: c.Writer, maxSize: 1}
+
+	w := newBodyRecordWriter(rec, 1)
 	w.capture([]byte("a"))
 	w.capture([]byte("b"))
 	if !w.truncated || w.body.Len() != 1 {

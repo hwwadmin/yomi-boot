@@ -4,13 +4,14 @@
 package token
 
 import (
+	"net/http"
+	"net/url"
 	"path"
 	"strings"
 
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/handler"
-
-	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 )
 
 var (
@@ -26,37 +27,37 @@ type TokenMiddleware struct {
 	authConfig   Config
 }
 
-// Handler 返回当前中间件实例对应的 gin 中间件处理器
-func (m *TokenMiddleware) Handler() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if !m.authConfig.MiddlewareEnabled || m.shouldSkipValidate(c.Request.URL.Path) {
-			c.Next()
-			return
-		}
+// Handler 返回当前中间件实例对应的 HTTP 中间件处理器
+func (m *TokenMiddleware) Handler() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !m.authConfig.MiddlewareEnabled || m.shouldSkipValidate(req.URL.EscapedPath()) {
+				next.ServeHTTP(w, req)
+				return
+			}
 
-		tokenValue := extractToken(c.GetHeader("Authorization"))
-		if tokenValue == "" {
-			handler.WriteBusinessError(c, errors.Sentinel(ErrTokenRequired))
-			c.Abort()
-			return
-		}
+			tokenValue := extractToken(req.Header.Get("Authorization"))
+			if tokenValue == "" {
+				handler.WriteBusinessError(w, req, errors.Sentinel(ErrTokenRequired))
+				return
+			}
 
-		session, err := m.tokenService.Validate(c.Request.Context(), tokenValue)
-		if err != nil {
-			handler.WriteBusinessErrorWithFallback(c, err, ErrTokenValidateFailed)
-			c.Abort()
-			return
-		}
+			session, err := m.tokenService.Validate(req.Context(), tokenValue)
+			if err != nil {
+				handler.WriteBusinessErrorWithFallback(w, req, err, ErrTokenValidateFailed)
+				return
+			}
 
-		ctx := WithSession(c.Request.Context(), session)
-		ctx = WithTokenValue(ctx, tokenValue)
-		c.Request = c.Request.WithContext(ctx)
-		c.Next()
+			ctx := WithSession(req.Context(), session)
+			ctx = WithTokenValue(ctx, tokenValue)
+			req = httputil.ObservedContext(req, ctx)
+			next.ServeHTTP(w, req)
+		})
 	}
 }
 
-// Middleware 返回基于 AuthConfig 注入的令牌鉴权中间件（gin.HandlerFunc）
-func Middleware(tokenService TokenService, authConfig Config) gin.HandlerFunc {
+// Middleware 返回基于 AuthConfig 注入的令牌鉴权中间件（func(http.Handler) http.Handler）
+func Middleware(tokenService TokenService, authConfig Config) func(http.Handler) http.Handler {
 	return (&TokenMiddleware{
 		tokenService: tokenService,
 		authConfig:   authConfig,
@@ -67,7 +68,9 @@ func Middleware(tokenService TokenService, authConfig Config) gin.HandlerFunc {
 func (m *TokenMiddleware) shouldSkipValidate(requestPath string) bool {
 	currentPath := cleanSkipPath(requestPath)
 	for _, skipPath := range m.authConfig.SkipValidatePaths {
-		if cleanSkipPath(skipPath) == currentPath {
+		// 按 ServeMux 使用的转义路径比较，保留路径段边界。
+		configured := (&url.URL{Path: strings.TrimSpace(skipPath)}).EscapedPath()
+		if cleanSkipPath(configured) == currentPath {
 			return true
 		}
 	}

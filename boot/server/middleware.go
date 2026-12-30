@@ -6,21 +6,21 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/response"
+	"github.com/hwwadmin/yomi-boot/component/core/router"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
 // Layer 是一个独立的 HTTP 中间件贡献。相同 Order 保持初始化顺序。
 type Layer struct {
 	Order   int
-	Handler gin.HandlerFunc
+	Handler router.Middleware
 }
 
 var Layers = plugin.DefineGroup[Layer]("http.middleware")
 
 // Middleware 只在 Init 期间读取依赖。拥有独立生命周期的实现也可以直接发布 Layers。
-func Middleware(order int, needs []plugin.Port, build func(plugin.Scope) gin.HandlerFunc) plugin.Spec {
+func Middleware(order int, needs []plugin.Port, build func(plugin.Scope) router.Middleware) plugin.Spec {
 	return plugin.Spec{Enabled: true, Requires: needs, Provides: []plugin.Port{Layers.Port()}, New: func() plugin.Unit {
 		return &plugin.Resource{Open: func(_ context.Context, s plugin.Scope) error {
 			return plugin.Contribute(s, Layers, Layer{Order: order, Handler: build(s)})
@@ -28,13 +28,13 @@ func Middleware(order int, needs []plugin.Port, build func(plugin.Scope) gin.Han
 	}}
 }
 
-func middlewares(s plugin.Scope, r Routing) ([]gin.HandlerFunc, error) {
+func middlewares(s plugin.Scope, r Routing) ([]router.Middleware, error) {
 	layers, err := plugin.Collect(s, Layers)
 	if err != nil {
 		return nil, err
 	}
 	slices.SortStableFunc(layers, func(a, b Layer) int { return cmp.Compare(a.Order, b.Order) })
-	chain := []gin.HandlerFunc{response.Middleware(r.Encoder)}
+	chain := []router.Middleware{response.Middleware(r.Encoder)}
 	for _, layer := range layers {
 		if layer.Handler == nil {
 			return nil, errors.New("http: nil middleware")

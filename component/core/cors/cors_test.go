@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-gonic/gin"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 func testCORSConfig() Config {
@@ -16,15 +16,14 @@ func testCORSConfig() Config {
 	}
 }
 
-func newCORSEngine(cfg Config, hit *bool) *gin.Engine {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
+func newCORSEngine(cfg Config, hit *bool) *httptestutil.Mux {
+	r := httptestutil.New()
 	r.Use(Middleware(cfg))
-	r.Any("/x", func(c *gin.Context) {
+	r.HandleFunc("/x", func(w http.ResponseWriter, req *http.Request) {
 		if hit != nil {
 			*hit = true
 		}
-		c.Status(http.StatusOK)
+		w.WriteHeader(http.StatusOK)
 	})
 	return r
 }

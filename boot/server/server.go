@@ -5,19 +5,16 @@ import (
 	"net/http"
 
 	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
-
 	"github.com/hwwadmin/yomi-boot/component/core/response"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	routerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/router"
-
-	"github.com/gin-gonic/gin"
 )
 
 type Routing struct {
 	Encoder        response.Encoder
 	Registrars     []router.Registrar
-	Middlewares    []gin.HandlerFunc
+	Middlewares    []router.Middleware
 	AnonymousPaths []string
 }
 

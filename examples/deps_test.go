@@ -15,12 +15,13 @@ func TestMinimalDependencies(t *testing.T) {
 		name               string
 		targets, forbidden []string
 	}{
+		{"all-packages", []string{"-test", "../..."}, []string{"github.com/gin-gonic/gin", "gorm.io/", "go.uber.org/zap"}},
 		{"event-runtime", []string{"../plugin/builtin/event", "../component/common/event"}, append(web, "github.com/segmentio/kafka-go", "github.com/hwwadmin/yomi-boot/component/common/kafka")},
 		{"events", []string{"../plugin/contract/events"}, append(append(web, worker...), minimal...)},
 		{"record-runtime", []string{"../plugin/builtin/httprecord", "../component/common/httprecord"}, append(append(web, worker...), "github.com/redis/go-redis/")},
 		{"record-kafka", []string{"../plugin/builtin/httprecord/kafkarecord"}, append(web, "github.com/redis/go-redis/")},
 		{"record-stream", []string{"../plugin/builtin/httprecord/streamrecord"}, append(web, worker...)},
-		{"record-gin", []string{"../component/common/httprecord/ginrecord"}, append(worker, "github.com/redis/go-redis/", "github.com/hwwadmin/yomi-boot/component/common/token")},
+		{"record-http", []string{"../component/common/httprecord/recordhttp"}, append(worker, "github.com/redis/go-redis/", "github.com/hwwadmin/yomi-boot/component/common/token")},
 		{"records", []string{"../plugin/contract/records"}, append(append(web, worker...), minimal...)},
 		{"ratelimit", []string{"../plugin/builtin/redisratelimit", "../plugin/contract/ratelimit"}, append(web, worker...)},
 		{"worker", []string{"./worker"}, append(append(web, worker...), minimal...)},

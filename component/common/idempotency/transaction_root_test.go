@@ -5,14 +5,14 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
-	"gorm.io/gorm"
 )
 
 // 只暴露 Runner 契约，验证自定义执行器同样不能绕过事务绑定检查。
 type wrappedRunner struct{ tx.Runner }
 
-func TestGuardRejectsSavepointBeforeCache(t *testing.T) {
+func TestGuardRejectsNestedBeforeCache(t *testing.T) {
 	env := newTestEnv(t)
 	defer env.cleanup()
 	ctx := context.Background()
@@ -21,13 +21,12 @@ func TestGuardRejectsSavepointBeforeCache(t *testing.T) {
 	fn := func(context.Context) (string, error) { calls++; return "created", nil }
 	check := func() {
 		t.Helper()
-		err := env.db.Transaction(func(outer *gorm.DB) error {
-			g := NewGuard(NewRepository(outer), env.guard.idGenerator, env.guard.redisService, env.guard.distLockFactory)
-			_, err := Execute(g, tx.NewLocalRunner(outer), ctx, key, fn)
+		err := env.runner.Run(ctx, func(outer context.Context) error {
+			_, err := Execute(env.guard, env.runner, outer, key, fn)
 			return err
 		})
-		if !errors.Is(err, ErrTransactionMismatch) {
-			t.Fatalf("使用事务对象充当根句柄应被拒绝: %v", err)
+		if !errors.Is(err, ErrNestedTx) {
+			t.Fatalf("外层事务内不得提前回放: %v", err)
 		}
 	}
 	check()
@@ -45,7 +44,7 @@ func TestGuardRejectsMismatchedRootBeforeClaimOrReplay(t *testing.T) {
 	env := newTestEnv(t)
 	defer env.cleanup()
 	ctx := context.Background()
-	wrong := tx.NewLocalRunner(env.db.Session(&gorm.Session{}))
+	wrong := tx.NewLocalRunner(dbtest.OtherPool(t))
 	key := testKey("wrong-root")
 	calls := 0
 	fn := func(context.Context) (string, error) {
@@ -81,19 +80,20 @@ func TestGuardRejectsOuterSessionOnSamePool(t *testing.T) {
 	defer env.cleanup()
 	ctx := context.Background()
 	key := testKey("session-rollback")
-	session := env.db.Session(&gorm.Session{})
-	if err := env.db.Exec("CREATE TABLE test_orders (id BIGINT PRIMARY KEY)").Error; err != nil {
+	session := env.db
+	if _, err := env.db.Exec("CREATE TABLE test_orders (id BIGINT PRIMARY KEY)"); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
 	order := func(c context.Context) (string, error) {
 		calls++
-		return "placed", tx.Exec(c, session).Exec("INSERT INTO test_orders VALUES (1)").Error
+		_, err := tx.Exec(c, session).ExecContext(c, "INSERT INTO test_orders VALUES (1)")
+		return "placed", err
 	}
 	rollback := errors.New("outer rollback")
 	err := tx.NewLocalRunner(session).Run(ctx, func(outer context.Context) error {
-		if _, err := Execute(env.guard, env.runner, outer, key, order); !errors.Is(err, ErrTransactionMismatch) {
-			t.Errorf("未识别派生句柄上的外层事务: %v", err)
+		if _, err := Execute(env.guard, env.runner, outer, key, order); !errors.Is(err, ErrNestedTx) {
+			t.Errorf("未识别同一连接池上的外层事务: %v", err)
 		}
 		return rollback
 	})
@@ -101,7 +101,7 @@ func TestGuardRejectsOuterSessionOnSamePool(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int64
-	if err := env.db.Table("test_orders").Count(&n).Error; err != nil || n != 0 || calls != 0 {
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM test_orders WHERE 1=1").Scan(&n); err != nil || n != 0 || calls != 0 {
 		t.Fatalf("订单写入不应开始: rows=%d calls=%d err=%v", n, calls, err)
 	}
 	if row, err := env.guard.repo.FindByKey(ctx, key.BizID, key.BizSubID); err != nil || row != nil {
@@ -118,7 +118,7 @@ func TestGuardRejectsOuterSessionOnSamePool(t *testing.T) {
 		_, err := Execute(env.guard, env.runner, outer, key, order)
 		return err
 	})
-	if !errors.Is(err, ErrTransactionMismatch) {
+	if !errors.Is(err, ErrNestedTx) {
 		t.Fatalf("不能通过缓存绕过事务检查: %v", err)
 	}
 }

@@ -1,4 +1,4 @@
-package ginrecord
+package recordhttp
 
 import (
 	"bytes"

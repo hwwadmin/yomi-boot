@@ -6,11 +6,12 @@ package idempotency
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"testing"
 
+	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
-
-	"gorm.io/gorm"
 )
 
 // findProbeCtxKey 是冲突回退用例的同步标记键：仅带该标记的查询/插入会触发回调干预，
@@ -19,19 +20,18 @@ type findProbeCtxKey struct{}
 
 // dropRowBeforeFind 注册查询回调：带标记 ctx 的查询执行前先物理删除指定行，
 // 等价于冲突的抢占行在反查前消失（回滚），反查无记录后走到有限重抢
-func dropRowBeforeFind(t *testing.T, db *gorm.DB, id int64) {
+func dropRowBeforeFind(t *testing.T, db *sql.DB, id int64) {
 	t.Helper()
-	if err := db.Callback().Query().Before("gorm:query").Register("test:drop_conflict_row", func(gdb *gorm.DB) {
-		if gdb.Statement == nil || gdb.Statement.Context.Value(findProbeCtxKey{}) == nil {
-			return
+	dbtest.BeforeSQL(db, func(ctx context.Context, q string) error {
+		if !strings.HasPrefix(q, "SELECT ") {
+			return nil
 		}
-		if err := db.Session(&gorm.Session{NewDB: true}).Exec("DELETE FROM t_sys_biz WHERE id = ?", id).Error; err != nil {
-			// 累加进当前查询，由后续 Error 读出；返回值为累计错误，此处刻意不取
-			_ = gdb.AddError(err)
+		if ctx.Value(findProbeCtxKey{}) != nil {
+			_, err := db.Exec("DELETE FROM t_sys_biz WHERE id=?", id)
+			return err
 		}
-	}); err != nil {
-		t.Fatalf("注册查询回调失败: %v", err)
-	}
+		return nil
+	})
 }
 
 // TestRunBusinessOnce_ConflictRegrabSucceedsAfterRowVanished 抢占冲突且反查无记录（冲突行刚被回滚）
@@ -67,12 +67,14 @@ func TestRunBusinessOnce_ConflictRegrabSucceedsAfterRowVanished(t *testing.T) {
 
 	// 冲突行已消失，仅剩重抢成功的新行且已完成
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 1 {
 		t.Fatalf("应只保留重抢成功的记录, count=%d", count)
 	}
 	var row SysBiz
-	if err = env.db.Where("biz_id = ? AND biz_sub_id = ?", "biz-regrab", "sub-regrab").First(&row).Error; err != nil {
+	if err = dbtest.Read(env.db, &row, "delete_time IS NULL AND biz_id = ? AND biz_sub_id = ?", "biz-regrab", "sub-regrab"); err != nil {
 		t.Fatalf("查询幂等记录失败: %v", err)
 	}
 	if row.Status != StatusCompleted || row.ID == conflictID {
@@ -109,7 +111,9 @@ func TestRunBusinessOnce_ConflictFindProcessingPropagates(t *testing.T) {
 		t.Fatalf("业务不应执行, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 1 {
 		t.Fatalf("冲突回退失败不应新增幂等记录, count=%d", count)
 	}
@@ -134,14 +138,16 @@ func TestRunBusinessOnce_ConflictFindDBErrorPropagates(t *testing.T) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runCtx = context.WithValue(runCtx, findProbeCtxKey{}, true)
-	if err := env.db.Callback().Query().Before("gorm:query").Register("test:cancel_find", func(gdb *gorm.DB) {
-		if gdb.Statement == nil || gdb.Statement.Context.Value(findProbeCtxKey{}) == nil {
-			return
+	dbtest.BeforeSQL(env.db, func(ctx context.Context, q string) error {
+		if !strings.HasPrefix(q, "SELECT ") {
+			return nil
 		}
-		cancel()
-	}); err != nil {
-		t.Fatalf("注册查询回调失败: %v", err)
-	}
+		if ctx.Value(findProbeCtxKey{}) != nil {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	})
 
 	calls := 0
 	fn := func(context.Context) (string, error) {
@@ -177,18 +183,24 @@ func TestRunBusinessOnce_RegrabDBErrorPropagates(t *testing.T) {
 	}
 	dropRowBeforeFind(t, env.db, conflictID)
 
-	// 查询回调：反查执行后取消 ctx，让第二次重抢的 BEGIN 真实失败（不污染反查本身）
+	// 在第二次 INSERT 前取消 ctx，只让重抢失败，保留反查结果。
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runCtx = context.WithValue(runCtx, findProbeCtxKey{}, true)
-	if err := env.db.Callback().Query().After("gorm:query").Register("test:cancel_regrab", func(gdb *gorm.DB) {
-		if gdb.Statement == nil || gdb.Statement.Context.Value(findProbeCtxKey{}) == nil {
-			return
+	attempt := 0
+	dbtest.BeforeSQL(env.db, func(ctx context.Context, q string) error {
+		if !strings.HasPrefix(q, "INSERT ") {
+			return nil
 		}
-		cancel()
-	}); err != nil {
-		t.Fatalf("注册查询回调失败: %v", err)
-	}
+		if ctx.Value(findProbeCtxKey{}) != nil {
+			attempt++
+			if attempt == 2 {
+				cancel()
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
 
 	calls := 0
 	fn := func(context.Context) (string, error) {
@@ -203,7 +215,9 @@ func TestRunBusinessOnce_RegrabDBErrorPropagates(t *testing.T) {
 		t.Fatalf("业务不应执行, calls=%d", calls)
 	}
 	var count int64
-	env.db.Model(&SysBiz{}).Count(&count)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Fatalf("重抢失败不应残留幂等记录, count=%d", count)
 	}

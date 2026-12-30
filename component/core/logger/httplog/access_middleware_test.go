@@ -1,6 +1,7 @@
-package ginlog
+package httplog
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,10 +10,11 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/masking"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
+	"github.com/hwwadmin/yomi-boot/internal/httptestutil"
 )
 
 func testRotation() logger.RotationConfig {
@@ -48,7 +50,6 @@ func assertFileNotContains(t *testing.T, path, ban string) {
 
 // TestMiddleware_InboundOutboundPair 验证 access 中间件成对写入入站/出站日志
 func TestMiddleware_InboundOutboundPair(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	cfg := logger.Config{
 		Dir:           dir,
@@ -72,18 +73,20 @@ func TestMiddleware_InboundOutboundPair(t *testing.T) {
 	}
 	defer func() { _ = closeFn() }()
 
-	r := gin.New()
-	r.Use(func(c *gin.Context) {
-		// 模拟 traceid.Middleware：入口 root span，inbound/outbound 共用
-		c.Request = c.Request.WithContext(traceid.ContextWithSpanContext(c.Request.Context(), traceid.SpanContext{
-			TraceID: "4bf92f3577b34da6a3ce929d0e0e4736",
-			SpanID:  "00f067aa0ba902b7",
-		}))
-		c.Next()
+	r := httptestutil.New()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			// 模拟 traceid.Middleware：入口 root span，inbound/outbound 共用
+			req = req.WithContext(traceid.ContextWithSpanContext(req.Context(), traceid.SpanContext{
+				TraceID: "4bf92f3577b34da6a3ce929d0e0e4736",
+				SpanID:  "00f067aa0ba902b7",
+			}))
+			next.ServeHTTP(w, req)
+		})
 	})
 	r.Use(Middleware(cfg.Access))
-	r.POST("/api/ping", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"ok": true, "password": "secret"})
+	r.HandleFunc("POST /api/ping", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusOK, map[string]any{"ok": true, "password": "secret"})
 	})
 
 	w := httptest.NewRecorder()
@@ -145,7 +148,6 @@ func TestMiddleware_InboundOutboundPair(t *testing.T) {
 
 // TestMiddleware_ErrorAlwaysLogged 验证错误响应不受采样率影响
 func TestMiddleware_ErrorAlwaysLogged(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	cfg := logger.Config{
 		Dir:      dir,
@@ -166,10 +168,10 @@ func TestMiddleware_ErrorAlwaysLogged(t *testing.T) {
 	accessRandFloat64 = func() float64 { return 0.999 } // 永不命中成功采样
 	defer func() { accessRandFloat64 = prev }()
 
-	r := gin.New()
+	r := httptestutil.New()
 	r.Use(Middleware(cfg.Access))
-	r.GET("/fail", func(c *gin.Context) {
-		c.JSON(http.StatusInternalServerError, gin.H{"err": "boom"})
+	r.HandleFunc("GET /fail", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusInternalServerError, map[string]any{"err": "boom"})
 	})
 
 	w := httptest.NewRecorder()
@@ -193,7 +195,6 @@ func TestMiddleware_ErrorAlwaysLogged(t *testing.T) {
 
 // TestMiddleware_SampleDropsOK 验证成功请求可被采样丢弃
 func TestMiddleware_SampleDropsOK(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	cfg := logger.Config{
 		Dir:      dir,
@@ -214,10 +215,10 @@ func TestMiddleware_SampleDropsOK(t *testing.T) {
 	accessRandFloat64 = func() float64 { return 0.99 } // 不命中 0.1
 	defer func() { accessRandFloat64 = prev }()
 
-	r := gin.New()
+	r := httptestutil.New()
 	r.Use(Middleware(cfg.Access))
-	r.GET("/ok", func(c *gin.Context) {
-		c.String(http.StatusOK, "ok")
+	r.HandleFunc("GET /ok", func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.WriteString(w, "ok")
 	})
 
 	w := httptest.NewRecorder()
@@ -234,7 +235,6 @@ func TestMiddleware_SampleDropsOK(t *testing.T) {
 
 // TestMiddleware_OutboundPanicLogged 验证出站落盘段 panic 被兜底记录且不影响响应
 func TestMiddleware_OutboundPanicLogged(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	cfg := logger.Config{
 		Dir:      dir,
@@ -256,10 +256,10 @@ func TestMiddleware_OutboundPanicLogged(t *testing.T) {
 	accessRandFloat64 = func() float64 { panic("sample boom") }
 	defer func() { accessRandFloat64 = prev }()
 
-	r := gin.New()
+	r := httptestutil.New()
 	r.Use(Middleware(cfg.Access))
-	r.GET("/ok", func(c *gin.Context) {
-		c.String(http.StatusOK, "ok")
+	r.HandleFunc("GET /ok", func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.WriteString(w, "ok")
 	})
 
 	w := httptest.NewRecorder()
@@ -277,7 +277,6 @@ func TestMiddleware_OutboundPanicLogged(t *testing.T) {
 
 // TestMiddleware_BodyOmittedBinary 验证二进制 body 被省略
 func TestMiddleware_BodyOmittedBinary(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	cfg := logger.Config{
 		Dir:      dir,
@@ -294,10 +293,10 @@ func TestMiddleware_BodyOmittedBinary(t *testing.T) {
 	}
 	defer func() { _ = closeFn() }()
 
-	r := gin.New()
+	r := httptestutil.New()
 	r.Use(Middleware(cfg.Access))
-	r.POST("/api/upload", func(c *gin.Context) {
-		c.Status(http.StatusNoContent)
+	r.HandleFunc("POST /api/upload", func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	w := httptest.NewRecorder()
@@ -323,7 +322,6 @@ func TestMiddleware_BodyOmittedBinary(t *testing.T) {
 // TestMiddleware_BodyTooLargeNotLogged 验证超限截断的 body 不落正文：
 // 截断残片无法按字段脱敏，access 日志只保留 body_omitted_reason 与字节数
 func TestMiddleware_BodyTooLargeNotLogged(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	cfg := logger.Config{
 		Dir:           dir,
@@ -348,11 +346,11 @@ func TestMiddleware_BodyTooLargeNotLogged(t *testing.T) {
 	}
 	defer func() { _ = closeFn() }()
 
-	r := gin.New()
+	r := httptestutil.New()
 	r.Use(Middleware(cfg.Access))
-	r.POST("/api/big-req", func(c *gin.Context) { c.Status(http.StatusNoContent) })
-	r.POST("/api/big-resp", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"password": "resp-secret", "pad": strings.Repeat("x", 64)})
+	r.HandleFunc("POST /api/big-req", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	r.HandleFunc("POST /api/big-resp", func(w http.ResponseWriter, req *http.Request) {
+		httputil.JSON(w, http.StatusOK, map[string]any{"password": "resp-secret", "pad": strings.Repeat("x", 64)})
 	})
 
 	bigReq := `{"password":"super-secret-value","pad":"` + strings.Repeat("x", 64) + `"}`

@@ -4,59 +4,59 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-
-	"github.com/gin-gonic/gin"
 )
 
 const defaultMaxAgeSeconds = 86400
 
 // Middleware 返回基于配置的 CORS 中间件；未启用时直接放行
-func Middleware(cfg Config) gin.HandlerFunc {
+func Middleware(cfg Config) func(http.Handler) http.Handler {
 	allowMethods := strings.Join(cfg.AllowMethods, ", ")
 	allowHeaders := strings.Join(cfg.AllowHeaders, ", ")
 	allowAllOrigins := len(cfg.AllowOrigins) == 1 && cfg.AllowOrigins[0] == "*"
 
-	return func(c *gin.Context) {
-		if !cfg.MiddlewareEnabledOrDefault() {
-			c.Next()
-			return
-		}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !cfg.MiddlewareEnabledOrDefault() {
+				next.ServeHTTP(w, req)
+				return
+			}
 
-		origin := c.GetHeader("Origin")
+			origin := req.Header.Get("Origin")
 
-		// 来源列表里要不要写 *，由业务库的配置决定，本包不替它拒绝。
-		// 浏览器不允许 Access-Control-Allow-Origin: * 和凭证同时出现，
-		// 所以配置为 * 且允许凭证时，回显请求里的 Origin。
-		if cfg.AllowCredentials && allowAllOrigins && origin != "" {
-			c.Header("Access-Control-Allow-Origin", origin)
-			c.Header("Vary", "Origin")
-		} else if allowAllOrigins {
-			c.Header("Access-Control-Allow-Origin", "*")
-		} else if isOriginAllowed(origin, cfg.AllowOrigins) {
-			c.Header("Access-Control-Allow-Origin", origin)
-			c.Header("Vary", "Origin")
-		}
+			// 来源列表里要不要写 *，由业务库的配置决定，本包不替它拒绝。
+			// 浏览器不允许 Access-Control-Allow-Origin: * 和凭证同时出现，
+			// 所以配置为 * 且允许凭证时，回显请求里的 Origin。
+			if cfg.AllowCredentials && allowAllOrigins && origin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+			} else if allowAllOrigins {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			} else if isOriginAllowed(origin, cfg.AllowOrigins) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+			}
 
-		if cfg.AllowCredentials {
-			c.Header("Access-Control-Allow-Credentials", "true")
-		}
+			if cfg.AllowCredentials {
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+			}
 
-		maxAge := cfg.MaxAge
-		if maxAge <= 0 {
-			maxAge = defaultMaxAgeSeconds
-		}
-		c.Header("Access-Control-Max-Age", strconv.Itoa(maxAge))
+			maxAge := cfg.MaxAge
+			if maxAge <= 0 {
+				maxAge = defaultMaxAgeSeconds
+			}
+			w.Header().Set("Access-Control-Max-Age", strconv.Itoa(maxAge))
 
-		c.Header("Access-Control-Allow-Methods", allowMethods)
-		c.Header("Access-Control-Allow-Headers", allowHeaders)
+			w.Header().Set("Access-Control-Allow-Methods", allowMethods)
+			w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
 
-		// 浏览器预检才直接 204，CORS 头已写在上面。其它 OPTIONS 交给后面的路由。
-		if isPreflight(c.Request) {
-			c.AbortWithStatus(http.StatusNoContent)
-			return
-		}
+			// 浏览器预检才直接 204，CORS 头已写在上面。其它 OPTIONS 交给后面的路由。
+			if isPreflight(req) {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 
-		c.Next()
+			next.ServeHTTP(w, req)
+		})
 	}
 }
 

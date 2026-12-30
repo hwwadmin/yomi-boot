@@ -2,14 +2,15 @@ package idempotency
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
-	"gorm.io/driver/mysql"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
+	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
+	"github.com/hwwadmin/yomi-boot/internal/sqlmeta"
 )
 
 func TestGuardSeparatesBusinessDatabases(t *testing.T) {
@@ -38,7 +39,7 @@ func TestGuardSeparatesBusinessDatabases(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int64
-	if err := db.Model(&SysBiz{}).Count(&n).Error; err != nil {
+	if err := db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("B shared redis: returned=%q error=%v calls=%d B rows=%d", got, err, calls, n)
@@ -66,14 +67,18 @@ func TestCleanupRechecksProcessingStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	var called bool
-	if err := db.Callback().Delete().Before("gorm:begin_transaction").Register("scan:complete", func(_ *gorm.DB) {
+	dbtest.BeforeSQL(db, func(ctx context.Context, q string) error {
+		if !strings.HasPrefix(q, "DELETE ") {
+			return nil
+		}
+
 		called = true
 		if err := r.MarkCompleted(ctx, 1, []byte("42")); err != nil {
 			t.Fatal(err)
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
+
+		return nil
+	})
 	n, err := r.DeleteStaleProcessing(ctx, time.Now().Add(-time.Minute), 10)
 	if err != nil {
 		t.Fatal(err)
@@ -89,13 +94,21 @@ func TestCleanupRechecksProcessingStatus(t *testing.T) {
 }
 
 func TestGuardNamespace(t *testing.T) {
-	db := func(d gorm.Dialector) *gorm.DB { return &gorm.DB{Config: &gorm.Config{Dialector: d}} }
-	one := guardNamespace(db(mysql.Open("a:pw@tcp(localhost:3306)/one")), "")
-	if one == "" || one != guardNamespace(db(mysql.Open("a:other@tcp(localhost:3306)/one")), "") || one == guardNamespace(db(mysql.Open("a:pw@tcp(localhost:3306)/two")), "") {
+	db := func(kind enums.DbType, dsn string) *sql.DB {
+		c, err := sqlmeta.New(kind, dsn, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := sql.OpenDB(c)
+		t.Cleanup(func() { _ = pool.Close() })
+		return pool
+	}
+	one := guardNamespace(db(enums.MySQL, "a:pw@tcp(localhost:3306)/one"), "")
+	if one == "" || one != guardNamespace(db(enums.MySQL, "a:other@tcp(localhost:3306)/one"), "") || one == guardNamespace(db(enums.MySQL, "a:pw@tcp(localhost:3306)/two"), "") {
 		t.Fatal("MySQL 命名空间应随数据库变化，密码轮换不应改变命名空间")
 	}
 	pg := func(schema string) string {
-		return guardNamespace(db(postgres.Open("host=localhost user=app dbname=one search_path="+schema+" sslmode=disable")), "")
+		return guardNamespace(db(enums.Postgres, "host=localhost user=app dbname=one search_path="+schema+" sslmode=disable"), "")
 	}
 	if pg("public") == "" || pg("public") == pg("archive") {
 		t.Fatal("不同 PostgreSQL schema 未隔离")

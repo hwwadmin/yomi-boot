@@ -6,16 +6,14 @@ package idempotency
 
 import (
 	"context"
-	"strings"
+	"database/sql"
+	"fmt"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
-
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // TestRepository_TryInsert 抢占成功与唯一键冲突的判定
@@ -106,11 +104,10 @@ func TestRepository_DeleteStaleProcessing(t *testing.T) {
 	seed(101, "stale-2")
 	seed(102, "fresh")
 
-	// 回拨过期记录的 update_time（绕过 gorm autoUpdateTime 的自动刷新）
+	// 回拨过期记录的 update_time
 	backdate := func(ids []int64) {
 		t.Helper()
-		if err := env.db.Exec("UPDATE t_sys_biz SET update_time = ? WHERE id IN ?",
-			time.Now().Add(-2*time.Hour), ids).Error; err != nil {
+		if _, err := env.db.Exec("UPDATE t_sys_biz SET update_time=? WHERE id IN (?,?)", time.Now().Add(-2*time.Hour), ids[0], ids[1]); err != nil {
 			t.Fatalf("回拨 update_time 失败: %v", err)
 		}
 	}
@@ -121,7 +118,9 @@ func TestRepository_DeleteStaleProcessing(t *testing.T) {
 		t.Fatalf("应清理 2 条过期记录, count=%d, err=%v", count, err)
 	}
 	var remaining int64
-	env.db.Model(&SysBiz{}).Count(&remaining)
+	if err := env.db.QueryRow("SELECT COUNT(*) FROM t_sys_biz WHERE delete_time IS NULL").Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
 	if remaining != 1 {
 		t.Fatalf("未过期记录应保留, remaining=%d", remaining)
 	}
@@ -135,37 +134,40 @@ func TestRepository_DeleteStaleProcessing(t *testing.T) {
 	}
 }
 
-// TestTryInsert_DialectSQLShape 校验两个方言生成的 SQL 都满足「冲突不报错、事务不中止」
-func TestTryInsert_DialectSQLShape(t *testing.T) {
-	row := &SysBiz{
-		ID:    1,
-		BizID: "b", BizSubID: "s", OperationType: "OP", Status: StatusProcessing,
-	}
-	buildSQL := func(db *gorm.DB) string {
-		return db.ToSQL(func(conn *gorm.DB) *gorm.DB {
-			return conn.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "biz_id"}, {Name: "biz_sub_id"}},
-				DoNothing: true,
-			}).Create(row)
-		})
-	}
-
-	// MySQL：翻译为 ON DUPLICATE KEY UPDATE 主键空更新
-	mysqlDB, cleanup := dbtest.New(t)
-	defer cleanup()
-	mysqlSQL := buildSQL(mysqlDB)
-	if !strings.Contains(mysqlSQL, "ON DUPLICATE KEY UPDATE") || !strings.Contains(mysqlSQL, "`id`=`id`") {
-		t.Fatalf("MySQL 方言 SQL 形态不符: %s", mysqlSQL)
-	}
-
-	// PG：翻译为 ON CONFLICT (biz_id, biz_sub_id) DO NOTHING
-	pgDB, err := gorm.Open(postgres.Open("host=127.0.0.1 port=1 user=test dbname=test sslmode=disable"),
-		&gorm.Config{DisableAutomaticPing: true})
+// 在真实 PostgreSQL 事务中验证重复插入不会使后续反查失效。
+func TestTryInsertPostgres(t *testing.T) {
+	port, name, done := dbtest.PostgresStartInfo(t)
+	defer done()
+	pool, err := sql.Open("pgx", fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable", dbtest.Host, port, dbtest.PostgresUser, dbtest.PostgresPassword, name))
 	if err != nil {
-		t.Fatalf("打开 PG 方言失败: %v", err)
+		t.Fatal(err)
 	}
-	pgSQL := buildSQL(pgDB)
-	if !strings.Contains(pgSQL, "ON CONFLICT") || !strings.Contains(pgSQL, "DO NOTHING") || !strings.Contains(pgSQL, `"biz_id"`) {
-		t.Fatalf("PG 方言 SQL 形态不符: %s", pgSQL)
+	defer func() { _ = pool.Close() }()
+	ddl, err := os.ReadFile("../../../sql/pgsql/t_sys_biz.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(string(ddl)); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewRepository(pool)
+	err = tx.NewLocalRunner(pool).Run(t.Context(), func(ctx context.Context) error {
+		for i := 1; i <= 2; i++ {
+			ok, err := repo.TryInsert(ctx, &SysBiz{ID: int64(i), BizID: "b", BizSubID: "s", OperationType: "op", Status: StatusProcessing})
+			if err != nil || ok != (i == 1) {
+				return fmt.Errorf("insert %d: %v %v", i, ok, err)
+			}
+		}
+		if err := repo.MarkCompleted(ctx, 1, []byte("42")); err != nil {
+			return err
+		}
+		row, err := repo.FindByKey(ctx, "b", "s")
+		if err != nil || row == nil || row.ID != 1 || string(row.ResponseData) != "42" {
+			return fmt.Errorf("replay: %+v %v", row, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

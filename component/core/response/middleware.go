@@ -1,25 +1,27 @@
 package response
 
-import "github.com/gin-gonic/gin"
+import (
+	"context"
+	"net/http"
+)
 
 type encoderKey struct{}
 
-// Middleware 将本应用的编码器绑定给请求，响应写入和记录解析使用同一实例。
-func Middleware(enc Encoder) gin.HandlerFunc {
+func Middleware(enc Encoder) func(http.Handler) http.Handler {
 	if enc == nil {
 		enc = DefaultEncoder{}
 	}
-	return func(c *gin.Context) {
-		c.Set(encoderKey{}, enc)
-		c.Next()
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), encoderKey{}, enc)))
+		})
 	}
 }
 
-// For 返回当前请求的编码器。没有安装中间件时使用 DefaultEncoder。
-func For(c *gin.Context) Encoder {
-	if c != nil {
-		if value, ok := c.Get(encoderKey{}); ok {
-			return value.(Encoder)
+func For(r *http.Request) Encoder {
+	if r != nil {
+		if v, ok := r.Context().Value(encoderKey{}).(Encoder); ok {
+			return v
 		}
 	}
 	return DefaultEncoder{}

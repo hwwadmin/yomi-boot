@@ -15,8 +15,8 @@ import (
 
 // TestInboxRepoListConsumedBefore 验证只返回已过保留期且无死信引用的收件箱记录
 func TestInboxRepoListConsumedBefore(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventInbox{}, model.SysEventInboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -33,16 +33,16 @@ func TestInboxRepoListConsumedBefore(t *testing.T) {
 	for i := range rows {
 		rows[i].ID = int64(i + 1)
 	}
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化收件箱数据失败: %v", err)
 	}
 	dlq := &model.SysEventInboxDlq{ServiceName: "svc", EventID: "event-3", Topic: "topic", ErrorMsg: "failed"}
 	dlq.ID = 100
-	if err := gormDB.Create(dlq).Error; err != nil {
+	if err := dbtest.Insert(poolDB, dlq); err != nil {
 		t.Fatalf("初始化死信数据失败: %v", err)
 	}
 
-	r := repo.NewInboxRepo(gormDB)
+	r := repo.NewInboxRepo(poolDB)
 	ids, err := r.ListConsumedBefore(context.Background(), "svc", time.Now().Add(-30*24*time.Hour), 100)
 	if err != nil {
 		t.Fatalf("查询可清理收件箱记录失败: %v", err)
@@ -57,10 +57,14 @@ func TestInboxRepoListConsumedBefore(t *testing.T) {
 
 // TestInboxRepoInsertAndExists 验证插入与事件存在性判断
 func TestInboxRepoInsertAndExists(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInbox{}))
+	poolDB, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
+	// 生产表由调用方分配主键。这里额外覆盖启用自增主键时的 ID 回填。
+	if _, err := poolDB.Exec("ALTER TABLE t_sys_event_inbox MODIFY id BIGINT NOT NULL AUTO_INCREMENT"); err != nil {
+		t.Fatal(err)
+	}
 
-	r := repo.NewInboxRepo(gormDB)
+	r := repo.NewInboxRepo(poolDB)
 	row := model.SysEventInbox{ServiceName: "svc", EventID: "event-1", Topic: "topic"}
 	if err := r.Insert(context.Background(), &row); err != nil {
 		t.Fatalf("插入收件箱记录失败: %v", err)
@@ -87,9 +91,9 @@ func TestInboxRepoInsertAndExists(t *testing.T) {
 }
 
 func TestInboxRepoRejectsLegacyCaseMismatch(t *testing.T) {
-	db, cleanup := dbtest.New(t, dbtest.WithTables(model.SysEventInbox{}))
+	db, cleanup := dbtest.New(t, dbtest.WithSQLFiles("../../../../sql/mysql/t_sys_event.sql"))
 	defer cleanup()
-	if err := db.Exec("ALTER TABLE t_sys_event_inbox CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error; err != nil {
+	if _, err := db.Exec("ALTER TABLE t_sys_event_inbox CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"); err != nil {
 		t.Fatal(err)
 	}
 	r := repo.NewInboxRepo(db)

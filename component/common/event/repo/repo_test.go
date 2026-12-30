@@ -2,37 +2,21 @@ package repo
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
-	"gorm.io/driver/mysql"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
-func deadDB(t *testing.T) *gorm.DB {
+func deadDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := gorm.Open(mysql.New(mysql.Config{
-		DSN:                       "root@tcp(127.0.0.1:1)/dead?timeout=1s",
-		SkipInitializeWithVersion: true,
-	}), &gorm.Config{
-		Logger:                 gormlogger.Default.LogMode(gormlogger.Silent),
-		DisableAutomaticPing:   true,
-		SkipDefaultTransaction: true,
-	})
+	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:1)/dead?timeout=1s")
 	if err != nil {
 		t.Fatalf("构造失效数据库失败: %v", err)
 	}
 	return db
 }
-
-type namedDialector struct {
-	gorm.Dialector
-	name string
-}
-
-func (d namedDialector) Name() string { return d.name }
 
 func TestRepo_DeadConnectionErrors(t *testing.T) {
 	ctx := context.Background()
@@ -120,9 +104,7 @@ func TestRepo_DeadConnectionErrors(t *testing.T) {
 		t.Fatal("重置死信重试计数应失败")
 	}
 
-	odd := deadDB(t)
-	odd.Dialector = namedDialector{Dialector: odd.Dialector, name: "oracle"}
-	if _, err := NewOutboxRepo(odd).ResetFetchedTimeout(ctx, "svc", now, 1); err == nil {
+	if _, err := resetFetchedTimeoutSQL("oracle"); err == nil {
 		t.Fatal("不支持的数据库类型应失败")
 	}
 }

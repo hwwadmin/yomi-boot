@@ -5,6 +5,7 @@ package event
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"sync"
 	"time"
@@ -21,13 +22,11 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/logger"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-
-	"gorm.io/gorm"
 )
 
 // Deps 事件组件依赖
 type Deps struct {
-	DB              *gorm.DB
+	DB              *sql.DB
 	TxExecutor      tx.Executor
 	Transport       wire.Transport // 调度投递和死信重投需要同步确认
 	DistLockFactory distlock.DistLockFactory
@@ -129,9 +128,6 @@ func (deps Deps) runtime(eventCfg Config) (cfg.Runtime, error) {
 	}
 	if deps.DB == nil {
 		return cfg.Runtime{}, errors.New("event: 数据库未初始化")
-	}
-	if tx.IsTransaction(deps.DB) {
-		return cfg.Runtime{}, ErrTransactionMismatch
 	}
 	if deps.TxExecutor == nil {
 		return cfg.Runtime{}, errors.New("event: 事务执行器未初始化")

@@ -15,33 +15,33 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
 )
 
-// TestConn_CloseIdempotent 验证 Conn.Close 可重复调用，且关闭后不再持有 GORM 句柄
+// TestConn_CloseIdempotent 验证 Conn.Close 可重复调用，且关闭后不再持有 SQL 句柄
 func TestConn_CloseIdempotent(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t)
+	poolDB, cleanup := dbtest.New(t)
 	defer cleanup()
 
 	conn := &Conn{}
-	conn.db.Store(gormDB)
+	conn.db.Store(poolDB)
 	if err := conn.Close(); err != nil {
 		t.Fatalf("首次关闭失败: %v", err)
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatalf("重复关闭应返回 nil: %v", err)
 	}
-	if conn.GORM() != nil {
-		t.Fatal("关闭后 GORM 应返回 nil")
+	if conn.DB() != nil {
+		t.Fatal("关闭后 SQL 应返回 nil")
 	}
 }
 
-// TestConn_CloseConcurrentWithGORM 验证 Close 与 GORM 并发调用无数据竞争（W-1 回归）。
+// TestConn_CloseConcurrentWithSQL 验证 Close 与 SQL 并发调用无数据竞争（W-1 回归）。
 // 竞争本身只有 go test -race 能检出，本用例为其载体；无 nil 检查的读方遵循
-// 「关闭后 GORM 返回 nil」契约须自行判空，不构成本用例关注点
-func TestConn_CloseConcurrentWithGORM(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t)
+// 「关闭后 SQL 返回 nil」契约须自行判空，不构成本用例关注点
+func TestConn_CloseConcurrentWithSQL(t *testing.T) {
+	poolDB, cleanup := dbtest.New(t)
 	defer cleanup()
 
 	conn := &Conn{}
-	conn.db.Store(gormDB)
+	conn.db.Store(poolDB)
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
@@ -54,8 +54,8 @@ func TestConn_CloseConcurrentWithGORM(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					if g := conn.GORM(); g != nil {
-						_ = g.Statement
+					if g := conn.DB(); g != nil {
+						_ = g.Stats()
 					}
 				}
 			}
@@ -67,8 +67,8 @@ func TestConn_CloseConcurrentWithGORM(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
-	if conn.GORM() != nil {
-		t.Fatal("关闭后 GORM 应返回 nil")
+	if conn.DB() != nil {
+		t.Fatal("关闭后 SQL 应返回 nil")
 	}
 }
 
@@ -86,8 +86,8 @@ func TestOpen_RejectsInvalidConfig(t *testing.T) {
 // TestConn_NilSafe 验证 nil Conn 的访问器与 Close 安全
 func TestConn_NilSafe(t *testing.T) {
 	var conn *Conn
-	if conn.GORM() != nil {
-		t.Fatal("nil Conn 的 GORM 应返回 nil")
+	if conn.DB() != nil {
+		t.Fatal("nil Conn 的 SQL 应返回 nil")
 	}
 	if conn.Type() != "" {
 		t.Fatal("nil Conn 的 Type 应返回空值")
@@ -109,7 +109,7 @@ func TestBuildDSN_UnsupportedType(t *testing.T) {
 	}
 }
 
-func TestConnClose_NilGorm(t *testing.T) {
+func TestConnClose_NilSQL(t *testing.T) {
 	if err := (&Conn{}).Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
@@ -64,8 +63,13 @@ func TestReplaceMiddlewareImplementationUsesOriginalDecision(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			spec := server.Middleware(100, nil, func(plugin.Scope) gin.HandlerFunc {
-				return func(c *gin.Context) { c.Header("X-Custom", "active"); c.Next() }
+			spec := server.Middleware(100, nil, func(plugin.Scope) func(http.Handler) http.Handler {
+				return func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+						w.Header().Set("X-Custom", "active")
+						next.ServeHTTP(w, req)
+					})
+				}
 			})
 			if err := b.ReplaceImplementation("http.cors", spec.New); err != nil {
 				t.Fatal(err)
@@ -130,13 +134,15 @@ func TestStandardPruningAndOrderedMiddleware(t *testing.T) {
 			id    string
 			order int
 		}{{"third", 650}, {"first", 150}, {"second", 150}} {
-			spec := server.Middleware(item.order, nil, func(plugin.Scope) gin.HandlerFunc {
-				return func(c *gin.Context) {
-					if c.Request.Context().Value(logKey{}) != 1 {
-						t.Error("missing or repeated context binding")
-					}
-					c.Writer.Header().Add("X-Layer", item.id)
-					c.Next()
+			spec := server.Middleware(item.order, nil, func(plugin.Scope) func(http.Handler) http.Handler {
+				return func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+						if req.Context().Value(logKey{}) != 1 {
+							t.Error("missing or repeated context binding")
+						}
+						w.Header().Add("X-Layer", item.id)
+						next.ServeHTTP(w, req)
+					})
 				}
 			})
 			if err := b.Use(plugin.Fixed(item.id, spec)); err != nil {

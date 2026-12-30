@@ -18,7 +18,7 @@ func TestRepoGuards(t *testing.T) {
 	if len(uniqueIDs(ids)) != 3 {
 		t.Fatal("重复主键应去重")
 	}
-	if err := hardDeleteByIDs(context.Background(), nil, nil, nil); err != nil {
+	if _, err := deleteMatchingIDs(context.Background(), nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 

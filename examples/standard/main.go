@@ -7,12 +7,12 @@ import (
 	"net/http"
 	"sync/atomic"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/boot"
 	"github.com/hwwadmin/yomi-boot/boot/app"
 	"github.com/hwwadmin/yomi-boot/boot/server"
 	"github.com/hwwadmin/yomi-boot/component/common/snowflake"
 	"github.com/hwwadmin/yomi-boot/component/core/router"
+	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/ids"
 )
@@ -24,14 +24,14 @@ func (c *counter) NextID() (int64, error) { return c.value.Add(1), nil }
 
 type api struct{ ids snowflake.Generator }
 
-func (a api) Routes(group *gin.RouterGroup) {
-	group.GET("/id", func(ctx *gin.Context) {
+func (a api) Routes(group *http.ServeMux) {
+	group.HandleFunc("GET /id", func(w http.ResponseWriter, req *http.Request) {
 		id, err := a.ids.NextID()
 		if err != nil {
-			ctx.Status(http.StatusInternalServerError)
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		ctx.JSON(http.StatusOK, gin.H{"id": id})
+		httputil.JSON(w, http.StatusOK, map[string]any{"id": id})
 	})
 }
 

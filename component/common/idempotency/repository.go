@@ -5,24 +5,23 @@ package idempotency
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db"
-	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
+	"github.com/hwwadmin/yomi-boot/component/common/internal/sqlkit"
 	"github.com/hwwadmin/yomi-boot/component/core/errors"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
-
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
+	"github.com/hwwadmin/yomi-boot/internal/sqlmeta"
 )
 
 // Repository 提供 t_sys_biz 表访问
 type Repository struct {
-	DB *gorm.DB
+	DB *sql.DB
 }
 
 // NewRepository 创建仓储
-func NewRepository(dbConn *gorm.DB) *Repository {
+func NewRepository(dbConn *sql.DB) *Repository {
 	return &Repository{DB: dbConn}
 }
 
@@ -31,32 +30,27 @@ func NewRepository(dbConn *gorm.DB) *Repository {
 // MySQL 直接插入并识别重复键，避免 clientFoundRows 将冲突的空更新也报告为 1 行。
 // PostgreSQL 保留 ON CONFLICT，防止唯一键异常中止当前事务、无法反查。
 func (r *Repository) TryInsert(ctx context.Context, row *SysBiz) (bool, error) {
-	query := tx.Exec(ctx, r.DB)
-	isMySQL := query.Name() == "mysql"
-	if !isMySQL {
-		query = query.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "biz_id"}, {Name: "biz_sub_id"}},
-			DoNothing: true,
-		})
+	dialect := sqlmeta.Info(r.DB).Dialect
+	q := bizInsert + bizTuple
+	if dialect == enums.Postgres {
+		q += " ON CONFLICT (biz_id,biz_sub_id) DO NOTHING"
 	}
-	result := query.Create(row)
-	if result.Error != nil {
-		if isMySQL && db.IsDuplicateKey(result.Error, enums.MySQL) {
+	n, err := sqlkit.Exec(ctx, r.DB, q, bizArgs(row)...)
+	if err != nil {
+		if dialect == enums.MySQL && db.IsDuplicateKey(err, dialect) {
 			return false, nil
 		}
-		return false, errors.Wrap(result.Error, "插入幂等记录失败")
+		return false, errors.Wrap(err, "插入幂等记录失败")
 	}
-	return result.RowsAffected == 1, nil
+	return n == 1, nil
 }
 
 // FindByKey 按幂等键查询，记录不存在时返回 nil, nil
 func (r *Repository) FindByKey(ctx context.Context, bizID, bizSubID string) (*SysBiz, error) {
 	var row SysBiz
-	err := tx.Exec(ctx, r.DB).
-		Where("biz_id = ? AND biz_sub_id = ?", bizID, bizSubID).
-		First(&row).Error
+	err := sqlkit.One(ctx, r.DB, bizSelect+"AND biz_id=? AND biz_sub_id=? LIMIT 1", bizScan(&row), bizID, bizSubID)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, errors.Wrap(err, "查询幂等记录失败")
@@ -78,23 +72,21 @@ func (r *Repository) MarkCompleted(ctx context.Context, id int64, responseData [
 }
 
 func (r *Repository) markCompleted(ctx context.Context, id int64, key *Key, responseData []byte) error {
-	query := tx.Exec(ctx, r.DB).Model(&SysBiz{}).
-		Where("id = ? AND status = ?", id, StatusProcessing)
-	if key != nil {
-		query = query.Where("biz_id = ? AND biz_sub_id = ?", key.BizID, key.BizSubID)
-	}
 	stored, err := encodeDBSnapshot(id, responseData)
 	if err != nil {
 		return errors.Wrap(err, "编码幂等响应失败")
 	}
-	result := query.Updates(map[string]any{
-		"status":        StatusCompleted,
-		"response_data": stored,
-	})
-	if result.Error != nil {
-		return errors.Wrap(result.Error, "更新幂等记录状态失败")
+	q := "UPDATE t_sys_biz SET status=?,response_data=?,update_time=? WHERE id=? AND status=? AND delete_time IS NULL"
+	args := []any{StatusCompleted, stored, time.Now(), id, StatusProcessing}
+	if key != nil {
+		q += " AND biz_id=? AND biz_sub_id=?"
+		args = append(args, key.BizID, key.BizSubID)
 	}
-	if result.RowsAffected == 0 {
+	n, err := sqlkit.Exec(ctx, r.DB, q, args...)
+	if err != nil {
+		return errors.Wrap(err, "更新幂等记录状态失败")
+	}
+	if n == 0 {
 		return errors.New("幂等记录状态更新未生效")
 	}
 	return nil
@@ -108,20 +100,19 @@ func (r *Repository) DeleteStaleProcessing(ctx context.Context, before time.Time
 	if limit <= 0 {
 		return 0, errors.New("清理批量大小必须大于 0")
 	}
-	db := tx.Exec(ctx, r.DB)
-	var ids []int64
-	if err := db.Unscoped().Model(&SysBiz{}).
-		Where("status = ? AND update_time < ?", StatusProcessing, before).
-		Limit(limit).
-		Pluck("id", &ids).Error; err != nil {
+	ids, err := sqlkit.IDs(ctx, r.DB,
+		"SELECT id FROM t_sys_biz WHERE status=? AND update_time<? ORDER BY update_time,id LIMIT ?",
+		StatusProcessing, before, limit,
+	)
+	if err != nil {
 		return 0, errors.Wrap(err, "查询超时幂等记录失败")
 	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	result := db.Unscoped().Where("id IN ? AND status = ? AND update_time < ?", ids, StatusProcessing, before).Delete(&SysBiz{})
-	if result.Error != nil {
-		return 0, errors.Wrap(result.Error, "清理超时幂等记录失败")
-	}
-	return result.RowsAffected, nil
+	// 再次核对状态和时间，避免删除扫描后才完成的请求。
+	return sqlkit.Exec(ctx, r.DB,
+		"DELETE FROM t_sys_biz WHERE status=? AND update_time<? AND id IN "+sqlkit.Placeholders(len(ids)),
+		sqlkit.WithIDs([]any{StatusProcessing, before}, ids)...,
+	)
 }

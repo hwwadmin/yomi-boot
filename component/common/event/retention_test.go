@@ -7,25 +7,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/dbtest"
 	"github.com/hwwadmin/yomi-boot/component/common/distlock"
 	"github.com/hwwadmin/yomi-boot/component/common/event/cfg"
 	"github.com/hwwadmin/yomi-boot/component/common/event/model"
 	"github.com/hwwadmin/yomi-boot/component/common/event/repo"
-	"gorm.io/gorm"
+	"github.com/hwwadmin/yomi-boot/component/common/roundrobin"
 )
 
 // TestRetentionCleanerCleanOutbox 验证只删除过期的发送成功且无死信引用的记录
 func TestRetentionCleanerCleanOutbox(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventOutbox{}, model.SysEventOutboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -40,12 +39,12 @@ func TestRetentionCleanerCleanOutbox(t *testing.T) {
 	for i := range rows {
 		rows[i].ID = int64(i + 1)
 	}
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化发件箱数据失败: %v", err)
 	}
 	dlq := &model.SysEventOutboxDlq{ServiceName: "svc", EventOutboxID: 4, ErrorMsg: "failed"}
 	dlq.ID = 100
-	if err := gormDB.Create(dlq).Error; err != nil {
+	if err := dbtest.Insert(poolDB, dlq); err != nil {
 		t.Fatalf("初始化死信数据失败: %v", err)
 	}
 
@@ -60,7 +59,7 @@ func TestRetentionCleanerCleanOutbox(t *testing.T) {
 				MaxBatches: 10,
 			},
 		},
-		repo.NewOutboxRepo(gormDB),
+		repo.NewOutboxRepo(poolDB),
 		nil,
 	)
 	if err := cleaner.cleanOutbox(context.Background()); err != nil {
@@ -68,13 +67,13 @@ func TestRetentionCleanerCleanOutbox(t *testing.T) {
 	}
 
 	var count int64
-	if err := gormDB.Unscoped().Model(&model.SysEventOutbox{}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox WHERE 1=1").Scan(&count); err != nil {
 		t.Fatalf("查询发件箱数量失败: %v", err)
 	}
 	if count != 3 {
 		t.Fatalf("期望保留 3 条，实际 %d 条", count)
 	}
-	if err := gormDB.Unscoped().Model(&model.SysEventOutbox{}).Where("id = ?", 1).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox WHERE 1=1 AND id = ?", 1).Scan(&count); err != nil {
 		t.Fatalf("查询已删除记录失败: %v", err)
 	}
 	if count != 0 {
@@ -84,8 +83,8 @@ func TestRetentionCleanerCleanOutbox(t *testing.T) {
 
 // TestRetentionCleanerCleanInbox 验证只删除过期且无死信引用的收件箱记录
 func TestRetentionCleanerCleanInbox(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventInbox{}, model.SysEventInboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -102,12 +101,12 @@ func TestRetentionCleanerCleanInbox(t *testing.T) {
 	for i := range rows {
 		rows[i].ID = int64(i + 1)
 	}
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化收件箱数据失败: %v", err)
 	}
 	dlq := &model.SysEventInboxDlq{ServiceName: "svc", EventID: "event-3", Topic: "topic", ErrorMsg: "failed"}
 	dlq.ID = 100
-	if err := gormDB.Create(dlq).Error; err != nil {
+	if err := dbtest.Insert(poolDB, dlq); err != nil {
 		t.Fatalf("初始化死信数据失败: %v", err)
 	}
 
@@ -123,20 +122,20 @@ func TestRetentionCleanerCleanInbox(t *testing.T) {
 			},
 		},
 		nil,
-		repo.NewInboxRepo(gormDB),
+		repo.NewInboxRepo(poolDB),
 	)
 	if err := cleaner.cleanInbox(context.Background()); err != nil {
 		t.Fatalf("清理收件箱失败: %v", err)
 	}
 
 	var count int64
-	if err := gormDB.Unscoped().Model(&model.SysEventInbox{}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox WHERE 1=1").Scan(&count); err != nil {
 		t.Fatalf("查询收件箱数量失败: %v", err)
 	}
 	if count != 2 {
 		t.Fatalf("期望保留 2 条，实际 %d 条", count)
 	}
-	if err := gormDB.Unscoped().Model(&model.SysEventInbox{}).Where("id = ?", 1).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_inbox WHERE 1=1 AND id = ?", 1).Scan(&count); err != nil {
 		t.Fatalf("查询已删除记录失败: %v", err)
 	}
 	if count != 0 {
@@ -146,8 +145,8 @@ func TestRetentionCleanerCleanInbox(t *testing.T) {
 
 // TestRetentionCleanerBatchLimit 验证单轮清理受最大批数限制
 func TestRetentionCleanerBatchLimit(t *testing.T) {
-	gormDB, cleanup := dbtest.New(t,
-		dbtest.WithTables(model.SysEventOutbox{}, model.SysEventOutboxDlq{}),
+	poolDB, cleanup := dbtest.New(t,
+		dbtest.WithSQLFiles("../../../sql/mysql/t_sys_event.sql"),
 	)
 	defer cleanup()
 
@@ -163,7 +162,7 @@ func TestRetentionCleanerBatchLimit(t *testing.T) {
 		})
 		rows[i].ID = int64(i + 1)
 	}
-	if err := gormDB.Create(&rows).Error; err != nil {
+	if err := dbtest.Insert(poolDB, &rows); err != nil {
 		t.Fatalf("初始化发件箱数据失败: %v", err)
 	}
 
@@ -178,7 +177,7 @@ func TestRetentionCleanerBatchLimit(t *testing.T) {
 				MaxBatches: 2,
 			},
 		},
-		repo.NewOutboxRepo(gormDB),
+		repo.NewOutboxRepo(poolDB),
 		nil,
 	)
 	if err := cleaner.cleanOutbox(context.Background()); err != nil {
@@ -186,7 +185,7 @@ func TestRetentionCleanerBatchLimit(t *testing.T) {
 	}
 
 	var count int64
-	if err := gormDB.Unscoped().Model(&model.SysEventOutbox{}).Count(&count).Error; err != nil {
+	if err := poolDB.QueryRow("SELECT COUNT(*) FROM t_sys_event_outbox WHERE 1=1").Scan(&count); err != nil {
 		t.Fatalf("查询发件箱数量失败: %v", err)
 	}
 	if count != 1 {
@@ -409,17 +408,17 @@ func TestRetentionRechecksDeadLettersBeforeDelete(t *testing.T) {
 	}
 	// 候选查询完成后、真正删除前，在另一个事务提交引用。
 	inserted := false
-	if err := db.Callback().Delete().Before("gorm:begin_transaction").Register("test:add-reference", func(_ *gorm.DB) {
+	dbtest.BeforeSQL(db, func(ctx context.Context, q string) error {
+		if !strings.HasPrefix(q, "DELETE ") {
+			return nil
+		}
+
 		if inserted {
-			return
+			return nil
 		}
 		inserted = true
-		if err := dlq.Insert(ctx, &model.SysEventInboxDlq{ID: 91, ServiceName: row.ServiceName, EventID: row.EventID, Topic: row.Topic}); err != nil {
-			t.Fatal(err)
-		}
-	}); err != nil {
-		t.Fatal(err)
-	}
+		return dlq.Insert(ctx, &model.SysEventInboxDlq{ID: 91, ServiceName: row.ServiceName, EventID: row.EventID, Topic: row.Topic})
+	})
 	runtime := cfg.Runtime{ServiceName: "svc", InboxCleanup: cfg.CleanupRuntime{Retention: 24 * time.Hour, BatchSize: 10, MaxBatches: 1}, InboxDlqSize: 10}
 	if err := NewRetentionCleaner(runtime, nil, inbox).cleanInbox(ctx); err != nil {
 		t.Fatal(err)

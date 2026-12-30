@@ -1,7 +1,7 @@
-// Package ginrecord 提供 HTTP 访问记录采集与处理能力
+// Package recordhttp 提供 HTTP 访问记录采集与处理能力
 //
 // @author zwei
-package ginrecord
+package recordhttp
 
 import (
 	"bytes"
@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/hwwadmin/yomi-boot/component/common/httprecord"
 	"github.com/hwwadmin/yomi-boot/component/core/accesslog"
 	"github.com/hwwadmin/yomi-boot/component/core/appctx"
@@ -23,7 +22,6 @@ import (
 	"github.com/hwwadmin/yomi-boot/component/core/response"
 	sharederr "github.com/hwwadmin/yomi-boot/component/core/shared/error"
 	"github.com/hwwadmin/yomi-boot/component/core/traceid"
-	"github.com/hwwadmin/yomi-boot/component/core/utils/ginutil"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/httputil"
 	"github.com/hwwadmin/yomi-boot/component/core/utils/utf8util"
 )
@@ -46,53 +44,57 @@ type HttpRecordMiddleware struct {
 	mask     *masking.Service
 }
 
-// Handler 返回当前中间件实例对应的 gin 中间件处理器
+// Handler 返回当前中间件实例对应的 HTTP 中间件处理器
 // 在请求前后采集访问信息，并在请求结束后调用 accesslog.Service 处理
-func (m *HttpRecordMiddleware) Handler() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if !m.cfg.MiddlewareEnabled || m.shouldSkip(c.Request.URL.Path) {
-			c.Next()
-			return
-		}
-
-		// 后置阶段 c.Request.Context() 可能已被后续中间件（如 httpguard）取消，
-		// 投递记录须使用进入时的请求上下文
-		ctx := c.Request.Context()
-
-		start := time.Now()
-		requestAt := start
-		// 未记录响应体时不包装 Writer，避免每个请求都拷贝响应字节；状态码仍从原 Writer 读取
-		var blw *bodyRecordWriter
-		if m.cfg.RecordResponseBody {
-			blw = newBodyRecordWriter(c.Writer, m.cfg.MaxResponseBodySizeOrDefault())
-			c.Writer = blw
-		}
-
-		var requestBody string
-		var requestBodyTruncated bool
-		// multipart、图片、二进制与访问日志一样不读正文，避免把上传内容读进记录；请求元数据仍采集
-		if m.cfg.RecordRequestBody && !omitBodyByContentType(c.GetHeader("Content-Type")) {
-			var err error
-			requestBody, requestBodyTruncated, err = readRequestBodyForRecord(c.Request, m.cfg.MaxRequestBodySizeOrDefault())
-			if err != nil {
-				logger.Warn(ctx, "读取请求体失败", "error", err)
-				handler.WriteBusinessError(c, errors.Sentinel(sharederr.ErrInvalidBody))
-				c.Abort()
-				m.safeInvoke(ctx, m.buildRecord(c, requestAt, time.Since(start), requestBody, false, blw))
+func (m *HttpRecordMiddleware) Handler() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !m.cfg.MiddlewareEnabled || m.shouldSkip(req.URL.Path) {
+				next.ServeHTTP(w, req)
 				return
 			}
-			// 截断残片不是合法 JSON，无法按字段脱敏；为避免敏感字段原文落盘，截断时不记正文
-			if requestBodyTruncated {
-				requestBody = ""
-			} else {
-				requestBody = m.mask.MaskJSON(requestBody)
+
+			// 后置阶段 req.Context() 可能已被后续中间件（如 httpguard）取消，
+			// 投递记录须使用进入时的请求上下文
+			ctx := req.Context()
+			req, current := httputil.Observe(req)
+			status := &httputil.Writer{ResponseWriter: w}
+			w = status
+
+			start := time.Now()
+			requestAt := start
+			// 只在需要记录响应体时额外复制响应字节。
+			var blw *bodyRecordWriter
+			if m.cfg.RecordResponseBody {
+				blw = newBodyRecordWriter(w, m.cfg.MaxResponseBodySizeOrDefault())
+				w = blw
 			}
-		}
 
-		c.Next()
+			var requestBody string
+			var requestBodyTruncated bool
+			// multipart、图片、二进制与访问日志一样不读正文，避免把上传内容读进记录；请求元数据仍采集
+			if m.cfg.RecordRequestBody && !omitBodyByContentType(req.Header.Get("Content-Type")) {
+				var err error
+				requestBody, requestBodyTruncated, err = readRequestBodyForRecord(req, m.cfg.MaxRequestBodySizeOrDefault())
+				if err != nil {
+					logger.Warn(ctx, "读取请求体失败", "error", err)
+					handler.WriteBusinessError(w, req, errors.Sentinel(sharederr.ErrInvalidBody))
+					m.safeInvoke(ctx, m.buildRecord(status, req, requestAt, time.Since(start), requestBody, false, blw))
+					return
+				}
+				// 截断残片不是合法 JSON，无法按字段脱敏；为避免敏感字段原文落盘，截断时不记正文
+				if requestBodyTruncated {
+					requestBody = ""
+				} else {
+					requestBody = m.mask.MaskJSON(requestBody)
+				}
+			}
 
-		record := m.buildRecord(c, requestAt, time.Since(start), requestBody, requestBodyTruncated, blw)
-		m.safeInvoke(ctx, record)
+			next.ServeHTTP(w, req)
+
+			record := m.buildRecord(status, current(), requestAt, time.Since(start), requestBody, requestBodyTruncated, blw)
+			m.safeInvoke(ctx, record)
+		})
 	}
 }
 
@@ -122,32 +124,32 @@ func (m *HttpRecordMiddleware) safeInvoke(ctx context.Context, record *accesslog
 	m.svc.Handle(ctx, record)
 }
 
-// buildRecord 根据 Gin 上下文与采集结果组装访问记录快照
+// buildRecord 根据 请求上下文与采集结果组装访问记录快照
 func (m *HttpRecordMiddleware) buildRecord(
-	c *gin.Context,
+	w *httputil.Writer, req *http.Request,
 	requestAt time.Time,
 	duration time.Duration,
 	requestBody string,
 	requestBodyTruncated bool,
 	blw *bodyRecordWriter,
 ) *accesslog.Record {
-	r := c.Request
-	skipResponseBody := blw == nil || blw.skipped || omitBodyByContentType(c.Writer.Header().Get("Content-Type"))
+	r := req
+	skipResponseBody := blw == nil || blw.skipped || omitBodyByContentType(w.Header().Get("Content-Type"))
 	truncated := blw != nil && blw.truncated && !skipResponseBody
 	record := &accesslog.Record{
 		ServiceType:           m.serviceType(),
 		ServiceVersion:        m.serviceVersion(),
-		TraceParent:           traceid.FromContext(c.Request.Context()),
+		TraceParent:           traceid.FromContext(req.Context()),
 		RequestAt:             requestAt,
 		Duration:              duration,
 		Method:                r.Method,
 		Path:                  r.URL.Path,
-		Route:                 c.FullPath(),
-		ClientIP:              ginutil.ClientIP(c),
+		Route:                 httputil.Route(req),
+		ClientIP:              httputil.ClientIP(req),
 		UserAgent:             r.UserAgent(),
 		RequestBody:           requestBody,
 		RequestBodyTruncated:  requestBodyTruncated,
-		StatusCode:            c.Writer.Status(),
+		StatusCode:            w.Status(),
 		ResponseBodyTruncated: truncated,
 		ResponseWriteFailed:   blw != nil && blw.writeFailed,
 	}
@@ -169,7 +171,7 @@ func (m *HttpRecordMiddleware) buildRecord(
 	}
 
 	if record.ResponseBody != "" {
-		record.BizCode, record.BizMsg = parseBizResponse(c, record.ResponseBody)
+		record.BizCode, record.BizMsg = parseBizResponse(req, record.ResponseBody)
 	}
 
 	if record.StatusCode == 0 {
@@ -253,9 +255,9 @@ func readRequestBodyForRecord(r *http.Request, maxSize int) (string, bool, error
 	return string(cut), false, nil
 }
 
-// bodyRecordWriter 包装 gin.ResponseWriter，在写回客户端的同时采集响应体
+// bodyRecordWriter 包装 http.ResponseWriter，在写回客户端的同时采集响应体
 type bodyRecordWriter struct {
-	gin.ResponseWriter
+	*httputil.Writer
 	body        bytes.Buffer // body 是已采集的响应体内容
 	maxSize     int          // maxSize 是响应体记录最大采集字节数；<0 表示不截断
 	truncated   bool         // truncated 表示响应体是否因超出限制被截断
@@ -264,16 +266,16 @@ type bodyRecordWriter struct {
 }
 
 // newBodyRecordWriter 创建带响应体采集能力的 ResponseWriter 包装器
-func newBodyRecordWriter(writer gin.ResponseWriter, maxSize int) *bodyRecordWriter {
+func newBodyRecordWriter(writer http.ResponseWriter, maxSize int) *bodyRecordWriter {
 	return &bodyRecordWriter{
-		ResponseWriter: writer,
-		maxSize:        maxSize,
+		Writer:  &httputil.Writer{ResponseWriter: writer},
+		maxSize: maxSize,
 	}
 }
 
 // Write 写入响应字节并同步采集记录内容
 func (w *bodyRecordWriter) Write(b []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(b)
+	n, err := w.Writer.Write(b)
 	if err != nil || n != len(b) {
 		w.writeFailed = true
 	} else if !w.writeFailed {
@@ -284,13 +286,7 @@ func (w *bodyRecordWriter) Write(b []byte) (int, error) {
 
 // WriteString 写入响应字符串并同步采集记录内容
 func (w *bodyRecordWriter) WriteString(s string) (int, error) {
-	n, err := w.ResponseWriter.WriteString(s)
-	if err != nil || n != len(s) {
-		w.writeFailed = true
-	} else if !w.writeFailed {
-		w.capture([]byte(s))
-	}
-	return n, err
+	return w.Write([]byte(s))
 }
 
 // capture 按 maxSize 限制采集响应体片段；maxSize < 0 表示不截断。
@@ -356,18 +352,18 @@ func collectRequestHeaders(r *http.Request, mask *masking.Service) map[string]st
 }
 
 // parseBizResponse 从响应 JSON 中解析业务 code 与 msg（经已注册 Encoder.Parse）
-func parseBizResponse(c *gin.Context, body string) (code, msg string) {
-	parsed, ok := response.For(c).Parse([]byte(body))
+func parseBizResponse(req *http.Request, body string) (code, msg string) {
+	parsed, ok := response.For(req).Parse([]byte(body))
 	if !ok {
 		return "", ""
 	}
 	return parsed.Code, parsed.Msg
 }
 
-// Middleware 返回基于 accesslog.Service 与配置注入的 gin 中间件（gin.HandlerFunc）
+// Middleware 返回基于 accesslog.Service 与配置注入的 HTTP 中间件（func(http.Handler) http.Handler）
 // svc 为可选依赖（为 nil 时跳过记录处理），app 为必填依赖缺失时启动期 fail-fast，
 // mask 为注入的统一脱敏服务；是否调用脱敏由 cfg.MaskSensitive 在组件内聚判定
-func Middleware(svc accesslog.Service, cfg httprecord.Config, app appctx.AppCtx, mask *masking.Service, identity Identity) gin.HandlerFunc {
+func Middleware(svc accesslog.Service, cfg httprecord.Config, app appctx.AppCtx, mask *masking.Service, identity Identity) func(http.Handler) http.Handler {
 	if app == nil {
 		panic("httprecord: Middleware app 不能为 nil")
 	}

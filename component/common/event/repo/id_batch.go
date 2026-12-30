@@ -6,10 +6,9 @@ package repo
 
 import (
 	"context"
+	"database/sql"
 
-	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
-
-	"gorm.io/gorm"
+	"github.com/hwwadmin/yomi-boot/component/common/internal/sqlkit"
 )
 
 // idChunkSize 是批量 ID 操作的单片上限，避免触发数据库占位符上限（MySQL/PostgreSQL 均为 65535）
@@ -43,23 +42,14 @@ func uniqueIDs(ids []int64) []int64 {
 	return out
 }
 
-// hardDeleteByIDs 按主键分批硬删除，跳过 GORM 软删除。调用方负责包装错误。
+// deleteMatchingIDs 按主键分批硬删除。调用方负责包装错误。
 // 未在事务中时，任一分片失败后已执行的分片不会回滚。
-func hardDeleteByIDs(ctx context.Context, db *gorm.DB, ids []int64, row any) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	_, err := deleteMatchingIDs(tx.Exec(ctx, db), ids, row)
-	return err
-}
-
-// deleteMatchingIDs 在每片 DELETE 中保留调用方的筛选条件，按实际受影响行计数。
-func deleteMatchingIDs(query *gorm.DB, ids []int64, row any) (int64, error) {
-	var n int64
+func deleteMatchingIDs(ctx context.Context, db *sql.DB, ids []int64, statement string, args ...any) (int64, error) {
+	var total int64
 	err := forEachIDChunk(ids, func(chunk []int64) error {
-		result := query.Session(&gorm.Session{}).Unscoped().Where("id IN ?", chunk).Delete(row)
-		n += result.RowsAffected
-		return result.Error
+		n, err := sqlkit.Exec(ctx, db, statement+" AND id IN "+sqlkit.Placeholders(len(chunk)), sqlkit.WithIDs(args, chunk)...)
+		total += n
+		return err
 	})
-	return n, err
+	return total, err
 }

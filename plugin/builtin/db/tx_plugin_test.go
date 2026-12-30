@@ -16,10 +16,7 @@ import (
 func TestLocalTxUsesBorrowedSource(t *testing.T) {
 	root, cleanup := dbtest.New(t)
 	defer cleanup()
-	pool, err := root.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool := root
 
 	for _, dialect := range []enums.DbType{enums.MySQL, enums.Postgres} {
 		t.Run(string(dialect), func(t *testing.T) {

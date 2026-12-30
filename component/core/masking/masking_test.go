@@ -335,7 +335,7 @@ func TestMaskQueryAndHeaderMap(t *testing.T) {
 	}
 }
 
-// TestMaskKV 验证 zap 风格 KV 脱敏与值递归
+// TestMaskKV 验证 结构化 KV 脱敏与值递归
 func TestMaskKV(t *testing.T) {
 	svc := newTestService(t, Config{Rules: []RuleConfig{
 		{Keys: []string{"password", "token"}, Strategy: StrategyRedact},

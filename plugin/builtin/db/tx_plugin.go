@@ -6,6 +6,7 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/component/common/db/tx"
 	"github.com/hwwadmin/yomi-boot/component/core/shared/enums"
+	"github.com/hwwadmin/yomi-boot/internal/sqlmeta"
 	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/plugin/contract/database"
 )
@@ -26,12 +27,11 @@ func LocalTx() plugin.Spec {
 	return plugin.Value(database.Tx, []plugin.Port{database.Primary.Port()}, func(_ context.Context, s plugin.Scope) (tx.Executor, error) {
 		src := plugin.MustGet(s, database.Primary)
 		root := src.Root
-		if root == nil || root.Config == nil || root.Statement == nil ||
-			root.Dialector == nil || root.Statement.ConnPool == nil || tx.IsTransaction(root) {
+		if root == nil {
 			return nil, fmt.Errorf("tx: invalid database root")
 		}
-		if (src.Dialect != enums.MySQL && src.Dialect != enums.Postgres) || root.Name() != string(src.Dialect) {
-			return nil, fmt.Errorf("tx: declared dialect %q does not match supported source %q", src.Dialect, root.Name())
+		if (src.Dialect != enums.MySQL && src.Dialect != enums.Postgres) || string(sqlmeta.Info(root).Dialect) != string(src.Dialect) {
+			return nil, fmt.Errorf("tx: declared dialect %q does not match supported source %q", src.Dialect, string(sqlmeta.Info(root).Dialect))
 		}
 		return tx.NewLocalRunner(root), nil
 	}, nil)

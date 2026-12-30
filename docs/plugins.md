@@ -7,7 +7,7 @@
 ## 从哪里开始？
 
 - 想**自己选组件**，从 `b := app.New(app.Options{})` 开始。调用 `b.Section(...)` 注册配置，再用 `b.Use(...)` 添加插件。只订阅消息可以参考 [Stream 消费者](../examples/stream-worker/main.go)。
-- 想**使用标准 Gin 服务**，从 `b, err := boot.New(app.Options{})` 开始，先检查错误。它已包含[常用插件](../plugin/builtin/plugins.go)和 [Gin 中间件](../boot/middleware.go)。加入业务路由后调用 `boot.Serve(b)`。无需增删预设时也可以直接用 `boot.Run(defs...)`。
+- 想**使用标准 HTTP 服务**，从 `b, err := boot.New(app.Options{})` 开始，先检查错误。它已包含[常用插件](../plugin/builtin/plugins.go)和 [HTTP 中间件](../boot/middleware.go)。加入业务路由后调用 `boot.Serve(b)`。无需增删预设时也可以直接用 `boot.Run(defs...)`。
 
 下面的操作都要在 `b.Build(ctx)` 或 `boot.Serve(b)` 之前完成。每次构建都要用新的 `b`。
 
@@ -32,13 +32,13 @@ if err := b.RemoveSection("token"); err != nil {
 }
 ```
 
-再删掉 YAML 中的 `token` 段。标准 Gin 服务会跳过 `http.token`。如果还需要 Token 服务，只想改某个中间件，见 [HTTP 和 Gin](http.md)。
+再删掉 YAML 中的 `token` 段。标准 HTTP 服务会跳过 `http.token`。如果还需要 Token 服务，只想改某个中间件，见 [HTTP 和中间件](http.md)。
 
 ## 常见功能对应哪个插件？
 
 | 想改的功能 | 从这里找 |
 | --- | --- |
-| ID 生成 | [Gin 示例](../examples/standard/main.go)用 `Replace` 把 `snowflake` 换成本地计数器。计数器仅用于单进程演示 |
+| ID 生成 | [HTTP 示例](../examples/standard/main.go)用 `Replace` 把 `snowflake` 换成本地计数器。计数器仅用于单进程演示 |
 | 数据库和事务 | `db` 提供连接，`tx` 提供事务。复用项目已有的连接时，参考 [dbplugin.LocalTx](../plugin/builtin/db/tx_plugin.go) |
 | Redis 和限流 | `redis` 管连接，`redis-service` 提供常用操作，`redis-lock` 管锁。业务必须实际限流时依赖 `ratelimit.Enforced`，允许关闭时用 `ratelimit.Limit` |
 | 日志和时区 | `logger` 使用 `app` 和 `timezone`。只替换日志输出可参考[自定义输出示例](../boot/extensions_test.go) |
