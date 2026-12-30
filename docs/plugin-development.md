@@ -27,7 +27,7 @@ func counter() plugin.Definition {
 
 ```go
 func countRequests() plugin.Definition {
-    layer := server.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
+    layer := web.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
         n := plugin.MustGet(s, requests)
         return func(next http.Handler) http.Handler {
             return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +60,7 @@ func countRequests() plugin.Definition {
 
 始终启用的插件可以用 `plugin.Fixed`。需要按 YAML 决定是否启用时，用 `plugin.Configured` 读取对应配置段，关闭时返回 `plugin.Disabled("原因")`。业务自己的配置段可用 `config.NewSection` 注册。
 
-以 [Redis Stream 配置](../plugin/builtin/redisstream/config.go)为例，用户打开 `publisher_enabled` 后，框架要检查是否真的有插件能发送消息。
+以自定义消息组件为例，用户打开 `publisher_enabled` 后，框架要检查是否真的有插件能发送消息。
 
 - **谁决定启用？** 插件的 `Decide` 或 `Configured` 回调。`ActivatedBy("redis_stream.publisher_enabled")` 只告诉框架这个插件对应哪个开关。
 - **谁检查配置？** 普通 `enabled` 开关用 `plugin.Settings`。有多个开关、默认开启或指定输出时，用 `plugin.SettingsFor` 返回当前需要的 `Role`。同一个角色要求的输出和入口必须由同一个已启用、未降级的插件提供。

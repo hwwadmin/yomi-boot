@@ -1,4 +1,4 @@
-// Package boot 提供标准 HTTP 应用预设。纯 Worker 和精简服务直接使用 boot/app。
+// Package boot 提供标准 HTTP 应用预设。纯 Worker 和精简服务直接使用 app。
 package boot
 
 import (
@@ -7,29 +7,31 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/hwwadmin/yomi-boot/boot/app"
-	"github.com/hwwadmin/yomi-boot/boot/banner"
-	"github.com/hwwadmin/yomi-boot/boot/server"
+	"github.com/hwwadmin/yomi-boot/app"
+	"github.com/hwwadmin/yomi-boot/boot/base"
+	"github.com/hwwadmin/yomi-boot/internal/banner"
 	"github.com/hwwadmin/yomi-boot/plugin"
-	"github.com/hwwadmin/yomi-boot/plugin/builtin"
-	"github.com/hwwadmin/yomi-boot/plugin/contract/base"
+	"github.com/hwwadmin/yomi-boot/web"
 )
 
-// New 返回尚未冻结的标准装配。应用须提供 server.Routes，其他节点按需替换或移除。
+// New 返回尚未冻结的标准装配。应用须提供 web.Routes，其他节点按需替换或移除。
 func New(opts app.Options) (*app.Builder, error) {
 	b := app.New(opts)
-	if err := b.Section(builtin.DefaultConfigs(server.Layers)...); err != nil {
+	if err := b.Section(
+		base.AppSection, base.MaskingSection, base.HTTPLogSection(web.Layers),
+		web.ConfigSection, CORSSection(web.Layers),
+	); err != nil {
 		return nil, err
 	}
-	if err := b.Use(builtin.Definitions()...); err != nil {
+	if err := b.Use(base.Definitions()...); err != nil {
 		return nil, err
 	}
 	if err := b.Use(standardMiddleware()...); err != nil {
 		return nil, err
 	}
-	engine := server.Engine()
+	engine := web.Engine()
 	engine.Context = []plugin.Key[plugin.ContextBinder]{base.Log}
-	if err := b.Use(engine, server.Listener()); err != nil {
+	if err := b.Use(engine, web.Listener()); err != nil {
 		return nil, err
 	}
 	return b, nil

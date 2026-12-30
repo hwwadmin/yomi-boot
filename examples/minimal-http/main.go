@@ -10,9 +10,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/boot/app"
-	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
+	"github.com/hwwadmin/yomi-boot/app"
 	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/web/httpserver"
 )
 
 func handler(context.Context, plugin.Scope) (http.Handler, error) {

@@ -11,7 +11,7 @@
 | 配置不对、依赖缺失或冲突 | 用 `errors.Is` 区分 `app.ErrConfig`、`app.ErrMissing` 和 `app.ErrConflict`。核对开关、插件 ID、接口名称和 Go 类型 |
 | 插件没有运行 | 查 `Plan().Skipped` 的原因，再看 `Steps` 中的 `ActivatedBy`（生效的开关）、`MatchedBy`（满足的条件）和 `RequestedBy`（谁需要它） |
 | 不知道某项功能由谁提供 | 查 `Plan().Providers`。一组中间件可能来自多个插件，查 `Contributors` |
-| 启动失败或任务意外退出 | 查 `Snapshot().History` 和 `TaskDetails`。用 `errors.As` 读取 [app.LifecycleError](../boot/app/errors.go) 的插件 ID、阶段和原因 |
+| 启动失败或任务意外退出 | 查 `Snapshot().History` 和 `TaskDetails`。用 `errors.As` 读取 [app.LifecycleError](../app/errors.go) 的插件 ID、阶段和原因 |
 
 ## 为什么服务在运行，却显示未就绪？
 
@@ -61,20 +61,17 @@ opts := app.Options{
 | 哪个组件不健康 | `plugin_healthy`、`plugin_probe_timeouts_total`、`plugin_last_healthy_timestamp_seconds` |
 | 哪些任务还没结束 | `app_inflight`、`app_tasks`、`plugin_probe_running` |
 | 停机花了多久 | `shutdown_duration_seconds`、`shutdown_stage_duration_seconds`、`shutdown_unfinished_total` |
-| 消息是否积压或重试 | `outbox_oldest_pending_seconds`、`consumer_retries_total` |
-| 是否丢记录、丢锁或等待数据库连接 | `http_record_dropped_total`、`lock_losses_total`、`db_pool_wait_seconds_total` |
 
-完整指标和标签见 [Prometheus 导出代码](../boot/metrics/prometheus.go)。更多状态字段见[应用快照](../boot/app/runtime.go)和[插件计划](../boot/app/plan.go)。
+完整指标和标签见 [Prometheus 导出代码](../metrics/prometheus.go)。更多状态字段见[应用快照](../app/runtime.go)和[插件计划](../app/plan.go)。
 
 ## 如何在本地验证？
 
-在仓库根目录运行下面的示例，按 Ctrl+C 停止。想先检查插件和示例代码，可以运行 `go test ./boot/app ./plugin ./examples`。
+在仓库根目录运行下面的示例，按 Ctrl+C 停止。想先检查插件和示例代码，可以运行 `go test ./app ./plugin ./examples`。
 
 | 示例 | 命令 | 预期结果 |
 | --- | --- | --- |
 | [标准库 HTTP](../examples/minimal-http/main.go) | `go run ./examples/minimal-http` | 访问 `http://127.0.0.1:8080/health` 返回 204 |
-| [HTTP 服务](../examples/standard/main.go) | `go run ./examples/standard` | 访问 `http://127.0.0.1:8081/id` 返回自增 ID |
+| [HTTP 服务](../examples/standard/main.go) | `go run ./examples/standard` | 访问 `http://127.0.0.1:8081/hello` 返回 hello |
 | [后台任务](../examples/worker/main.go) | `go run ./examples/worker` | 每秒输出一次 `tick` |
-| [Stream 消费者](workers.md#用测试消息确认接入) | `go run ./examples/stream-worker` | 需要专用的 Redis 测试库，收到消息后输出消息 ID |
 
-完整集成测试需要 Docker。运行 `go test -p 2 -count=1 ./...` 执行全量测试，用 `go vet ./...` 和 `golangci-lint run ./...` 做静态检查。
+扩展可通过 `meter.From(ctx)` 获取应用的指标对象。脱离运行时的调用可能返回 nil。用 `Add` 记录计数，`Set` 更新当前值，`Observe` 注册只读取内存的回调。导出时指标统一带 `component_` 前缀。指标名使用固定的字母、数字和下划线，不写入用户或请求标识。

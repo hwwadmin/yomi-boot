@@ -1,4 +1,4 @@
-// Package plugin 定义应用装配契约。能力在 Init 期间绑定，生命周期由 boot/app 驱动。
+// Package plugin 定义应用装配契约。能力在 Init 期间绑定，生命周期由 app 驱动。
 package plugin
 
 import (
@@ -8,8 +8,8 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/component/core/config"
-	"github.com/hwwadmin/yomi-boot/component/core/task"
+	"github.com/hwwadmin/yomi-boot/config"
+	"github.com/hwwadmin/yomi-boot/task"
 )
 
 // Port 同时标识能力名称和静态类型。相同类型的不同数据源使用不同名称。

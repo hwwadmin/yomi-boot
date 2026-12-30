@@ -1,0 +1,5 @@
+// Package handler 提供 HTTP 协议适配能力：请求绑定、用例执行与成功/失败响应输出、
+// 健康检查探针
+//
+// @author zwei
+package handler

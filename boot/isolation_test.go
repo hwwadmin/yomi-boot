@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/boot/app"
-	"github.com/hwwadmin/yomi-boot/boot/server"
-	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
-	"github.com/hwwadmin/yomi-boot/component/core/logger"
-	"github.com/hwwadmin/yomi-boot/component/core/masking"
-	"github.com/hwwadmin/yomi-boot/component/core/response"
-	"github.com/hwwadmin/yomi-boot/component/core/router"
+	"github.com/hwwadmin/yomi-boot/app"
+	"github.com/hwwadmin/yomi-boot/logger"
+	"github.com/hwwadmin/yomi-boot/masking"
 	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/web"
+	"github.com/hwwadmin/yomi-boot/web/httpserver"
+	"github.com/hwwadmin/yomi-boot/web/response"
+	"github.com/hwwadmin/yomi-boot/web/router"
 )
 
 // 两个引擎同时处理相同请求。每次写出各自的响应和脱敏日志，停止其中一个不能影响另一个。
@@ -55,7 +55,6 @@ log:
   mask_sensitive: true
   rotation: {max_size_mb: 1, retention_days: 1, max_backups: 1, max_total_mb: 1}
 http: {port: 8080}
-snowflake: {worker_id: 1}
 masking:
   placeholder: masked-%s
   rules:
@@ -83,8 +82,8 @@ masking:
 		t.Fatal(err)
 	}
 	api := instanceAPI{name: name}
-	if err = b.Use(server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) {
-		return server.Routing{Encoder: api, Registrars: []router.Registrar{api}}, nil
+	if err = b.Use(web.Wire(nil, func(context.Context, plugin.Scope) (web.Routing, error) {
+		return web.Routing{Encoder: api, Registrars: []router.Registrar{api}}, nil
 	})); err != nil {
 		t.Fatal(err)
 	}

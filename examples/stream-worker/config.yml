@@ -1,9 +1,0 @@
-redis:
-  enabled: true
-  addr: "${YOMI_REDIS_ADDR:127.0.0.1:6379}"
-  db: ${YOMI_REDIS_DB:0}
-redis_stream:
-  consumer_enabled: true
-  key_prefix: "demo:"
-  block_ms: 100
-  count: 5

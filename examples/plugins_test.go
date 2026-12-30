@@ -11,11 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/boot/app"
-	"github.com/hwwadmin/yomi-boot/boot/server"
-	"github.com/hwwadmin/yomi-boot/boot/transport/httpserver"
+	"github.com/hwwadmin/yomi-boot/app"
 	"github.com/hwwadmin/yomi-boot/plugin"
-	routerplugin "github.com/hwwadmin/yomi-boot/plugin/builtin/router"
+	"github.com/hwwadmin/yomi-boot/web"
+	"github.com/hwwadmin/yomi-boot/web/httpserver"
 )
 
 var requests = plugin.Define[*atomic.Int64]("example.requests")
@@ -30,7 +29,7 @@ func counter(save func(context.Context, int64) error) plugin.Definition {
 
 // 中间件模板。只在绑定时读取 Scope，业务代码只持有声明的计数器。
 func countRequests() plugin.Definition {
-	return plugin.Fixed("http.count", server.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
+	return plugin.Fixed("http.count", web.Middleware(250, []plugin.Port{requests.Port()}, func(s plugin.Scope) func(http.Handler) http.Handler {
 		n := plugin.MustGet(s, requests)
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -70,11 +69,11 @@ func TestPluginTemplates(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := app.New(app.Options{ConfigPath: path})
-	if err := b.Section(routerplugin.ConfigSection); err != nil {
+	if err := b.Section(web.ConfigSection); err != nil {
 		t.Fatal(err)
 	}
-	routes := server.Wire(nil, func(context.Context, plugin.Scope) (server.Routing, error) {
-		return server.Routing{Middlewares: []func(http.Handler) http.Handler{func(next http.Handler) http.Handler {
+	routes := web.Wire(nil, func(context.Context, plugin.Scope) (web.Routing, error) {
+		return web.Routing{Middlewares: []func(http.Handler) http.Handler{func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.URL.Path == "/ready" {
 					w.WriteHeader(http.StatusNoContent)
@@ -88,7 +87,7 @@ func TestPluginTemplates(t *testing.T) {
 	var r *app.Runtime
 	if err := b.Use(
 		probe(func() { r.RequestStop(nil) }),
-		server.Engine(), routes, countRequests(),
+		web.Engine(), routes, countRequests(),
 		counter(func(_ context.Context, n int64) error { saved = n; return nil }),
 	); err != nil {
 		t.Fatal(err)

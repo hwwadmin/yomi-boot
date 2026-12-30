@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/boot/app"
+	"github.com/hwwadmin/yomi-boot/app"
 	"github.com/hwwadmin/yomi-boot/plugin"
 )
 

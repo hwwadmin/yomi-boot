@@ -3,7 +3,7 @@ package plugin
 import (
 	"slices"
 
-	"github.com/hwwadmin/yomi-boot/component/core/config"
+	"github.com/hwwadmin/yomi-boot/config"
 )
 
 // Role 是当前配置要求的角色，承接它的同一个插件必须满足所有输出和入口约束。
@@ -76,4 +76,14 @@ func Configured[T any](id, section string, selectSpec func(*T) Spec) Definition 
 func (d Definition) ActivatedBy(keys ...string) Definition {
 	d.ActivationKeys = append([]string{}, keys...)
 	return d
+}
+
+// ConfiguredIfPresent 允许移除共享配置段。依赖该配置的可选中间件会一并停用。
+func ConfiguredIfPresent[T any](id, key string, selectSpec func(*T) Spec) Definition {
+	return Definition{ID: id, Sections: []string{key}, Decide: func(c *config.Config) (Spec, error) {
+		if !c.Has(key) {
+			return Disabled(key + " section removed"), nil
+		}
+		return selectSpec(config.MustSection[T](c, key)), nil
+	}}
 }
