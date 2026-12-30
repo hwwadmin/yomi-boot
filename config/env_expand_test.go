@@ -99,8 +99,8 @@ http:
 snowflake:
   worker_id: 1
 `)
-	cfg, err := config.LoadConfig(path, testRegistry())
-	if err == nil || cfg != nil {
+	err := config.Load(path, testSections()...)
+	if err == nil {
 		t.Fatal("含换行的环境变量应让加载失败")
 	}
 	if !strings.Contains(err.Error(), "展开配置占位符失败") || !strings.Contains(err.Error(), "APP_NAME") {
@@ -113,6 +113,7 @@ snowflake:
 
 func TestLoadConfigEnvPreservesStringScalars(t *testing.T) {
 	type settings struct {
+		validSettings
 		Label   string
 		Quoted  string
 		Items   []string
@@ -120,7 +121,7 @@ func TestLoadConfigEnvPreservesStringScalars(t *testing.T) {
 		Enabled bool
 	}
 	var target settings
-	reg := config.NewRegistry().Register(config.NewSection("jobs", &target, nil))
+	jobs := config.Bind("jobs", &target)
 	path := writeTempYAML(t, `
 jobs:
   label: ${YOMI_LABEL:default}
@@ -133,7 +134,7 @@ jobs:
 	t.Setenv("YOMI_ENABLED", "true")
 	for _, value := range []string{"orders #2", "00123", "false", "", "null", `a: "b" \path 'c'`, "${YOMI_PORT}", "  keep spaces  "} {
 		t.Setenv("YOMI_LABEL", value)
-		if _, err := config.LoadConfig(path, reg); err != nil {
+		if err := config.Load(path, jobs); err != nil {
 			t.Fatalf("加载 %q 失败: %v", value, err)
 		}
 		if target.Label != value || target.Quoted != value || len(target.Items) != 2 || target.Items[0] != value || target.Items[1] != "prefix-"+value || target.Port != 8081 || !target.Enabled {
@@ -141,7 +142,7 @@ jobs:
 		}
 	}
 	t.Setenv("YOMI_PORT", "invalid")
-	if _, err := config.LoadConfig(path, reg); err == nil || target.Port != 8081 {
+	if err := config.Load(path, jobs); err == nil || target.Port != 8081 {
 		t.Fatalf("无效数值不能覆盖上次配置: err=%v port=%d", err, target.Port)
 	}
 }

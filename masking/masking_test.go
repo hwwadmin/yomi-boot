@@ -5,6 +5,7 @@ package masking
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -143,9 +144,20 @@ func TestKeepEdges(t *testing.T) {
 	}
 }
 
+// 各用例只清理自己成功注册的策略，确保可独立运行和重复执行。
+func registerTestStrategy(t *testing.T, name string, fn Strategy) {
+	t.Helper()
+	MustRegisterStrategy(name, fn)
+	t.Cleanup(func() {
+		registryMu.Lock()
+		defer registryMu.Unlock()
+		delete(registry, normalizeStrategyName(name))
+	})
+}
+
 // TestCustomStrategy 验证自定义策略注册与 fail-closed 降级
 func TestCustomStrategy(t *testing.T) {
-	MustRegisterStrategy("test_plate", func(v string) (string, bool) {
+	registerTestStrategy(t, "test_plate", func(v string) (string, bool) {
 		runes := []rune(v)
 		if len(runes) != 7 {
 			return "", false
@@ -163,7 +175,7 @@ func TestCustomStrategy(t *testing.T) {
 	}
 
 	// 违约返回原值时由引擎兜底
-	MustRegisterStrategy("test_echo", func(v string) (string, bool) { return v, true })
+	registerTestStrategy(t, "test_echo", func(v string) (string, bool) { return v, true })
 	echo := newTestService(t, Config{Rules: []RuleConfig{
 		{Keys: []string{"k"}, Strategy: "test_echo"},
 	}})
@@ -174,14 +186,15 @@ func TestCustomStrategy(t *testing.T) {
 
 // TestStrategyNameNormalizedToLower 验证注册名和配置名都按小写对应到同一策略
 func TestStrategyNameNormalizedToLower(t *testing.T) {
-	MustRegisterStrategy("Test_Token_Mask", func(v string) (string, bool) {
+	registerTestStrategy(t, "Test_Token_Mask", func(v string) (string, bool) {
 		if v == "" {
 			return "", false
 		}
 		return "masked", true
 	})
-	if !contains(RegisteredStrategies(), "test_token_mask") || contains(RegisteredStrategies(), "Test_Token_Mask") {
-		t.Fatalf("注册表应只保留小写名: %v", RegisteredStrategies())
+	names := RegisteredStrategies()
+	if !slices.Contains(names, "test_token_mask") || slices.Contains(names, "Test_Token_Mask") {
+		t.Fatalf("注册表应只保留小写名: %v", names)
 	}
 
 	for _, strategy := range []string{"Test_Token_Mask", "test_token_mask", "TEST_TOKEN_MASK"} {
@@ -194,39 +207,30 @@ func TestStrategyNameNormalizedToLower(t *testing.T) {
 	}
 }
 
-// TestRegistryListing 验证注册表清单查询：内置与自定义的区分
 func TestRegistryListing(t *testing.T) {
+	registerTestStrategy(t, "test_phone", maskPhone)
+	registerTestStrategy(t, "test_email", maskEmail)
+	all, custom := RegisteredStrategies(), CustomStrategyNames()
 	for _, name := range []string{StrategyPhone, StrategyIDCard, StrategyBankCard, StrategyEmail, StrategyName} {
-		if !contains(RegisteredStrategies(), name) {
-			t.Fatalf("RegisteredStrategies 应含内置策略 %s", name)
+		if !slices.Contains(all, name) || slices.Contains(custom, name) {
+			t.Errorf("内置策略 %q 分类错误，all=%v custom=%v", name, all, custom)
 		}
 	}
-	if contains(CustomStrategyNames(), StrategyPhone) {
-		t.Fatal("CustomStrategyNames 不应含内置策略")
-	}
-	// TestCustomStrategy 已注册 test_plate / test_echo
-	for _, name := range []string{"test_plate", "test_echo"} {
-		if !contains(RegisteredStrategies(), name) || !contains(CustomStrategyNames(), name) {
-			t.Fatalf("注册清单应含自定义策略 %s", name)
+	for _, name := range []string{"test_phone", "test_email"} {
+		if !slices.Contains(all, name) || !slices.Contains(custom, name) {
+			t.Errorf("注册清单缺少自定义策略 %q，all=%v custom=%v", name, all, custom)
 		}
 	}
-	if contains(RegisteredStrategies(), StrategyRedact) {
-		t.Fatal("RegisteredStrategies 不应含引擎内建解析的保留名")
+	for _, name := range []string{StrategyRedact, StrategyKeepEdges} {
+		if slices.Contains(all, name) {
+			t.Errorf("注册清单不应包含保留名 %q", name)
+		}
 	}
 }
 
-// contains 判断切片是否含目标元素
-func contains(names []string, target string) bool {
-	for _, name := range names {
-		if name == target {
-			return true
-		}
-	}
-	return false
-}
-
-// TestMustRegisterStrategyPanics 验证注册表的非法入参
 func TestMustRegisterStrategyPanics(t *testing.T) {
+	registerTestStrategy(t, "test_Case_Dup", maskEmail)
+	registerTestStrategy(t, "test_dup", maskEmail)
 	cases := []struct {
 		name string
 		call func()
@@ -234,16 +238,10 @@ func TestMustRegisterStrategyPanics(t *testing.T) {
 		{"空名称", func() { MustRegisterStrategy("", maskPhone) }},
 		{"nil 函数", func() { MustRegisterStrategy("test_nil", nil) }},
 		{"保留名 Redact", func() { MustRegisterStrategy("Redact", maskPhone) }},
-		{"大小写重复", func() {
-			MustRegisterStrategy("test_Case_Dup", maskEmail)
-			MustRegisterStrategy("test_case_dup", maskEmail)
-		}},
+		{"大小写重复", func() { MustRegisterStrategy("test_case_dup", maskEmail) }},
 		{"保留名 keep_edges", func() { MustRegisterStrategy(StrategyKeepEdges, maskPhone) }},
 		{"覆盖内置策略", func() { MustRegisterStrategy(StrategyPhone, maskPhone) }},
-		{"重复注册", func() {
-			MustRegisterStrategy("test_dup", maskEmail)
-			MustRegisterStrategy("test_dup", maskEmail)
-		}},
+		{"重复注册", func() { MustRegisterStrategy("test_dup", maskEmail) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

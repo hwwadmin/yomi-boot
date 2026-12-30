@@ -68,7 +68,7 @@ func (c AccessConfig) SampleRateOrDefault() float64 {
 
 // Config 表示日志输出配置
 //
-// 日志时间统一使用进程时区（启动时由 app.timezone 锁定，默认 UTC）；原 log.timezone 已移除。
+// 标准启动流程使用当前应用的 app.timezone。直接创建日志实例时，空时区沿用 time.Local。
 type Config struct {
 	Timezone       string            // 日志时间戳与文件轮转使用同一 IANA 时区
 	Dir            string            // 日志根目录（其下 access/info/error/debug）
@@ -131,7 +131,6 @@ func (c *Config) Normalize() error {
 	return nil
 }
 
-// validateFields 校验 fields 不得覆盖系统保留键
 // WithDefaults 返回补全正文限制、默认跳过路径和采样率的访问日志配置。
 func (c AccessConfig) WithDefaults() AccessConfig {
 	if c.MaxBodyBytes <= 0 {
@@ -148,6 +147,7 @@ func (c AccessConfig) WithDefaults() AccessConfig {
 	return c
 }
 
+// validateFields 检查自定义字段是否覆盖系统保留键。
 func validateFields(fields map[string]string) error {
 	for k := range fields {
 		key := strings.TrimSpace(k)

@@ -2,15 +2,13 @@ package base
 
 import (
 	"github.com/hwwadmin/yomi-boot/appctx"
-	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/errs"
-	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-// AppSectionKey YAML 根 key
+// AppSectionKey 是 app 配置段的根键。
 const AppSectionKey = "app"
 
-// AppConfig 表示 app 配置段的 YAML 绑定
+// AppConfig 对应 YAML 中的 app 配置段。
 type AppConfig struct {
 	Name     string `mapstructure:"name"`     // Name 是服务名称
 	Env      string `mapstructure:"env"`      // Env 是当前运行环境
@@ -20,12 +18,7 @@ type AppConfig struct {
 
 // ToConfig 转换为运行时配置并填充默认值
 func (c AppConfig) ToConfig() appctx.Config {
-	cfg := appctx.Config{
-		Name:     c.Name,
-		Env:      c.Env,
-		Version:  c.Version,
-		Timezone: c.Timezone,
-	}
+	cfg := appctx.Config(c)
 	cfg.Normalize()
 	return cfg
 }
@@ -36,9 +29,4 @@ func (c AppConfig) Validate() error {
 		return errs.Wrap(err, "%s", AppSectionKey)
 	}
 	return nil
-}
-
-// AppSection 返回 app 配置段
-func AppSection() config.Section {
-	return plugin.Settings[AppConfig](AppSectionKey)
 }

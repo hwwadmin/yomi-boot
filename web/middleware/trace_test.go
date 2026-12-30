@@ -1,4 +1,4 @@
-package httptrace
+package middleware
 
 import (
 	"io"
@@ -15,7 +15,7 @@ const sampleTP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
 func TestMiddleware_ContinuesTraceparent(t *testing.T) {
 	r := httptestutil.New()
-	r.Use(Middleware())
+	r.Use(Trace())
 	var got traceid.SpanContext
 	r.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
 		got = traceid.SpanFromContext(req.Context())
@@ -58,7 +58,7 @@ func TestMiddleware_ContinuesTraceparent(t *testing.T) {
 
 func TestMiddleware_InvalidTraceparentStartsNew(t *testing.T) {
 	r := httptestutil.New()
-	r.Use(Middleware())
+	r.Use(Trace())
 	var got string
 	r.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
 		got = traceid.FromContext(req.Context())

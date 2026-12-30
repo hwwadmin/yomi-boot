@@ -7,8 +7,7 @@
 | 加载配置并覆盖环境变量 | [配置](config.md) |
 | 接入现有路由或添加中间件 | [HTTP](http.md) |
 | 运行和停止后台任务 | [Worker](workers.md) |
-| 裁剪或替换预设 | [管理插件](plugins.md) |
-| 开发独立扩展 | [编写插件](plugin-development.md) |
+| 创建资源并管理释放顺序 | [组合与托管](composition.md) |
 | 了解初始化、排空和释放顺序 | [生命周期](lifecycle.md) |
 | 检查启动状态、定位停机超时 | [诊断和指标](diagnostics.md) |
 

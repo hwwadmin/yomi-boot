@@ -1,55 +1,26 @@
-# 健康检查和故障排查
+# 启动和停机故障排查
 
 [返回使用指南](guide.md)
 
-先看问题发生在哪一步。构建时报错，直接看 `b.Build(ctx)` 返回的错误。构建成功后，`r.Plan()` 能告诉你选了哪些插件，`r.Snapshot()` 能告诉你它们现在的状态。
+先区分错误出现的时间。编译时报参数缺失或接口不匹配，检查[应用入口](composition.md)的构造调用。`config.Load` 报错时检查配置字段和环境变量。
 
-## 插件没有生效，先查什么？
+## 启动失败，先查什么？
 
-| 现象 | 从哪里查 |
-| --- | --- |
-| 配置不对、依赖缺失或冲突 | 用 `errors.Is` 区分 `app.ErrConfig`、`app.ErrMissing` 和 `app.ErrConflict`。核对开关、插件 ID、接口名称和 Go 类型 |
-| 插件没有运行 | 查 `Plan().Skipped` 的原因，再看 `Steps` 中的 `ActivatedBy`（生效的开关）、`MatchedBy`（满足的条件）和 `RequestedBy`（谁需要它） |
-| 不知道某项功能由谁提供 | 查 `Plan().Providers`。一组中间件可能来自多个插件，查 `Contributors` |
-| 启动失败或任务意外退出 | 查 `Snapshot().History` 和 `TaskDetails`。用 `errors.As` 读取 [app.LifecycleError](../app/errors.go) 的插件 ID、阶段和原因 |
+- 看 `Run` 返回的错误。用 `errors.As` 读取 [app.LifecycleError](../app/errors.go) 的资源名、阶段和原因。`app.ErrConfig` 表示配置问题，`app.ErrContract` 表示违反生命周期约定。
+- 看 `r.Snapshot().Resources` 确认资源是否已托管。找不到目标时，检查启动函数中的条件分支和构造错误。
+- 如果错误包含 `app.ErrTaskExited`，看资源名和任务名。常驻任务在停机前返回，即使没有报错，也会触发停机。
 
-## 为什么服务在运行，却显示未就绪？
+## 怎样判断能否接收请求？
 
-`Ready` 表示应用是否就绪，`Admitting` 表示现在是否接收新业务。例如缓存暂时不可用，订单服务仍可以查数据库。这时可以让服务显示未就绪，同时继续处理请求。
+`r.Snapshot().State == app.Running` 表示已经放行。构造和启动时为 `Starting`，停止接收新业务时进入 `Stopping`。`Run` 结束后为 `Stopped`，通过返回值或快照中的 `Err` 判断退出是否成功。
 
-默认不做周期探测。假设项目已经启用了数据库和 Redis，可以把下面的选项传给 `app.New` 或 `boot.New`。应用每 15 秒检查一次，单次最多等待 3 秒。
+运行状态只反映应用的生命周期。数据库等依赖的首次连通性检查放在[构造时](composition.md)。运行期间的请求错误和消息积压可通过业务日志和组件指标排查。
 
-```go
-opts := app.Options{
-    HealthInterval: 15 * time.Second,
-    HealthTimeout:  3 * time.Second,
-    HealthPolicies: map[string]app.HealthPolicy{
-        "db":    app.Critical,
-        "redis": app.Degradable,
-    },
-    PauseOnCriticalFailure: true,
-}
-```
+## 停机为什么超时？
 
-| 策略 | 第一次检查失败 | 运行中检查失败 |
-| --- | --- | --- |
-| `Critical` | 中止启动并清理 | 标为未就绪。上例还会暂停新业务，直到所有关键组件恢复 |
-| `Degradable` | 允许启动，标为未就绪 | 继续接收业务，标记降级 |
-| `Informational` | 只记录结果 | 只记录结果 |
-
-暂停时 HTTP 返回 503，后台消费者等待恢复，已开始的工作继续执行。`Snapshot().Health` 记录每个插件的错误和上次成功时间。
-
-只给已启用且实现 `plugin.HealthChecker` 的插件设置策略。`HealthInterval` 为零时，只检查显式指定的插件。降级插件首次失败后每秒复查，恢复即停止。设为正值时，所有支持探测的插件都会参与，未指定策略的默认允许降级。
-
-## 停机慢，怎样找到卡住的任务？
-
-1. 看 `Shutdown.Stages`，找出耗时长的阶段和剩余时间。
-2. 看 `Inflight`、`TaskDetails` 和 `Health`，检查未完成的请求、后台任务和健康检查。
-3. 看 `Resources` 和 `Blockers`。例如订单消费者还在运行时，依赖路径会显示哪个消费者使数据库连接无法释放。
-
-同一个插件同时最多执行一次健康检查。探测超时后要等它实际返回才能开始下一次。若它报告 `plugin.ErrBusy`，任何策略都会触发[资源保护和停机](lifecycle.md)。
-
-`History` 中的 `interrupted` 表示框架中断了等待。稍后才返回的结果会多一条 `.late` 记录，原始超时仍保留。要在运行中接收阶段通知，可设置 `app.Options.Observer`。回调太慢会丢事件，可查 `DroppedEvents`。
+1. 看 `Shutdown.Elapsed` 和 `Shutdown.Remaining`，确认[停机时限](lifecycle.md)还剩多少。
+2. 看各资源的 `Inflight` 和 `Tasks`。前者是尚未交还的工作单元数，后者是尚未退出的常驻任务数。
+3. 看 `Blockers` 里的资源、阶段和原因。例如 `stop.tasks` 表示到了停止期限，仍有常驻任务没有退出。`Resources` 标出哪些资源已释放、释放失败或被保护。
 
 ## 怎样接入 Prometheus？
 
@@ -57,16 +28,16 @@ opts := app.Options{
 
 | 关注的问题 | 常用指标 |
 | --- | --- |
-| 能否接收请求 | `app_ready`、`app_admitting`、`app_degraded` |
-| 哪个组件不健康 | `plugin_healthy`、`plugin_probe_timeouts_total`、`plugin_last_healthy_timestamp_seconds` |
-| 哪些任务还没结束 | `app_inflight`、`app_tasks`、`plugin_probe_running` |
-| 停机花了多久 | `shutdown_duration_seconds`、`shutdown_stage_duration_seconds`、`shutdown_unfinished_total` |
+| 能否接收请求 | `app_ready` |
+| 哪些任务还没结束 | `app_inflight`、`app_tasks` |
+| 停机花了多久 | `shutdown_duration_seconds`、`shutdown_remaining_seconds` |
+| 还有哪些资源受保护 | `resource_state`、`shutdown_protected_resources` |
 
-完整指标和标签见 [Prometheus 导出代码](../metrics/prometheus.go)。更多状态字段见[应用快照](../app/runtime.go)和[插件计划](../app/plan.go)。
+完整指标和标签见 [Prometheus 导出代码](../metrics/prometheus.go)。更多状态字段见[应用快照](../app/snapshot.go)。
 
 ## 如何在本地验证？
 
-在仓库根目录运行下面的示例，按 Ctrl+C 停止。想先检查插件和示例代码，可以运行 `go test ./app ./plugin ./examples`。
+在仓库根目录运行下面的示例，按 Ctrl+C 停止。想先检查资源和示例代码，可以运行 `go test ./app ./examples`。
 
 | 示例 | 命令 | 预期结果 |
 | --- | --- | --- |

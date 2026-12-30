@@ -4,18 +4,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/hwwadmin/yomi-boot/web/httputil"
 )
 
-type registrarFunc func(*http.ServeMux)
+type registrarFunc func(func(string, http.HandlerFunc))
 
-func (f registrarFunc) Routes(group *http.ServeMux) { f(group) }
+func (f registrarFunc) Routes(register func(string, http.HandlerFunc)) { f(register) }
 
 func TestNewRouter_RegistersAndSkipsNil(t *testing.T) {
 	hit := false
 	engine, err := NewRouter("/api", []Registrar{
 		nil,
-		registrarFunc(func(group *http.ServeMux) {
-			group.HandleFunc("GET /ping", func(w http.ResponseWriter, req *http.Request) {
+		registrarFunc(func(register func(string, http.HandlerFunc)) {
+			register("GET /ping", func(w http.ResponseWriter, req *http.Request) {
 				hit = true
 				w.WriteHeader(http.StatusNoContent)
 			})
@@ -75,10 +77,10 @@ func TestConfigEdges(t *testing.T) {
 }
 
 func TestPrefixRetainsRedirectsAndPathValues(t *testing.T) {
-	reg := registrarFunc(func(m *http.ServeMux) {
-		m.HandleFunc("GET /docs/", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
-		m.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.PathValue("id"))) })
-		m.HandleFunc("GET /jump", func(w http.ResponseWriter, r *http.Request) {
+	reg := registrarFunc(func(register func(string, http.HandlerFunc)) {
+		register("GET /docs/", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		register("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.PathValue("id"))) })
+		register("GET /jump", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
 		})
 	})
@@ -108,6 +110,41 @@ func TestPrefixRetainsRedirectsAndPathValues(t *testing.T) {
 		}
 		if tc.code == 200 && w.Body.String() != "first/second" {
 			t.Errorf("id=%q", w.Body.String())
+		}
+	}
+}
+
+func TestMiddlewareSeesRouteBeforeDispatch(t *testing.T) {
+	for _, prefix := range []string{"", "/api"} {
+		var pattern string
+		api := registrarFunc(func(register func(string, http.HandlerFunc)) {
+			register("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(r.PathValue("id")))
+			})
+		})
+		observe := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pattern = httputil.Route(r)
+				next.ServeHTTP(w, r)
+			})
+		}
+		h, err := NewRouter(prefix, []Registrar{api}, []Middleware{observe}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			method, path, want string
+			status             int
+		}{
+			{"GET", "/items/a%2Fb", prefix + "/items/{id}", http.StatusOK},
+			{"GET", "/missing", "", http.StatusNotFound},
+			{"POST", "/items/a", "", http.StatusMethodNotAllowed},
+		} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tc.method, prefix+tc.path, nil))
+			if rec.Code != tc.status || pattern != tc.want || tc.status == http.StatusOK && rec.Body.String() != "a/b" {
+				t.Errorf("%s %s%s: %d, pattern=%q, body=%s", tc.method, prefix, tc.path, rec.Code, pattern, rec.Body)
+			}
 		}
 	}
 }

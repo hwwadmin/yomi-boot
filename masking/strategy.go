@@ -25,8 +25,7 @@ var (
 	registry   = make(map[string]Strategy)
 )
 
-// MustRegisterStrategy 注册自定义脱敏策略，须在 boot.Run 之前完成
-// （masking 插件在 Init 阶段构造服务并解析策略名）。
+// MustRegisterStrategy 注册自定义脱敏策略。标准启动流程在加载配置时就会校验策略名。
 // 名称会去掉首尾空白并规范成小写，和查找使用同一规则；大小写不同视为同一个名字。
 // 名称为空、fn 为 nil、名称为保留名或与已注册策略冲突时 panic。
 func MustRegisterStrategy(name string, fn Strategy) {

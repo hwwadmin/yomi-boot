@@ -8,53 +8,30 @@ import (
 	"syscall"
 
 	"github.com/hwwadmin/yomi-boot/app"
-	"github.com/hwwadmin/yomi-boot/banner"
 	"github.com/hwwadmin/yomi-boot/boot/base"
-	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/web"
 )
 
-// New 返回尚未冻结的标准装配。应用须提供 web.Routes，其他节点按需替换或移除。
-func New(opts app.Options) (*app.Builder, error) {
-	b := app.New(opts)
-	if err := b.Section(
-		base.AppSection, base.MaskingSection, base.HTTPLogSection(web.Layers),
-		web.ConfigSection, CORSSection(web.Layers),
-	); err != nil {
-		return nil, err
-	}
-	if err := b.Use(base.Definitions()...); err != nil {
-		return nil, err
-	}
-	if err := b.Use(standardMiddleware()...); err != nil {
-		return nil, err
-	}
-	engine := web.Engine().WithOptional(base.Log.Port())
-	if err := b.Use(engine, web.Listener()); err != nil {
-		return nil, err
-	}
-	return b, nil
+// Config 在应用基础配置上增加 HTTP 监听和跨域配置。
+type Config struct {
+	base.Config
+	HTTP web.BootConfig
+	CORS CORSConfig
 }
 
-// Run 在进程入口监听退出信号，启动失败、常驻任务退出和清理错误均返回调用方。
-func Run(defs ...plugin.Definition) error {
-	b, err := New(app.Options{})
-	if err != nil {
-		return err
-	}
-	if err = b.Use(defs...); err != nil {
-		return err
-	}
-	return Serve(b)
+// Sections 将标准配置段绑定到当前实例，可追加业务配置段传给 config.Load。
+func (c *Config) Sections() []config.Section {
+	return append(c.Config.Sections(),
+		config.Bind(web.SectionKey, &c.HTTP),
+		config.Bind(CORSSectionKey, &c.CORS),
+	)
 }
 
-func Serve(b *app.Builder) error {
+// Serve 运行应用并监听中断信号和 SIGTERM，停机完成后返回 Run 的结果。
+func Serve(r *app.Runtime) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	r, err := b.Build(ctx)
-	if err != nil {
-		return err
-	}
-	banner.Banner()
+	Banner()
 	return r.Run(ctx)
 }

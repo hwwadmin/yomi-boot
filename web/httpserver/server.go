@@ -1,4 +1,4 @@
-// Package httpserver 将 net/http 监听器作为应用入口。无需引入标准插件集合。
+// Package httpserver 将 net/http 监听器作为应用入口。可直接使用已有的 Handler。
 package httpserver
 
 import (
@@ -7,32 +7,20 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/hwwadmin/yomi-boot/capability"
-	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/task"
 )
 
-var Handler = capability.Define[http.Handler]("http.handler")
-
-// Listener 接收一个工厂，每次运行独占一个 server。实际端口可通过 Listen 回调在测试中注入。
+// Listener 使用已设置 Handler 的独立 HTTP 服务。测试可指定 Listen 以复用预留端口。
 type Listener struct {
 	Server   *http.Server
 	Listen   func(context.Context, string, string) (net.Listener, error)
 	listener net.Listener
 }
 
-func (l *Listener) Init(_ context.Context, s plugin.Scope) error {
-	if l.Server == nil {
-		return errors.New("http: nil server")
+func (l *Listener) Start(ctx context.Context, t task.Group) error {
+	if l.Server == nil || l.Server.Handler == nil {
+		return errors.New("http: missing server or handler")
 	}
-	h, err := plugin.Get(s, Handler)
-	if err != nil {
-		return err
-	}
-	l.Server.Handler = h
-	return nil
-}
-
-func (l *Listener) Start(ctx context.Context, t plugin.Tasks) error {
 	listen := l.Listen
 	if listen == nil {
 		listen = (&net.ListenConfig{}).Listen
@@ -42,7 +30,7 @@ func (l *Listener) Start(ctx context.Context, t plugin.Tasks) error {
 		return err
 	}
 	l.listener = ln
-	return t.Serve("http", func(w plugin.Work) error {
+	return t.Serve("http", func(w task.Work) error {
 		srv := l.Server
 		handler := srv.Handler
 		srv.BaseContext = func(net.Listener) context.Context { return w.Active }
@@ -80,18 +68,4 @@ func (l *Listener) Close(context.Context) error {
 		return nil
 	}
 	return err
-}
-
-// Definition 只依赖一个标准库 Handler，业务路由可由任意提供者发布。
-func Definition(newServer func() *http.Server) plugin.Definition {
-	return plugin.Fixed("http.listen", Spec(newServer))
-}
-
-func Spec(newServer func() *http.Server) plugin.Spec {
-	return plugin.Spec{
-		Mode:     plugin.ModeEnabled,
-		Entry:    plugin.Listener,
-		Requires: []capability.Port{Handler.Port()},
-		New:      func() plugin.Unit { return &Listener{Server: newServer()} },
-	}
 }

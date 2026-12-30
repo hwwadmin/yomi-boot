@@ -8,7 +8,8 @@ import (
 
 	"github.com/hwwadmin/yomi-boot/app"
 	"github.com/hwwadmin/yomi-boot/boot"
-	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/boot/base"
+	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/web"
 	"github.com/hwwadmin/yomi-boot/web/handler"
 	"github.com/hwwadmin/yomi-boot/web/router"
@@ -16,21 +17,28 @@ import (
 
 type api struct{}
 
-func (api) Routes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) { handler.WriteSuccess(w, r, "hello") })
+func (api) Routes(register func(string, http.HandlerFunc)) {
+	register("GET /hello", func(w http.ResponseWriter, r *http.Request) { handler.WriteSuccess(w, r, "hello") })
 }
 
 func run() error {
-	b, err := boot.New(app.Options{ConfigPath: "examples/standard/config.yml"})
-	if err != nil {
+	var cfg boot.Config
+	if err := config.Load("examples/standard/config.yml", cfg.Sections()...); err != nil {
 		return err
 	}
-	if err = b.Use(web.Wire(nil, func(context.Context, plugin.Scope) (web.Routing, error) {
-		return web.Routing{Registrars: []router.Registrar{api{}}}, nil
-	})); err != nil {
-		return err
-	}
-	return boot.Serve(b)
+	return boot.Serve(app.New(app.Options{}, func(ctx context.Context, r *app.Runtime) error {
+		services, err := base.Open(ctx, r, cfg.Config)
+		if err != nil {
+			return err
+		}
+		routes := web.Routing{Registrars: []router.Registrar{api{}}}
+		l, err := web.NewListener(cfg.HTTP.ToConfig(), routes, cfg.Middleware()...)
+		if err != nil {
+			return err
+		}
+		web.Serve(r, l, services.Log.BindContext)
+		return nil
+	}))
 }
 
 func main() {

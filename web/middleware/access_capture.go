@@ -1,4 +1,4 @@
-package httplog
+package middleware
 
 import (
 	"bytes"

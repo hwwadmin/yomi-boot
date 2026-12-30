@@ -1,4 +1,4 @@
-package httplog
+package middleware
 
 import (
 	"bytes"
@@ -130,7 +130,7 @@ func TestAccessMiddleware_MultipartBodyOmitted(t *testing.T) {
 	buf, contentType := buildMultipartBody(t)
 
 	router := httptestutil.New()
-	router.Use(Middleware(logger.AccessConfig{RecordBody: true, MaxBodyBytes: 1024}))
+	router.Use(AccessLog(logger.AccessConfig{RecordBody: true, MaxBodyBytes: 1024}))
 	router.HandleFunc("POST /upload", func(w http.ResponseWriter, req *http.Request) {
 		if note := req.FormValue("note"); note != "hello" {
 			t.Errorf("普通字段应可正常解析: %q", note)
@@ -257,12 +257,12 @@ func TestAccessCapture_MiddlewareAndBody(t *testing.T) {
 
 	router := httptestutil.New()
 	disabledAccess := false
-	router.Use(Middleware(logger.AccessConfig{Enabled: &disabledAccess}))
+	router.Use(AccessLog(logger.AccessConfig{Enabled: &disabledAccess}))
 	router.HandleFunc("GET /off", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/off", nil))
 
 	sampled := httptestutil.New()
-	sampled.Use(Middleware(logger.AccessConfig{
+	sampled.Use(AccessLog(logger.AccessConfig{
 		RecordBody:   false,
 		SkipPaths:    []string{"/skip"},
 		MaxBodyBytes: 32,

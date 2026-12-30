@@ -1,16 +1,14 @@
 package boot
 
 import (
-	"github.com/hwwadmin/yomi-boot/capability"
 	"github.com/hwwadmin/yomi-boot/config"
-	"github.com/hwwadmin/yomi-boot/plugin"
-	"github.com/hwwadmin/yomi-boot/web/middleware/cors"
+	"github.com/hwwadmin/yomi-boot/web/middleware"
 )
 
-// CORSSectionKey YAML 根 key
+// CORSSectionKey 是 cors 配置段的根键。
 const CORSSectionKey = "cors"
 
-// CORSConfig 表示 cors 配置段的 YAML 绑定
+// CORSConfig 对应 YAML 中的 cors 配置段。
 type CORSConfig struct {
 	Enabled          *bool    `mapstructure:"enabled"`           // Enabled 是否启用 CORS，未配置默认 true
 	AllowOrigins     []string `mapstructure:"allow_origins"`     // AllowOrigins 是允许的来源地址列表，* 表示允许所有来源
@@ -26,8 +24,8 @@ func (c CORSConfig) EnabledOrDefault() bool {
 }
 
 // ToConfig 转换为运行时配置
-func (c CORSConfig) ToConfig() cors.Config {
-	return cors.Config{
+func (c CORSConfig) ToConfig() middleware.CORSConfig {
+	return middleware.CORSConfig{
 		MiddlewareEnabled: c.Enabled,
 		AllowOrigins:      c.AllowOrigins,
 		AllowMethods:      c.AllowMethods,
@@ -37,22 +35,10 @@ func (c CORSConfig) ToConfig() cors.Config {
 	}
 }
 
-// Validate 校验 cors 配置段语义（仅 enabled=true 时校验）
+// Validate 在启用时校验跨域配置。
 func (c CORSConfig) Validate() error {
 	if !c.EnabledOrDefault() {
 		return nil
 	}
 	return c.ToConfig().Validate()
-}
-
-// CORSSection 将 CORS 开关绑定到 HTTP 预设的中间件集合。
-func CORSSection[T any](layers capability.Group[T]) func() config.Section {
-	return func() config.Section {
-		return plugin.SettingsFor(CORSSectionKey, func(c CORSConfig) []plugin.Role {
-			if !c.EnabledOrDefault() {
-				return nil
-			}
-			return []plugin.Role{{Switch: "enabled", Provides: []capability.Port{layers.Port()}}}
-		})
-	}
 }

@@ -35,14 +35,14 @@ func NewHealthHandler(consulPath, opsPath string, appCtx appctx.AppCtx) *HealthH
 }
 
 // Routes 注册健康检查路由
-func (h *HealthHandler) Routes(router *http.ServeMux) {
+func (h *HealthHandler) Routes(register func(string, http.HandlerFunc)) {
 	// 注册 Consul 轻量探针路由
 	if h.consulPath != "" {
-		router.HandleFunc("GET "+h.consulPath, h.handleConsulHealth)
+		register("GET "+h.consulPath, h.handleConsulHealth)
 	}
 	// 注册运维详情探针路由
 	if h.opsPath != "" && h.appCtx != nil {
-		router.HandleFunc("GET "+h.opsPath, h.handleOpsHealth)
+		register("GET "+h.opsPath, h.handleOpsHealth)
 	}
 }
 

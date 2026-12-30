@@ -1,13 +1,11 @@
 package base
 
 import (
-	"github.com/hwwadmin/yomi-boot/config"
 	"github.com/hwwadmin/yomi-boot/errs"
 	"github.com/hwwadmin/yomi-boot/masking"
-	"github.com/hwwadmin/yomi-boot/plugin"
 )
 
-// MaskingSectionKey YAML 根 key
+// MaskingSectionKey 是 masking 配置段的根键。
 const MaskingSectionKey = "masking"
 
 // RuleBootConfig 单条脱敏规则的 YAML 绑定
@@ -18,7 +16,7 @@ type RuleBootConfig struct {
 	KeepTail int      `mapstructure:"keep_tail"` // 仅 keep_edges：保留后缀字符数（rune 计）
 }
 
-// MaskingConfig masking 配置段的 YAML 绑定
+// MaskingConfig 对应 YAML 中的 masking 配置段。
 type MaskingConfig struct {
 	Placeholder string           `mapstructure:"placeholder"` // redact 占位符，默认 ***
 	Match       string           `mapstructure:"match"`       // contains（默认）/ exact
@@ -27,14 +25,9 @@ type MaskingConfig struct {
 
 // ToConfig 转换为运行时配置
 func (c MaskingConfig) ToConfig() masking.Config {
-	rules := make([]masking.RuleConfig, 0, len(c.Rules))
-	for _, rule := range c.Rules {
-		rules = append(rules, masking.RuleConfig{
-			Keys:     rule.Keys,
-			Strategy: rule.Strategy,
-			KeepHead: rule.KeepHead,
-			KeepTail: rule.KeepTail,
-		})
+	rules := make([]masking.RuleConfig, len(c.Rules))
+	for i, rule := range c.Rules {
+		rules[i] = masking.RuleConfig(rule)
 	}
 	return masking.Config{
 		Placeholder: c.Placeholder,
@@ -43,15 +36,10 @@ func (c MaskingConfig) ToConfig() masking.Config {
 	}
 }
 
-// Validate 校验 masking 配置段语义（含策略名是否已注册）
+// Validate 在加载配置时检查规则和策略名。
 func (c MaskingConfig) Validate() error {
 	if _, err := masking.New(c.ToConfig()); err != nil {
 		return errs.Wrap(err, "%s", MaskingSectionKey)
 	}
 	return nil
-}
-
-// MaskingSection 返回 masking 配置段
-func MaskingSection() config.Section {
-	return plugin.Settings[MaskingConfig](MaskingSectionKey)
 }

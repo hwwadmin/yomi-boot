@@ -145,9 +145,10 @@ func TestHandlersAndHealth(t *testing.T) {
 	})
 
 	app := appctx.NewAppCtx("yomi", "test", "1")
-	handler.NewHealthHandler(" /live ", "", nil).Routes(engine.ServeMux)
-	handler.NewHealthHandler("", " /ready ", app).Routes(engine.ServeMux)
-	handler.NewHealthHandler(" ", " ", nil).Routes(engine.ServeMux)
+	register := func(pattern string, h http.HandlerFunc) { engine.HandleFunc(pattern, h) }
+	handler.NewHealthHandler(" /live ", "", nil).Routes(register)
+	handler.NewHealthHandler("", " /ready ", app).Routes(register)
+	handler.NewHealthHandler(" ", " ", nil).Routes(register)
 
 	if err := handler.JSONBindError(&http.MaxBytesError{Limit: 8}); err == nil {
 		t.Fatal("超限绑定错误不应为空")

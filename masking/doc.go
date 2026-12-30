@@ -4,7 +4,7 @@
 //   - 规则唯一来源是配置（Config.Rules），引擎不携带任何默认敏感字段清单；
 //     规则为空即全链路透传。
 //   - 内置策略（phone/idcard/bankcard/email/name）与业务自定义策略共用同一注册表；
-//     自定义策略须在 boot.Run 之前调用 MustRegisterStrategy 完成注册。
+//     使用标准配置时，须在 config.Load 之前调用 MustRegisterStrategy 注册自定义策略。
 //     策略名在注册和查找时都规范成小写，配置里大小写不同指向同一策略。
 //   - 安全不变量：字段命中规则后绝不原文返回；策略形状不符时降级为 placeholder。
 //     看起来像 JSON 但解析失败时，整段换成 placeholder。query 标准解析失败时按 & 拆开，
@@ -12,9 +12,8 @@
 //   - redact / keep_edges 为保留策略名，由引擎内建解析，不可注册覆盖：
 //     redact 直接替换为 placeholder，keep_edges 依规则内 keep_head/keep_tail 保留头尾。
 //
-// 消费方式：logger / httprecord 等组件通过注入 *Service 调用 Mask* 系列方法
-// （nil 接收者等价于透传）；业务代码可直接使用 Current() 返回的全局默认实例
-// （由 masking 插件在 Init 阶段注入）。
+// logger 和 httprecord 通过构造参数接收应用自己的 *Service。
+// nil 接收者等价于透传。Current 只读取调用方显式设置的进程级默认值。
 //
 // @author zwei
 package masking

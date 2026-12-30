@@ -1,15 +1,45 @@
-package cors
+package middleware
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/hwwadmin/yomi-boot/errs"
 )
 
 const defaultMaxAgeSeconds = 86400
 
-// Middleware 返回基于配置的 CORS 中间件；未启用时直接放行
-func Middleware(cfg Config) func(http.Handler) http.Handler {
+// CORSConfig 表示跨域资源共享运行时配置
+type CORSConfig struct {
+	MiddlewareEnabled *bool    // 对应 cors.enabled，未设置时默认开启。
+	AllowOrigins      []string // AllowOrigins 是允许的来源地址列表，* 表示允许所有来源；是否使用 * 由业务库决定
+	AllowMethods      []string // AllowMethods 是允许的 HTTP 方法列表
+	AllowHeaders      []string // AllowHeaders 是允许的请求头列表
+	MaxAge            int      // MaxAge 是预检请求缓存秒数（Access-Control-Max-Age），0 表示默认 86400
+	AllowCredentials  bool     // AllowCredentials 是否允许携带凭证（Cookie 等）
+}
+
+// Validate 校验 CORS 配置语义
+func (c CORSConfig) Validate() error {
+	if c.MaxAge < 0 {
+		return errs.New("cors.max_age 不能为负数")
+	}
+	if len(c.AllowOrigins) > 1 && slices.Contains(c.AllowOrigins, "*") {
+		return errs.New(`cors.allow_origins 为 "*" 时不能同时配置其他来源`)
+	}
+	return nil
+}
+
+// MiddlewareEnabledOrDefault 返回 CORS 中间件是否执行，未配置默认 true
+func (c CORSConfig) MiddlewareEnabledOrDefault() bool {
+	return c.MiddlewareEnabled == nil || *c.MiddlewareEnabled
+}
+
+// CORS 按配置写入跨域响应头。仅同时带 Origin 和 Access-Control-Request-Method
+// 的 OPTIONS 请求会直接返回 204，其他请求继续交给下游处理。
+func CORS(cfg CORSConfig) func(http.Handler) http.Handler {
 	allowMethods := strings.Join(cfg.AllowMethods, ", ")
 	allowHeaders := strings.Join(cfg.AllowHeaders, ", ")
 	allowAllOrigins := len(cfg.AllowOrigins) == 1 && cfg.AllowOrigins[0] == "*"

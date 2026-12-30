@@ -1,4 +1,4 @@
-package httplog
+package middleware
 
 import (
 	"io"
@@ -84,7 +84,7 @@ func TestMiddleware_InboundOutboundPair(t *testing.T) {
 			next.ServeHTTP(w, req)
 		})
 	})
-	r.Use(Middleware(cfg.Access))
+	r.Use(AccessLog(cfg.Access))
 	r.HandleFunc("POST /api/ping", func(w http.ResponseWriter, req *http.Request) {
 		httputil.JSON(w, http.StatusOK, map[string]any{"ok": true, "password": "secret"})
 	})
@@ -169,7 +169,7 @@ func TestMiddleware_ErrorAlwaysLogged(t *testing.T) {
 	defer func() { accessRandFloat64 = prev }()
 
 	r := httptestutil.New()
-	r.Use(Middleware(cfg.Access))
+	r.Use(AccessLog(cfg.Access))
 	r.HandleFunc("GET /fail", func(w http.ResponseWriter, req *http.Request) {
 		httputil.JSON(w, http.StatusInternalServerError, map[string]any{"err": "boom"})
 	})
@@ -216,7 +216,7 @@ func TestMiddleware_SampleDropsOK(t *testing.T) {
 	defer func() { accessRandFloat64 = prev }()
 
 	r := httptestutil.New()
-	r.Use(Middleware(cfg.Access))
+	r.Use(AccessLog(cfg.Access))
 	r.HandleFunc("GET /ok", func(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	})
@@ -257,7 +257,7 @@ func TestMiddleware_OutboundPanicLogged(t *testing.T) {
 	defer func() { accessRandFloat64 = prev }()
 
 	r := httptestutil.New()
-	r.Use(Middleware(cfg.Access))
+	r.Use(AccessLog(cfg.Access))
 	r.HandleFunc("GET /ok", func(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	})
@@ -294,7 +294,7 @@ func TestMiddleware_BodyOmittedBinary(t *testing.T) {
 	defer func() { _ = closeFn() }()
 
 	r := httptestutil.New()
-	r.Use(Middleware(cfg.Access))
+	r.Use(AccessLog(cfg.Access))
 	r.HandleFunc("POST /api/upload", func(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -347,7 +347,7 @@ func TestMiddleware_BodyTooLargeNotLogged(t *testing.T) {
 	defer func() { _ = closeFn() }()
 
 	r := httptestutil.New()
-	r.Use(Middleware(cfg.Access))
+	r.Use(AccessLog(cfg.Access))
 	r.HandleFunc("POST /api/big-req", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	r.HandleFunc("POST /api/big-resp", func(w http.ResponseWriter, req *http.Request) {
 		httputil.JSON(w, http.StatusOK, map[string]any{"password": "resp-secret", "pad": strings.Repeat("x", 64)})

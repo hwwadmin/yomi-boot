@@ -10,7 +10,10 @@ import (
 	"github.com/hwwadmin/yomi-boot/web/httputil"
 )
 
-type Registrar interface{ Routes(*http.ServeMux) }
+// Registrar 使用 ServeMux 模式注册路由。测试可用相同注册入口核对接口清单。
+type Registrar interface {
+	Routes(register func(string, http.HandlerFunc))
+}
 
 type Middleware = func(http.Handler) http.Handler
 
@@ -21,13 +24,15 @@ func NewRouter(name string, registrars []Registrar, middlewares []Middleware, tr
 		return nil, fmt.Errorf("配置可信代理失败: %w", err)
 	}
 	mux := http.NewServeMux()
+	register := func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) }
 	for _, reg := range registrars {
 		if reg != nil {
-			reg.Routes(mux)
+			reg.Routes(register)
 		}
 	}
 	var h http.Handler = mux
-	if prefix := strings.TrimRight(name, "/"); prefix != "" {
+	prefix := strings.TrimRight(name, "/")
+	if prefix != "" {
 		if !strings.HasPrefix(prefix, "/") {
 			prefix = "/" + prefix
 		}
@@ -36,7 +41,33 @@ func NewRouter(name string, registrars []Registrar, middlewares []Middleware, tr
 	for i := len(middlewares) - 1; i >= 0; i-- {
 		h = middlewares[i](h)
 	}
-	return proxies(h), nil
+	if len(middlewares) == 0 {
+		return proxies(h), nil
+	}
+	// 权限中间件需要在派发前拿到完整路由模板。仍由 ServeMux 执行方法匹配和参数提取。
+	escapedPrefix := (&url.URL{Path: prefix}).EscapedPath()
+	return proxies(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Pattern = ""
+		if prefix == "" {
+			_, r.Pattern = mux.Handler(r)
+		} else if strings.HasPrefix(r.URL.EscapedPath(), escapedPrefix+"/") {
+			sub := subRequest(r, prefix, escapedPrefix)
+			_, sub.Pattern = mux.Handler(sub)
+			if route := httputil.Route(sub); route != "" {
+				r.Pattern = prefix + route
+			}
+		}
+		h.ServeHTTP(w, r)
+	})), nil
+}
+
+func subRequest(r *http.Request, prefix, escapedPrefix string) *http.Request {
+	sub := r.WithContext(r.Context())
+	u := *r.URL
+	u.Path = strings.TrimPrefix(u.Path, prefix)
+	u.RawPath = strings.TrimPrefix(r.URL.EscapedPath(), escapedPrefix)
+	sub.URL = &u
+	return sub
 }
 
 // mount 仅去掉整个路径段。外层中间件按原始路径执行，内层 ServeMux 负责模式和路径参数。
@@ -53,12 +84,8 @@ func mount(prefix string, mux *http.ServeMux) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		sub := r.WithContext(r.Context())
-		u := *r.URL
-		u.Path = strings.TrimPrefix(u.Path, prefix)
-		u.RawPath = strings.TrimPrefix(escaped, escapedPrefix)
-		sub.URL = &u
-		out := &mountWriter{Writer: &httputil.Writer{ResponseWriter: w}, prefix: escapedPrefix, requestURL: u}
+		sub := subRequest(r, prefix, escapedPrefix)
+		out := &mountWriter{Writer: &httputil.Writer{ResponseWriter: w}, prefix: escapedPrefix, requestURL: *sub.URL}
 		mux.ServeHTTP(out, sub)
 		if route := httputil.Route(sub); route != "" {
 			r.Pattern = prefix + route

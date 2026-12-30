@@ -14,7 +14,7 @@ func TestMinimalDependencies(t *testing.T) {
 		name               string
 		targets, forbidden []string
 	}{
-		{"capability", []string{"../capability"}, []string{root + "/config", root + "/plugin", "github.com/go-viper/", "gopkg.in/yaml"}},
+		{"lifecycle", []string{"../app", "../task"}, []string{root + "/config", root + "/plugin", root + "/capability", "github.com/go-viper/", "gopkg.in/yaml"}},
 		{"framework", []string{"-test", "../..."}, heavy},
 		{"worker", []string{"./worker", "../boot/base"}, []string{root + "/web"}},
 		{"minimal-http", []string{"./minimal-http"}, []string{root + "/web/router", root + "/web/middleware", root + "/web/response", root + "/boot"}},

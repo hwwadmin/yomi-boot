@@ -1,4 +1,4 @@
-// Package appctx 提供应用静态上下文（服务名、环境、版本）与进程时区锁定能力
+// Package appctx 提供应用信息、上下文工具和独立的时区加载。
 //
 // @author zwei
 package appctx

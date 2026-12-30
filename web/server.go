@@ -4,53 +4,48 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/hwwadmin/yomi-boot/capability"
-	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/app"
 	"github.com/hwwadmin/yomi-boot/web/httpserver"
 	"github.com/hwwadmin/yomi-boot/web/response"
 	"github.com/hwwadmin/yomi-boot/web/router"
 )
 
+// Routing 描述应用提供的路由、响应编码和业务中间件。
 type Routing struct {
-	Encoder     response.Encoder
-	Registrars  []router.Registrar
-	Middlewares []router.Middleware
+	AnonymousPaths []string // nil 沿用鉴权配置，空切片明确不放行任何路径。
+	Encoder        response.Encoder
+	Registrars     []router.Registrar
+	Middlewares    []router.Middleware
 }
 
-var Routes = capability.Define[Routing]("http.routes")
-
-// Wire 将业务装配纳入依赖图，路由构建失败与其他 Init 使用同一条回滚路径。
-func Wire(needs []capability.Port, wire func(context.Context, plugin.Scope) (Routing, error)) plugin.Definition {
-	return plugin.Fixed("routes", plugin.Value(Routes, needs, wire, nil))
+// NewListener 在启动监听前完成路由校验。中间件按传入顺序执行，最后进入业务中间件。
+func NewListener(cfg router.Config, routes Routing, chain ...router.Middleware) (*httpserver.Listener, error) {
+	middleware := []router.Middleware{response.Middleware(routes.Encoder)}
+	middleware = append(middleware, chain...)
+	middleware = append(middleware, routes.Middlewares...)
+	h, err := router.NewRouter(cfg.RouterPrefixClean(), routes.Registrars, middleware, cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	server := &http.Server{
+		Handler:           h,
+		Addr:              cfg.ListenAddr(),
+		ReadTimeout:       cfg.ReadTimeout(),
+		WriteTimeout:      cfg.WriteTimeout(),
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout(),
+		IdleTimeout:       cfg.IdleTimeout(),
+	}
+	return &httpserver.Listener{Server: server}, nil
 }
 
-func Engine() plugin.Definition {
-	return plugin.Configured("http.engine", SectionKey, func(c *BootConfig) plugin.Spec {
-		cfg := c.ToConfig()
-		spec := plugin.Value(httpserver.Handler, []capability.Port{Routes.Port()}, func(_ context.Context, s plugin.Scope) (http.Handler, error) {
-			routing := plugin.MustGet(s, Routes)
-			chain, err := middlewares(s, routing)
-			if err != nil {
-				return nil, err
-			}
-			return router.NewRouter(cfg.RouterPrefixClean(), routing.Registrars, chain, cfg.TrustedProxies)
-		}, nil)
-		spec.Optional = []capability.Port{Layers.Port()}
-		return spec
-	})
-}
-
-func Listener() plugin.Definition {
-	return plugin.Configured("http.listen", SectionKey, func(c *BootConfig) plugin.Spec {
-		cfg := c.ToConfig()
-		return httpserver.Spec(func() *http.Server {
-			return &http.Server{
-				Addr:              cfg.ListenAddr(),
-				ReadTimeout:       cfg.ReadTimeout(),
-				WriteTimeout:      cfg.WriteTimeout(),
-				ReadHeaderTimeout: cfg.ReadHeaderTimeout(),
-				IdleTimeout:       cfg.IdleTimeout(),
-			}
-		})
+// Serve 登记监听入口，启动和关闭由 Runtime 驱动。
+func Serve(r *app.Runtime, l *httpserver.Listener, bind func(context.Context) context.Context) {
+	r.Manage("http.listen", app.Hooks{
+		Entry: true,
+		Start: l.Start,
+		Drain: l.Drain,
+		Stop:  l.Stop,
+		Close: l.Close,
+		Bind:  bind,
 	})
 }

@@ -7,169 +7,113 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/task"
 )
 
-type TaskState string
-
-const (
-	TaskWaiting  TaskState = "waiting"
-	TaskRunning  TaskState = "running"
-	TaskExited   TaskState = "exited"
-	TaskCanceled TaskState = "canceled"
-	TaskFailed   TaskState = "failed"
-)
-
-// TaskStatus 按登记顺序保留最后状态。原始错误仅用于诊断，不进入指标标签。
-type TaskStatus struct {
-	PluginID, Name        string
-	State                 TaskState
-	StartedAt, FinishedAt time.Time
-	Err                   error
+// names 仅在所属 Start 执行期间有效，登记窗口和任务计数都受 Runtime.mu 保护。
+type taskGroup struct {
+	runtime        *Runtime
+	owner          *resource
+	names          map[string]bool
+	intake, active context.Context
 }
 
-// tasks 只接受所属 Start 阶段的登记。
-type tasks struct {
-	mu    sync.Mutex
-	r     *Runtime
-	n     *node
-	names map[string]bool
-}
-
-// 每个业务入口必须在自己的 Start 中成功登记任务。非入口任务只参与托管和回收。
-func (r *Runtime) startTasks(ctx context.Context, n *node, starter plugin.Starter) error {
-	group := &tasks{r: r, n: n, names: make(map[string]bool)}
-	err := r.startHook(ctx, n, "start", func() error {
-		if err := starter.Start(n.bind(ctx), group); err != nil {
-			return err
-		}
-		registered := group.seal()
-		if n.spec.Entry != "" && registered == 0 && ctx.Err() == nil {
-			return fmt.Errorf("%w: %s entry registered no tasks", ErrContract, n.spec.Entry)
-		}
-		return nil
+func (r *Runtime) startTasks(ctx context.Context, n *resource) error {
+	g := &taskGroup{runtime: r, owner: n, names: make(map[string]bool)}
+	err := r.call(ctx, n, "start", func(ctx context.Context) error {
+		g.intake, g.active = n.bind(r.intake), n.bind(r.active)
+		return n.hooks.Start(ctx, g)
 	})
-	if err != nil {
-		// 中断或 panic 时也要在回滚前禁止迟到的登记。
-		group.seal()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := len(g.names)
+	g.names = nil
+	if err == nil && n.hooks.Entry && count == 0 && ctx.Err() == nil {
+		return &LifecycleError{ErrContract, "start", n.id, errors.New("entry registered no tasks")}
 	}
 	return err
 }
 
-func (g *tasks) seal() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	count := len(g.names)
-	g.names = nil
-	return count
-}
+func (g *taskGroup) Ready() <-chan struct{}  { return g.runtime.open }
+func (g *taskGroup) Active() context.Context { return g.active }
+func (g *taskGroup) Intake() context.Context { return g.intake }
 
-func (g *tasks) Serve(name string, fn func(plugin.Work) error) error {
+func (g *taskGroup) Serve(name string, fn func(task.Work) error) error {
 	return g.register(name, fn, false)
 }
 
-func (g *tasks) Loop(name string, fn func(plugin.Work) error) error {
+func (g *taskGroup) Loop(name string, fn func(task.Work) error) error {
 	return g.register(name, fn, true)
 }
 
-func (g *tasks) register(name string, fn func(plugin.Work) error, wait bool) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func (g *taskGroup) register(name string, fn func(task.Work) error, waitReady bool) error {
+	r := g.runtime
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if g.names == nil {
 		return ErrState
 	}
 	if name == "" || fn == nil || g.names[name] {
 		return fmt.Errorf("%w: invalid or duplicate task %q", ErrContract, name)
 	}
-	r, n := g.r, g.n
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.state != Starting {
 		return context.Canceled
 	}
-	if n.tasks == 0 {
-		n.joined = make(chan struct{})
-	}
-	n.tasks++
 	g.names[name] = true
-	detail := &TaskStatus{PluginID: n.id, Name: name, State: TaskWaiting}
-	n.taskDetails = append(n.taskDetails, detail)
-	go r.runTask(n, detail, fn, wait)
+	r.tasks++
+	g.owner.tasks++
+	go g.run(name, fn, waitReady)
 	return nil
 }
 
-func (r *Runtime) runTask(n *node, detail *TaskStatus, fn func(plugin.Work) error, wait bool) {
-	if wait {
-		select {
-		case <-r.open:
-		case <-r.intake.Done():
-		}
-	}
+func (g *taskGroup) run(name string, fn func(task.Work) error, waitReady bool) {
+	r, n := g.runtime, g.owner
 	var err error
-	started := !wait || r.intake.Err() == nil
-	if started {
-		r.mu.Lock()
-		detail.State = TaskRunning
-		detail.StartedAt = time.Now()
-		r.mu.Unlock()
-		w := plugin.Work{
-			MaxIntakeBlock: r.opts.budget().MaxIntakeBlock,
-			Intake:         n.intake, Active: n.active,
-			PauseCount:  r.pauses.Load,
-			AwaitResume: r.awaitResume,
-			Admit:       func() (func(), bool) { return r.admit(n) },
+	if !waitReady || task.WaitReady(r.intake, r.open) == nil {
+		w := task.Work{
+			MaxIntakeBlock: max(time.Nanosecond, r.opts.stopBudget()/3),
+			Intake:         g.intake,
+			Active:         g.active,
+			Admit:          func() (func(), bool) { return r.admit(n) },
 		}
 		err = protect(func() error { return fn(w) })
 	}
-	canceled := onlyCanceled(err)
-	busy := errors.Is(err, ErrBusy)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	detail.FinishedAt = time.Now()
-	detail.State = TaskExited
-	if !started || canceled {
-		detail.State = TaskCanceled
-	}
-	if r.stopAt.IsZero() || (err != nil && !canceled) {
+	normalStop := r.state == Stopping && (err == nil || onlyCanceled(err))
+	if r.state != Stopped && !normalStop {
 		if err == nil {
 			err = errors.New("unexpected return")
 		}
-		detail.State = TaskFailed
-		detail.Err = err
-		var cause error = &LifecycleError{ErrTaskExited, detail.Name, n.id, err}
-		if busy {
-			cause = r.blockLocked(n, "task", cause)
+		var cause error = &LifecycleError{ErrTaskExited, name, n.id, err}
+		if errors.Is(err, ErrBusy) {
+			cause = r.blockLocked(n.id, "task", cause)
 		}
-		r.requestStop(cause)
+		r.requestStopLocked(cause)
 	}
 	n.tasks--
-	if n.tasks == 0 {
-		close(n.joined)
+	r.tasks--
+	if r.tasks == 0 && r.state == Stopping {
+		close(r.joined)
 	}
 }
 
-func (r *Runtime) admit(n *node) (func(), bool) {
+func (r *Runtime) admit(n *resource) (func(), bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state != Running || r.resume != nil {
+	if r.state != Running {
 		return nil, false
 	}
-	if n.inflight == 0 {
-		n.idle = make(chan struct{})
-	}
 	n.inflight++
+	r.inflight++
 	return sync.OnceFunc(func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		n.inflight--
-		if n.inflight == 0 {
-			close(n.idle)
+		r.inflight--
+		if r.inflight == 0 && r.state == Stopping {
+			close(r.idle)
 		}
 	}), true
 }
-
-func (g *tasks) Ready() <-chan struct{} { return g.r.open }
-
-func (g *tasks) Active() context.Context { return g.n.active }
-
-func (g *tasks) Intake() context.Context { return g.n.intake }

@@ -11,29 +11,21 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/app"
-	"github.com/hwwadmin/yomi-boot/plugin"
 	"github.com/hwwadmin/yomi-boot/web/httpserver"
 )
 
-func handler(context.Context, plugin.Scope) (http.Handler, error) {
+func handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	return mux, nil
+	return mux
 }
 
 func run(ctx context.Context) error {
-	b := app.New(app.Options{})
-	if err := b.Use(
-		httpserver.Definition(func() *http.Server { return &http.Server{Addr: "127.0.0.1:8080", ReadHeaderTimeout: 5 * time.Second} }),
-		plugin.Fixed("routes", plugin.Value(httpserver.Handler, nil, handler, nil)),
-	); err != nil {
-		return err
-	}
-	r, err := b.Build(ctx)
-	if err != nil {
-		return err
-	}
-	return r.Run(ctx)
+	return app.New(app.Options{}, func(_ context.Context, r *app.Runtime) error {
+		l := &httpserver.Listener{Server: &http.Server{Addr: "127.0.0.1:8080", Handler: handler(), ReadHeaderTimeout: 5 * time.Second}}
+		r.Manage("http", app.Hooks{Entry: true, Start: l.Start, Drain: l.Drain, Stop: l.Stop, Close: l.Close})
+		return nil
+	}).Run(ctx)
 }
 
 func main() {

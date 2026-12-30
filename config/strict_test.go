@@ -9,7 +9,7 @@ import (
 )
 
 func TestRejectUnknownSectionField(t *testing.T) {
-	_, err := config.LoadConfig(writeTempYAML(t, "http:\n  portr: 80\n"), testRegistry())
+	err := config.Load(writeTempYAML(t, "http:\n  portr: 80\n"), testSections()...)
 	if err == nil || !strings.Contains(err.Error(), "portr") {
 		t.Fatalf("unknown field: %v", err)
 	}

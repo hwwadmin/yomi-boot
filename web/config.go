@@ -1,12 +1,8 @@
 package web
 
-import (
-	"github.com/hwwadmin/yomi-boot/config"
-	"github.com/hwwadmin/yomi-boot/plugin"
-	"github.com/hwwadmin/yomi-boot/web/router"
-)
+import "github.com/hwwadmin/yomi-boot/web/router"
 
-// SectionKey YAML 根 key
+// SectionKey 是 http 配置段的根键。
 const SectionKey = "http"
 
 // BootConfig 表示 http 配置段的 YAML 绑定。
@@ -22,7 +18,7 @@ type BootConfig struct {
 	TrustedProxies           []string `mapstructure:"trusted_proxies"`             // TrustedProxies 是可信反向代理 IP/CIDR，空则仅信任 RemoteAddr
 }
 
-// ToConfig 转换为运行时配置；字段与 router.Config 完全一致，新增字段须同步两者。
+// ToConfig 直接转换为路由配置，字段不一致时由编译器报错。
 func (c BootConfig) ToConfig() router.Config {
 	return router.Config(c)
 }
@@ -30,9 +26,4 @@ func (c BootConfig) ToConfig() router.Config {
 // Validate 校验 http 配置段语义
 func (c BootConfig) Validate() error {
 	return c.ToConfig().Validate()
-}
-
-// ConfigSection 返回 http 配置段
-func ConfigSection() config.Section {
-	return plugin.Settings[BootConfig](SectionKey)
 }

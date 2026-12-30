@@ -1,4 +1,4 @@
-package httplog
+package middleware
 
 import (
 	"context"
@@ -16,8 +16,8 @@ import (
 // accessRandFloat64 采样用随机源，单测可替换
 var accessRandFloat64 = rand.Float64
 
-// Middleware 返回成对写入 access 文件的 HTTP 中间件（入站 / 出站各一条）
-func Middleware(cfg logger.AccessConfig) func(http.Handler) http.Handler {
+// AccessLog 按采样配置成对写入请求和响应日志。
+func AccessLog(cfg logger.AccessConfig) func(http.Handler) http.Handler {
 	cfg = cfg.WithDefaults()
 	skip := make(map[string]struct{}, len(cfg.SkipPaths))
 	for _, p := range cfg.SkipPaths {
@@ -153,7 +153,7 @@ func Middleware(cfg logger.AccessConfig) func(http.Handler) http.Handler {
 	}
 }
 
-// requestContext 从 请求上下文取出请求 context，缺失时返回 Background
+// requestContext 返回请求上下文，缺失时使用 Background。
 func requestContext(req *http.Request) context.Context {
 	if req == nil {
 		return context.Background()

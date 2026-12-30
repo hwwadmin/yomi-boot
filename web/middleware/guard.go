@@ -1,6 +1,4 @@
-// Package middleware 提供 HTTP 请求守卫能力（请求体大小限制与请求级超时）
-//
-// @author zwei
+// Package middleware 提供跨域、请求追踪、访问日志、异常恢复和请求保护。
 package middleware
 
 import (

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"reflect"
@@ -14,67 +13,85 @@ import (
 	"github.com/hwwadmin/yomi-boot/errs"
 )
 
-// LoadConfig 按注册表加载配置：严格根 key → Bind → Validate
-func LoadConfig(configPath string, reg *Registry) (*Config, error) {
-	if reg == nil {
-		return nil, errs.New("配置注册表不能为空")
-	}
+// Section 将一个 YAML 根字段绑定到具体的配置变量。
+type Section struct {
+	key     string
+	prepare func(any) (commit func(), err error)
+}
 
-	raw, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, errs.Wrap(err, "加载配置文件失败")
+// Bind 保存初始默认值。重复加载同一组绑定时，省略的字段会恢复默认值。
+func Bind[T any, P interface {
+	*T
+	Validate() error
+}](key string, dst P) Section {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" || dst == nil {
+		panic("config.Bind: empty key or nil target")
 	}
-	values, err := parseYAML(string(raw))
-	if err != nil {
-		return nil, errs.Wrap(err, "解析配置文件失败")
-	}
-	root, err := normalizeRoot(values)
-	if err != nil {
-		return nil, err
-	}
-	if unknown := unknownRootKeys(root, reg); len(unknown) > 0 {
-		return nil, errs.New(formatUnknownRootKeys(unknown))
-	}
-
-	// 每次从注册时的默认值重新绑定。即使某段解析失败，也不影响已有配置。
-	reg.loadMu.Lock()
-	defer reg.loadMu.Unlock()
-	cfg := &Config{sections: make(map[string]any, len(reg.sections)), order: reg.Keys(), supplied: make(map[string]bool, len(root))}
-	for key, value := range root {
-		cfg.indexSetting(key, value)
-	}
-	for i, s := range reg.sections {
-		key := sectionKey(s.Key())
-		target := cloneSetting(reg.defaults[i]).Interface()
-		if err := Decode(root[key], target); err != nil {
+	defaults := cloneSetting(dst)
+	return Section{key: key, prepare: func(value any) (func(), error) {
+		var next P = cloneSetting(defaults)
+		if err := Decode(value, next); err != nil {
 			if field, ok := errs.AsType[*mapstructure.DecodeError](err); ok && field.Name() != "" {
 				return nil, errs.Wrap(err, "解析配置字段失败: %s.%s", key, field.Name())
 			}
-			return nil, errs.Wrap(err, "解析配置段失败: %s", s.Key())
+			return nil, errs.Wrap(err, "解析配置段失败: %s", key)
 		}
-		cfg.sections[key] = target
-	}
-
-	for _, s := range reg.sections {
-		if err := validateSection(s, cfg); err != nil {
-			return nil, err
+		if err := next.Validate(); err != nil {
+			return nil, errs.Wrap(err, "校验配置段失败: %s", key)
 		}
-	}
-	// 全部校验通过才更新注册目标，保持返回的快照与注册目标相互独立。
-	for _, s := range reg.sections {
-		dst := reflect.ValueOf(s.Target()).Elem()
-		dst.Set(cloneSetting(reflect.ValueOf(cfg.sections[sectionKey(s.Key())])).Elem())
-	}
-	return cfg, nil
+		return func() { *dst = *next }, nil
+	}}
 }
 
-func (c *Config) indexSetting(path string, value any) {
-	c.supplied[path], _ = switchValue(value)
-	if fields, ok := value.(map[string]any); ok {
-		for key, v := range fields {
-			c.indexSetting(path+"."+sectionKey(key), v)
+// Load 先解码并校验全部配置，成功后才更新调用方的变量。并发加载请使用独立目标。
+func Load(path string, sections ...Section) error {
+	if path == "" {
+		path = ResolvePath()
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return errs.Wrap(err, "加载配置文件失败")
+	}
+	values, err := parseYAML(string(raw))
+	if err != nil {
+		return errs.Wrap(err, "解析配置文件失败")
+	}
+	root, err := normalizeRoot(values)
+	if err != nil {
+		return err
+	}
+
+	keys := make(map[string]bool, len(sections))
+	for _, s := range sections {
+		if s.key == "" || keys[s.key] {
+			return errs.Newf("配置段为空或重复: %q", s.key)
+		}
+		keys[s.key] = true
+	}
+	var unknown []string
+	for key := range root {
+		if !keys[key] {
+			unknown = append(unknown, key)
 		}
 	}
+	if len(unknown) != 0 {
+		sort.Strings(unknown)
+		return errs.Newf("配置存在未注册段: %s", strings.Join(unknown, ", "))
+	}
+
+	commits := make([]func(), 0, len(sections))
+	for _, s := range sections {
+		commit, err := s.prepare(root[s.key])
+		if err != nil {
+			return err
+		}
+		commits = append(commits, commit)
+	}
+	for _, commit := range commits {
+		commit()
+	}
+	return nil
 }
 
 // Decode 将已解析的配置绑定到目标结构体，嵌套扩展配置与根配置使用同样的字段和布尔值检查。
@@ -102,57 +119,18 @@ func decodeBool(_, to reflect.Kind, value any) (any, error) {
 	if to != reflect.Bool {
 		return value, nil
 	}
-	if enabled, ok := switchValue(value); ok {
-		return enabled, nil
-	}
-	return nil, errs.New("布尔配置只能为 true 或 false")
-}
-
-// switchValue 是显式开关检查和类型化配置绑定共用的布尔语法。
-func switchValue(value any) (bool, bool) {
 	switch v := value.(type) {
 	case bool:
-		return v, true
+		return v, nil
 	case string:
 		switch strings.ToLower(v) {
 		case "true":
-			return true, true
+			return true, nil
 		case "false":
-			return false, true
+			return false, nil
 		}
 	}
-	return false, false
-}
-
-// validateSection 优先在本次加载的副本上校验。手工实现的 Section 可能直接读取
-// 自己的 Target，因此在其 Validate 期间临时绑定，出错或 panic 时同样恢复原值。
-func validateSection(s Section, cfg *Config) error {
-	defer func() {
-		if v := recover(); v != nil {
-			cause, ok := v.(error)
-			if !ok {
-				cause = fmt.Errorf("%v", v)
-			}
-			panic(fmt.Errorf("validate section %s: %w", s.Key(), cause))
-		}
-	}()
-	if v, ok := s.(interface{ validateCandidate(*Config) error }); ok {
-		return v.validateCandidate(cfg)
-	}
-	target := reflect.ValueOf(s.Target())
-	value := target.Elem()
-	previous := reflect.New(value.Type()).Elem()
-	previous.Set(value)
-	key := sectionKey(s.Key())
-	candidate := reflect.ValueOf(cfg.sections[key])
-	value.Set(candidate.Elem())
-	cfg.sections[key] = target.Interface()
-	defer func() {
-		candidate.Elem().Set(value)
-		cfg.sections[key] = candidate.Interface()
-		value.Set(previous)
-	}()
-	return s.Validate(cfg)
+	return nil, errs.New("布尔配置只能为 true 或 false")
 }
 
 // decodeSingleYAML 显式读到流结尾。yaml.Unmarshal 对第二个文档不报错，
@@ -181,23 +159,11 @@ func normalizeRoot(values map[string]any) (map[string]any, error) {
 		if strings.TrimSpace(k) != k {
 			return nil, errs.Newf("配置根 key 不能包含首尾空白: %q", k)
 		}
-		key := sectionKey(k)
+		key := strings.ToLower(k)
 		if _, found := root[key]; found {
 			return nil, errs.Newf("配置根 key 重复: %s", k)
 		}
 		root[key] = v
 	}
 	return root, nil
-}
-
-// unknownRootKeys 返回 YAML 中未注册的根 key（排序后便于稳定报错）
-func unknownRootKeys(rootKeys map[string]any, reg *Registry) []string {
-	var unknown []string
-	for key := range rootKeys {
-		if !reg.Has(key) {
-			unknown = append(unknown, key)
-		}
-	}
-	sort.Strings(unknown)
-	return unknown
 }

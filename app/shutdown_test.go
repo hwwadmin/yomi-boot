@@ -5,8 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -14,18 +12,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/hwwadmin/yomi-boot/capability"
-	"github.com/hwwadmin/yomi-boot/config"
-	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/task"
 	"github.com/hwwadmin/yomi-boot/web/httpserver"
 )
 
 func TestHungWorkerAndHTTP(t *testing.T) {
-	t.Run("independent", func(t *testing.T) { checkHungWorker(t) })
-	t.Run("after", func(t *testing.T) { checkHungWorker(t, "listener") })
-}
-
-func checkHungWorker(t *testing.T, after ...string) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -33,16 +24,13 @@ func checkHungWorker(t *testing.T, after ...string) {
 	defer func() { _ = ln.Close() }()
 	srv := &http.Server{}
 	defer func() { _ = srv.Close() }()
-	handler := plugin.Fixed("routes", plugin.Value(httpserver.Handler, nil, func(context.Context, plugin.Scope) (http.Handler, error) { return http.NotFoundHandler(), nil }, nil))
-	spec := httpserver.Spec(nil)
-	spec.New = func() plugin.Unit {
-		return &httpserver.Listener{Server: srv, Listen: func(context.Context, string, string) (net.Listener, error) { return ln, nil }}
-	}
+	srv.Handler = http.NotFoundHandler()
+	listener := &httpserver.Listener{Server: srv, Listen: func(context.Context, string, string) (net.Listener, error) { return ln, nil }}
 	var rt *Runtime
 	release := make(chan struct{})
 	defer close(release)
-	blocking := unit("independent-worker", &testUnit{start: func(g plugin.Tasks) error {
-		return g.Loop("blocked", func(w plugin.Work) error {
+	blocking := unit("independent-worker", Hooks{Start: func(_ context.Context, g task.Group) error {
+		return g.Loop("blocked", func(w task.Work) error {
 			done, ok := w.Admit()
 			if !ok {
 				panic("not admitted")
@@ -52,20 +40,20 @@ func checkHungWorker(t *testing.T, after ...string) {
 			<-release
 			return nil
 		})
-	}}, after...)
-	rt = build(t, Options{ShutdownTimeout: 240 * time.Millisecond}, handler, plugin.Fixed("listener", spec), blocking)
+	}})
+	rt = build(t, Options{ShutdownTimeout: 240 * time.Millisecond}, workerUnit("listener", listenerHooks(listener)), blocking)
 
 	err = rt.Run(t.Context())
 
 	snapshot := rt.Snapshot()
-	if !errors.Is(err, ErrBusy) || !slices.Equal(snapshot.Busy, []string{"independent-worker"}) || snapshot.Tasks["listener"] != 0 {
+	if !errors.Is(err, ErrBusy) || !protectedOnly(snapshot, "listener", "independent-worker") || snapshot.Tasks["listener"] != 0 {
 		t.Fatal(err, snapshot)
 	}
-	for _, phase := range []string{"drain.idle", "stop.tasks"} {
-		if !slices.ContainsFunc(snapshot.History, func(h PhaseResult) bool {
-			return h.PluginID == "independent-worker" && h.Phase == phase && h.Outcome == WaitTimeout
+	for _, phase := range []string{"stop.idle", "stop.tasks"} {
+		if !slices.ContainsFunc(snapshot.Blockers, func(b Blocker) bool {
+			return b.Resource == "independent-worker" && b.Phase == phase && b.Reason == "TIMEOUT"
 		}) {
-			t.Fatalf("missing %s: %+v", phase, snapshot.History)
+			t.Fatal(snapshot)
 		}
 	}
 	rebound, err := net.Listen("tcp", ln.Addr().String())
@@ -79,8 +67,8 @@ func TestJoinedCancellation(t *testing.T) {
 	for _, join := range []bool{true, false} {
 		cause := errors.New("final commit failed")
 		var rt *Runtime
-		rt = build(t, Options{}, workerUnit("consumer", &testUnit{start: func(g plugin.Tasks) error {
-			return g.Loop("read", func(w plugin.Work) error {
+		rt = build(t, Options{}, workerUnit("consumer", Hooks{Start: func(_ context.Context, g task.Group) error {
+			return g.Loop("read", func(w task.Work) error {
 				rt.RequestStop(nil)
 				if join {
 					return errors.Join(w.Intake.Err(), cause)
@@ -89,29 +77,22 @@ func TestJoinedCancellation(t *testing.T) {
 			})
 		}}))
 		err := rt.Run(t.Context())
-		if rt.Snapshot().State != Failed || !errors.Is(err, cause) {
+		if rt.Snapshot().State != Stopped || !errors.Is(err, cause) {
 			t.Fatal(join, err)
 		}
 	}
 }
 
-type failingStop struct {
-	*testUnit
-	fail error
-}
-
-func (u *failingStop) Stop(context.Context) error { return u.fail }
-
-func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
+func TestCleanupDistinguishesFailureFromUncertainExit(t *testing.T) {
 	for _, mode := range []string{"stop-error", "close-busy", "close-panic"} {
 		var rt *Runtime
 		var closed atomic.Bool
 		var self atomic.Bool
-		rootKey := capability.Define[int]("db")
-		db := plugin.Fixed("db", plugin.Value(rootKey, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed.Store(true); return nil }))
-		u := &failingStop{testUnit: &testUnit{start: func(g plugin.Tasks) error {
-			return g.Loop("task", func(plugin.Work) error { rt.RequestStop(nil); return nil })
-		}, close: func() error {
+		db := resourceUnit("db", func() error { closed.Store(true); return nil })
+		var fail error
+		u := Hooks{Stop: func(context.Context) error { return fail }, Start: func(_ context.Context, g task.Group) error {
+			return g.Loop("task", func(task.Work) error { rt.RequestStop(nil); return nil })
+		}, Close: func(context.Context) error {
 			self.Store(true)
 			if mode == "close-busy" {
 				return ErrBusy
@@ -120,28 +101,30 @@ func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
 				panic("cleanup interrupted")
 			}
 			return nil
-		}}}
+		}}
 		if mode == "stop-error" {
-			u.fail = errors.New("flush failed after all tasks joined")
+			fail = errors.New("flush failed after all tasks joined")
 		}
-		rt = build(t, Options{}, db, plugin.Fixed("worker", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Requires: []capability.Port{rootKey.Port()}, New: func() plugin.Unit { return u }}))
+		worker := workerUnit("worker", u)
+		rt = build(t, Options{}, db, worker)
 		err := rt.Run(t.Context())
 		snap := rt.Snapshot()
 		if mode == "stop-error" {
-			if !errors.Is(err, u.fail) || !closed.Load() || !self.Load() || len(snap.Busy) > 0 {
+			if !errors.Is(err, fail) || !closed.Load() || !self.Load() || len(snap.Blockers) > 0 {
 				t.Fatal(mode, snap)
 			}
 		} else {
-			if !errors.Is(err, ErrBusy) || closed.Load() || !self.Load() || len(snap.Blockers) != 2 || !slices.Equal(snap.Blockers[0].Chain, []string{"worker", "db"}) {
+			if !errors.Is(err, ErrBusy) || closed.Load() || !self.Load() || len(snap.Blockers) != 1 ||
+				snap.Blockers[0].Resource != "worker" || !protectedOnly(snap, "db", "worker") {
 				t.Fatal(mode, snap)
 			}
-			snap.Blockers[0].Chain[0] = "modified"
-			if rt.Snapshot().Blockers[0].Chain[0] != "worker" {
-				t.Fatal("shared blocker chain")
+			snap.Blockers[0].Resource = "modified"
+			if rt.Snapshot().Blockers[0].Resource != "worker" {
+				t.Fatal("shared blocker slice")
 			}
 			if mode == "close-panic" {
 				pe, ok := errors.AsType[*PanicError](err)
-				if !ok || len(pe.Stack) == 0 || snap.History[len(snap.History)-1].ErrorCode != "PANIC" {
+				if !ok || len(pe.Stack) == 0 || snap.Blockers[0].Reason != "PANIC" {
 					t.Fatal(err)
 				}
 			}
@@ -149,21 +132,15 @@ func TestCleanupProtectsOnlyUncertainResources(t *testing.T) {
 	}
 }
 
-func TestValidationPanic(t *testing.T) {
-	type opts struct{ Enabled bool }
-	path := filepath.Join(t.TempDir(), "demo.yml")
-	if err := os.WriteFile(path, []byte("foo: {enabled: true}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b := New(Options{ConfigPath: path})
-	if err := b.Section(func() config.Section {
-		return config.NewSection("foo", &opts{}, func(_ *opts, c *config.Config) error { _ = config.MustSection[opts](c, "dependency"); return nil })
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_, err := b.Build(t.Context())
-	if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "foo") || !strings.Contains(err.Error(), "dependency") {
-		t.Fatal(err)
+func TestSetupPanicRollsBackAcquiredResources(t *testing.T) {
+	closed := false
+	r := New(Options{}, func(_ context.Context, r *Runtime) error {
+		r.Manage("db", Hooks{Close: func(context.Context) error { closed = true; return nil }})
+		panic("invalid HTTP configuration")
+	})
+	err := r.Run(t.Context())
+	if !errors.Is(err, ErrPhase) || !strings.Contains(err.Error(), "invalid HTTP configuration") || !closed {
+		t.Fatal(err, r.Snapshot())
 	}
 }
 
@@ -176,19 +153,19 @@ func (u *contextSource) BindContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, boundKey{}, "inherited")
 }
 
-func TestAfterDoesNotBindContext(t *testing.T) {
+func TestBindIsLocalToResource(t *testing.T) {
 	var rt *Runtime
-	key := capability.Define[capability.ContextBinder]("binder")
-	provider := plugin.Fixed("provider", plugin.Value(key, nil, func(context.Context, plugin.Scope) (capability.ContextBinder, error) { return &contextSource{}, nil }, nil))
-	owner := workerUnit("owner", &testUnit{start: func(g plugin.Tasks) error {
-		return g.Loop("loop", func(w plugin.Work) error {
+	provider := unit("provider", Hooks{})
+	provider.hooks.Bind = (&contextSource{}).BindContext
+	owner := workerUnit("owner", Hooks{Start: func(_ context.Context, g task.Group) error {
+		return g.Loop("loop", func(w task.Work) error {
 			if w.Active.Value(boundKey{}) != nil {
-				return errors.New("After inherited context")
+				return errors.New("unrelated resource inherited context")
 			}
 			rt.RequestStop(nil)
 			return nil
 		})
-	}}, "provider")
+	}})
 	rt = build(t, Options{}, provider, owner)
 	if err := rt.Run(t.Context()); err != nil {
 		t.Fatal(err)
@@ -197,18 +174,18 @@ func TestAfterDoesNotBindContext(t *testing.T) {
 
 func TestCancellationWhileStartingRetainsFailure(t *testing.T) {
 	cause := errors.New("checkpoint failed")
-	for _, panicDuringCheck := range []bool{false, true} {
+	for _, panicDuringStart := range []bool{false, true} {
 		var r *Runtime
-		r = build(t, Options{AllowNoEntry: true}, unit("job", &testUnit{check: func(ctx context.Context) error {
+		r = build(t, Options{}, workerUnit("job", Hooks{Start: func(ctx context.Context, _ task.Group) error {
 			r.RequestStop(nil)
 			<-ctx.Done()
-			if panicDuringCheck {
+			if panicDuringStart {
 				panic(ctx.Err())
 			}
 			return errors.Join(ctx.Err(), cause)
 		}}))
 		err := r.Run(t.Context())
-		if panicDuringCheck {
+		if panicDuringStart {
 			if _, ok := errors.AsType[*PanicError](err); !ok {
 				t.Fatal(err)
 			}
@@ -227,7 +204,8 @@ func TestBusySignalsAcrossStages(t *testing.T) {
 		want                     error
 	}{
 		{name: "drain", drain: ErrBusy, busy: true, want: ErrBusy},
-		{name: "confirmed", drain: ErrBusy, hasStop: true},
+		{name: "explicit busy", drain: ErrBusy, hasStop: true, busy: true, want: ErrBusy},
+		{name: "normal", hasStop: true},
 		{name: "mixed", drain: errors.Join(ErrBusy, flush), hasStop: true, busy: true, want: flush},
 		{name: "task", task: ErrBusy, hasStop: true, busy: true, want: ErrTaskExited},
 		{name: "stop", stop: ErrBusy, hasStop: true, busy: true, want: ErrBusy},
@@ -238,109 +216,63 @@ func TestBusySignalsAcrossStages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var rt *Runtime
 			var closed atomic.Bool
-			key := capability.Define[int]("db")
-			db := plugin.Fixed("db", plugin.Value(key, nil, func(context.Context, plugin.Scope) (int, error) { return 1, nil }, func(context.Context, int) error { closed.Store(true); return nil }))
-			u := &testUnit{start: func(g plugin.Tasks) error {
-				return g.Loop("reader", func(plugin.Work) error { rt.RequestStop(nil); return tc.task })
-			}, drain: func() error { return tc.drain }, close: func() error { return tc.close }}
-			worker := plugin.Fixed("worker", plugin.Spec{Mode: plugin.ModeEnabled, Entry: plugin.Worker, Requires: []capability.Port{key.Port()}, New: func() plugin.Unit {
-				if tc.hasStop {
-					return &failingStop{testUnit: u, fail: tc.stop}
-				}
-				return u
-			}})
+			db := resourceUnit("db", func() error { closed.Store(true); return nil })
+			u := Hooks{Start: func(_ context.Context, g task.Group) error {
+				return g.Loop("reader", func(task.Work) error { rt.RequestStop(nil); return tc.task })
+			}, Drain: func(context.Context) error { return tc.drain }, Close: func(context.Context) error { return tc.close }}
+			worker := workerUnit("worker", u)
+			if tc.hasStop {
+				worker.hooks.Stop = func(context.Context) error { return tc.stop }
+			}
 			rt = build(t, Options{}, db, worker)
 			err := rt.Run(t.Context())
 			s := rt.Snapshot()
-			if !errors.Is(err, tc.want) || errors.Is(err, ErrBusy) != tc.busy || errors.Is(s.Err, ErrBusy) != tc.busy || (len(s.Busy) > 0) != tc.busy || closed.Load() == tc.busy {
-				t.Fatalf("closed=%t err=%v busy=%v", closed.Load(), err, s.Busy)
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrBusy) != tc.busy ||
+				errors.Is(s.Err, ErrBusy) != tc.busy || (len(s.Blockers) > 0) != tc.busy || closed.Load() == tc.busy {
+				t.Fatalf("closed=%t err=%v busy=%v", closed.Load(), err, s.Blockers)
 			}
-			if tc.name == "confirmed" {
-				if !slices.ContainsFunc(s.History, func(h PhaseResult) bool { return h.Phase == "drain" && h.Failed && h.Recovered }) || s.Resources["worker"] != Released || s.Resources["db"] != Released || len(s.Shutdown.Stages) != 3 || s.Shutdown.FinishedAt.IsZero() || s.Shutdown.Remaining <= 0 {
-					t.Fatal(s)
-				}
+			if tc.name == "normal" && (s.Resources["worker"] != Released || s.Resources["db"] != Released ||
+				s.Shutdown.FinishedAt.IsZero() || s.Shutdown.Remaining <= 0) {
+				t.Fatal(s)
 			}
-			if len(s.TaskDetails) != 1 {
-				t.Fatal(s.TaskDetails)
-			}
-			task := s.TaskDetails[0]
-			if task.PluginID != "worker" || task.Name != "reader" || task.StartedAt.IsZero() || task.FinishedAt.Before(task.StartedAt) || (task.State == TaskFailed) != (tc.task != nil) || !errors.Is(task.Err, tc.task) {
-				t.Fatal(task)
+			if s.Tasks["worker"] != 0 || (tc.task != nil && !errors.Is(err, tc.task)) {
+				t.Fatal(s)
 			}
 		})
 	}
 }
 
-func TestDistinguishInterruptedAndSkippedHooks(t *testing.T) {
-	r := build(t, Options{}, unit("a", &testUnit{}))
-	n := r.nodes[0]
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	release := make(chan struct{})
-	defer close(release)
-	err := r.call(ctx, n, "start", func() error { cancel(); <-release; return nil })
-	if !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	err = r.call(ctx, n, "close", func() error { panic("must not run") })
-	h := r.Snapshot().History
-	if !errors.Is(err, context.Canceled) || len(h) != 2 || h[0].Outcome != HookInterrupted || h[1].Outcome != HookNotStarted {
-		t.Fatal(h)
-	}
-}
-
-func TestLateDrainHistory(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		result    error
-		code      string
-		recovered bool
-		resource  ResourceState
-	}{
-		{"success", nil, "", false, Released},
-		{"confirmed busy", ErrBusy, "RESOURCE_BUSY", true, Released},
-		{"flush failed", errors.New("flush"), "PHASE_FAILED", false, Released},
-		{"mixed", errors.Join(ErrBusy, errors.New("flush")), "RESOURCE_BUSY", false, Protected},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var r *Runtime
-				u := &testUnit{
-					start: func(g plugin.Tasks) error {
-						return g.Loop("job", func(plugin.Work) error { r.RequestStop(nil); return nil })
-					},
-					drain: func() error { time.Sleep(2100 * time.Millisecond); return tc.result },
-				}
-				var events []Event
-				r = build(t, Options{ShutdownTimeout: 4 * time.Second, Observer: func(e Event) {
-					if strings.HasPrefix(e.Phase, "drain") {
-						events = append(events, e)
+// 中断 Drain 后等它真正返回再 Stop，保留排空超时和迟到的错误。
+func TestLateDrainResult(t *testing.T) {
+	flush := errors.New("flush")
+	for _, late := range []error{nil, ErrBusy, flush, errors.Join(ErrBusy, flush)} {
+		synctest.Test(t, func(t *testing.T) {
+			var r *Runtime
+			var returned, stopped atomic.Bool
+			r = build(t, Options{ShutdownTimeout: 4 * time.Second}, workerUnit("worker", Hooks{
+				Start: func(_ context.Context, g task.Group) error {
+					return g.Loop("job", func(task.Work) error { r.RequestStop(nil); return nil })
+				},
+				Drain: func(context.Context) error {
+					time.Sleep(2100 * time.Millisecond)
+					returned.Store(true)
+					return late
+				},
+				Stop: func(context.Context) error {
+					if !returned.Load() {
+						t.Error("concurrent Stop")
 					}
-				}}, workerUnit("worker", &failingStop{testUnit: u}))
-				err := r.Run(t.Context())
-				synctest.Wait()
-				if len(events) != 2 || events[0].Outcome != HookInterrupted || events[1].Outcome != HookReturnedLate || !errors.Is(events[1].Err, tc.result) {
-					t.Fatalf("drain events: %+v", events)
-				}
-				s := r.Snapshot()
-				if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrBusy) != (tc.resource == Protected) {
-					t.Fatalf("unexpected shutdown: %v", err)
-				}
-				var phases []PhaseResult
-				for _, h := range s.History {
-					if strings.HasPrefix(h.Phase, "drain") {
-						phases = append(phases, h)
-					}
-				}
-				if len(phases) != 2 || phases[0].Outcome != HookInterrupted || phases[0].ErrorCode != "TIMEOUT" || phases[0].Recovered ||
-					phases[1].Phase != "drain.late" || phases[1].Outcome != HookReturnedLate || phases[1].ErrorCode != tc.code || phases[1].Recovered != tc.recovered ||
-					phases[1].Duration != 2100*time.Millisecond || phases[1].Failed != (tc.result != nil) {
-					t.Fatalf("drain history: %+v", phases)
-				}
-				if s.Resources["worker"] != tc.resource {
-					t.Fatal(s.Resources)
-				}
-			})
+					stopped.Store(true)
+					return nil
+				},
+			}))
+			err := r.Run(t.Context())
+			s := r.Snapshot()
+			busy := errors.Is(late, ErrBusy)
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrBusy) != busy ||
+				errors.Is(err, flush) != errors.Is(late, flush) || stopped.Load() == busy || (s.Resources["worker"] == Protected) != busy {
+				t.Fatal(late, err, s)
+			}
 		})
 	}
 }
@@ -349,25 +281,24 @@ func TestPendingHookAndTaskShareStopDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		var r *Runtime
-		u := &testUnit{
-			start: func(g plugin.Tasks) error {
-				return g.Loop("slow", func(plugin.Work) error {
+		u := Hooks{
+			Start: func(_ context.Context, g task.Group) error {
+				return g.Loop("slow", func(task.Work) error {
 					r.RequestStop(nil)
 					<-release
 					return nil
 				})
 			},
-			drain: func() error { <-release; return nil },
-			close: func() error { t.Error("closed a protected unit"); return nil },
+			Drain: func(context.Context) error { <-release; return nil },
+			Close: func(context.Context) error { t.Error("closed a protected unit"); return nil },
 		}
-		r = build(t, Options{ShutdownTimeout: 4 * time.Second, Observer: func(Event) {}}, workerUnit("worker", u))
+		r = build(t, Options{ShutdownTimeout: 4 * time.Second}, workerUnit("worker", u))
 		err := r.Run(t.Context())
 		s := r.Snapshot()
 		close(release)
 		synctest.Wait()
 		after := r.Snapshot()
-		if after.Resources["worker"] != Protected || after.Phases["worker"] != s.Phases["worker"] || len(after.History) != len(s.History)+1 ||
-			after.History[len(s.History)].Outcome != HookReturnedLate || !errors.Is(after.Err, ErrBusy) {
+		if after.Resources["worker"] != Protected || after.Shutdown != s.Shutdown || !errors.Is(after.Err, ErrBusy) {
 			t.Fatalf("late completion changed final state or was lost: %+v", after)
 		}
 		if !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) || s.Resources["worker"] != Protected || s.Shutdown.Elapsed != 3*time.Second {
@@ -375,6 +306,107 @@ func TestPendingHookAndTaskShareStopDeadline(t *testing.T) {
 		}
 		if len(s.Blockers) != 2 || s.Blockers[0].Phase != "stop.pending" || s.Blockers[1].Phase != "stop.tasks" {
 			t.Fatalf("blockers: %+v", s.Blockers)
+		}
+	})
+}
+
+func TestBusyDrainProtectsEarlierQueues(t *testing.T) {
+	var order []string
+	r := New(Options{}, func(_ context.Context, r *Runtime) error {
+		r.Manage("audit", Hooks{Drain: func(context.Context) error {
+			order = append(order, "drain.audit")
+			return nil
+		}})
+		r.Manage("records", Hooks{
+			Entry: true,
+			Start: func(_ context.Context, g task.Group) error {
+				return g.Loop("writer", func(task.Work) error { r.RequestStop(nil); return nil })
+			},
+			Drain: func(context.Context) error {
+				order = append(order, "drain.records")
+				return ErrBusy
+			},
+			Stop: func(context.Context) error {
+				order = append(order, "stop.records")
+				return nil
+			},
+		})
+		return nil
+	})
+	if err := r.Run(t.Context()); !errors.Is(err, ErrBusy) || !protectedOnly(r.Snapshot(), "records", "audit") || !slices.Equal(order, []string{"drain.records"}) {
+		t.Fatal(err, order, r.Snapshot())
+	}
+}
+
+func TestCloseTimeoutDoesNotResumeRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var r *Runtime
+		r = build(t, Options{ShutdownTimeout: 4 * time.Second},
+			resourceUnit("db", func() error { t.Error("closed protected db"); return nil }),
+			resourceUnit("redis", func() error { <-release; return nil }),
+			workerUnit("http", Hooks{Start: func(_ context.Context, g task.Group) error {
+				return g.Loop("serve", func(task.Work) error { r.RequestStop(nil); return nil })
+			}}))
+		err := r.Run(t.Context())
+		s := r.Snapshot()
+		close(release)
+		synctest.Wait()
+		if !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) || s.Shutdown.Elapsed != 4*time.Second {
+			t.Fatal(err, s)
+		}
+		for _, snap := range []Snapshot{s, r.Snapshot()} {
+			if snap.Resources["http"] != Released || !protectedOnly(snap, "db", "redis") ||
+				len(snap.Blockers) != 1 || snap.Blockers[0].Resource != "redis" || snap.Blockers[0].Phase != "close" {
+				t.Fatal(snap)
+			}
+		}
+	})
+}
+
+// 常驻任务可以先退出，但所有入口交还最后一次准入后才能封闭队列。
+func TestDrainWaitsForAllAdmissions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		httpDone, workerDone := make(chan func(), 1), make(chan func(), 1)
+		entry := func(releases chan<- func()) Hooks {
+			return Hooks{Entry: true, Start: func(_ context.Context, g task.Group) error {
+				return g.Loop("serve", func(w task.Work) error {
+					done, ok := w.Admit()
+					if !ok {
+						return errors.New("not admitted")
+					}
+					releases <- done
+					<-w.Intake.Done()
+					if _, ok := w.Admit(); ok {
+						return errors.New("admitted after stop")
+					}
+					return nil
+				})
+			}}
+		}
+		drained := false
+		r := New(Options{}, func(_ context.Context, r *Runtime) error {
+			r.Manage("queue", Hooks{Drain: func(context.Context) error {
+				drained = true
+				return nil
+			}})
+			r.Manage("http", entry(httpDone))
+			r.Manage("worker", entry(workerDone))
+			return nil
+		})
+		go func() { _ = r.Run(t.Context()) }()
+		finishHTTP, finishWorker := <-httpDone, <-workerDone
+		r.RequestStop(nil)
+		go finishHTTP()
+		go finishHTTP()
+		synctest.Wait()
+		s := r.Snapshot()
+		if drained || s.Inflight["http"] != 0 || s.Inflight["worker"] != 1 || s.Tasks["http"]+s.Tasks["worker"] != 0 {
+			t.Fatal(drained, s)
+		}
+		finishWorker()
+		if err := r.Wait(t.Context()); err != nil || !drained || r.Snapshot().Resources["queue"] != Released {
+			t.Fatal(err, r.Snapshot())
 		}
 	})
 }

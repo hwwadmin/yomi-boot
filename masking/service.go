@@ -229,7 +229,7 @@ func (s *Service) MaskKV(keysAndValues ...any) []any {
 
 var defaultService atomic.Pointer[Service]
 
-// SetDefault 设置进程级默认脱敏服务；nil 视为透传。由 masking 插件在 Init 阶段调用。
+// SetDefault 设置进程级默认脱敏服务，nil 视为透传。
 func SetDefault(s *Service) {
 	if s == nil {
 		s = noopService

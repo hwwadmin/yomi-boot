@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-boot/app"
-	"github.com/hwwadmin/yomi-boot/plugin"
+	"github.com/hwwadmin/yomi-boot/task"
 )
 
-func start(_ context.Context, tasks plugin.Tasks) error {
-	return tasks.Loop("tick", func(w plugin.Work) error {
+func start(_ context.Context, tasks task.Group) error {
+	return tasks.Loop("tick", func(w task.Work) error {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -22,7 +22,7 @@ func start(_ context.Context, tasks plugin.Tasks) error {
 			case <-w.Intake.Done():
 				return nil
 			case <-ticker.C:
-				done, ok := w.AwaitAdmission()
+				done, ok := w.Admit()
 				if !ok {
 					return nil
 				}
@@ -42,15 +42,10 @@ func process(ctx context.Context) {
 }
 
 func run(ctx context.Context) error {
-	b := app.New(app.Options{})
-	if err := b.Use(plugin.Job("worker", nil, func(plugin.Scope) plugin.StartFunc { return start })); err != nil {
-		return err
-	}
-	r, err := b.Build(ctx)
-	if err != nil {
-		return err
-	}
-	return r.Run(ctx)
+	return app.New(app.Options{}, func(_ context.Context, r *app.Runtime) error {
+		r.Manage("worker", app.Hooks{Entry: true, Start: start})
+		return nil
+	}).Run(ctx)
 }
 
 func main() {

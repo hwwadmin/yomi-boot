@@ -3,135 +3,87 @@ package app
 import (
 	"context"
 	"errors"
-	"time"
-)
-
-// ResourceState 表示运行时对节点的清理结论。Protected 的完整原因见 Snapshot.Blockers。
-type ResourceState string
-
-const (
-	NotAcquired   ResourceState = "not_acquired"
-	Acquiring     ResourceState = "acquiring"
-	Acquired      ResourceState = "acquired"
-	Protected     ResourceState = "protected"
-	Released      ResourceState = "released"
-	ReleaseFailed ResourceState = "release_failed"
 )
 
 type pendingHook struct {
-	phase  string
-	result chan error
+	resource, phase string
+	result          <-chan error
 }
 
-type lifecycle struct {
-	// pending 和 drainBusy 由生命周期驱动方依序转交给下一阶段。
-	pending   *pendingHook
-	drainBusy error
-	// 快照、任务和清理分支共享的状态由 Runtime.mu 保护。
-	resource ResourceState
-	blockers []Blocker
-}
-
-func (r *Runtime) setResource(n *node, state ResourceState) {
+func (r *Runtime) protected() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// 已超时的 Init 即使迟到返回，也不能撤销保护。
-	if n.lifecycle.resource != Protected {
-		n.lifecycle.resource = state
-	}
+	return len(r.blockers) != 0
 }
 
-func (r *Runtime) resource(n *node) ResourceState {
+func (r *Runtime) block(id, phase string, cause error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return n.lifecycle.resource
+	return r.blockLocked(id, phase, cause)
 }
 
-func (r *Runtime) startHook(ctx context.Context, n *node, phase string, fn func() error) error {
-	return r.startResult(n, phase, r.call(ctx, n, phase, fn))
+func (r *Runtime) blockLocked(id, phase string, cause error) error {
+	r.recordBlockerLocked(id, phase, cause)
+	return &LifecycleError{ErrBusy, phase, id, cause}
 }
 
-func (r *Runtime) startResult(n *node, phase string, err error) error {
-	if errors.Is(err, ErrBusy) {
-		return r.block(n, phase, err)
+// 外部停机请求和构造失败已有返回错误，只记录保护原因，避免重复包装。
+func (r *Runtime) recordBlockerLocked(id, phase string, cause error) {
+	r.blockers = append(r.blockers, Blocker{Resource: id, Phase: phase, Reason: errorCode(cause)})
+}
+
+// 回调不一定响应取消。即使 Run 已经返回，迟到的发送也不会阻塞或改写终态。
+func async(fn func() error) <-chan error {
+	result := make(chan error, 1)
+	go func() { result <- protect(fn) }()
+	return result
+}
+
+func (r *Runtime) call(ctx context.Context, n *resource, phase string, fn func(context.Context) error) error {
+	// Start 和 Drain 可在 Stop 前等到回调返回，Stop 和 Close 超时须立即保护资源。
+	canSettle := phase == "start" || phase == "drain"
+	err := ctx.Err()
+	if err == nil {
+		result := async(func() error { return fn(n.bind(ctx)) })
+		select {
+		case err = <-result:
+		case <-ctx.Done():
+			if canSettle {
+				r.pending = &pendingHook{n.id, phase, result}
+			}
+			err = ctx.Err()
+		}
 	}
-	return err
-}
-
-// Drain 的占用暂存到 Stop 和任务退出后统一判定。启动占用和任务占用不可撤销。
-func (l *lifecycle) drainResult(err error) error {
-	if errors.Is(err, ErrBusy) {
-		l.drainBusy = err
+	if err == nil {
 		return nil
 	}
-	return err
+	if errors.Is(err, ErrBusy) || (!canSettle && uncertain(ctx, err)) {
+		return r.block(n.id, phase, err)
+	}
+	code := ErrPhase
+	if errors.Is(err, ErrContract) {
+		code = ErrContract
+	}
+	return &LifecycleError{code, phase, n.id, err}
 }
 
-func (r *Runtime) settlePending(ctx context.Context, n *node) error {
-	p := n.lifecycle.pending
+// Start 或 Drain 中断后，必须在调用 Stop 前确认上一回调已退出。
+func (r *Runtime) settlePending(ctx context.Context) error {
+	p := r.pending
 	if p == nil {
 		return nil
 	}
-	started := time.Now()
+	r.pending = nil
 	select {
 	case err := <-p.result:
-		n.lifecycle.pending = nil
 		if err == nil || onlyCanceled(err) {
 			return nil
 		}
-		cause := &LifecycleError{ErrPhase, p.phase, n.id, err}
-		if p.phase == "drain" {
-			return n.lifecycle.drainResult(cause)
+		if errors.Is(err, ErrBusy) {
+			return r.block(p.resource, p.phase, err)
 		}
-		return r.startResult(n, p.phase, cause)
+		return &LifecycleError{ErrPhase, p.phase, p.resource, err}
 	case <-ctx.Done():
-		r.record(n, "stop.pending", started, WaitTimeout, ctx.Err())
-		return r.block(n, "stop.pending", ctx.Err())
+		return r.block(p.resource, "stop.pending", ctx.Err())
 	}
-}
-
-func (r *Runtime) markRecovered(n *node, phase string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for i := range r.history {
-		h := &r.history[i]
-		if h.PluginID == n.id && (h.Phase == phase || h.Phase == phase+".late") && h.ErrorCode == ErrBusy.Error() {
-			h.Recovered = true
-		}
-	}
-}
-
-// StageTiming 的剩余时间以阶段完成时刻为准，执行中按快照时刻计算。
-type StageTiming struct {
-	Stage                           State
-	StartedAt, FinishedAt, Deadline time.Time
-	Elapsed, Remaining              time.Duration
-}
-
-type ShutdownStatus struct {
-	StartedAt, FinishedAt time.Time
-	Elapsed, Remaining    time.Duration
-	Stages                []StageTiming
-}
-
-// 调用方持有 Runtime.mu。
-func (r *Runtime) shutdownStatus(now time.Time) ShutdownStatus {
-	if r.stopAt.IsZero() {
-		return ShutdownStatus{}
-	}
-	if !r.finishedAt.IsZero() {
-		now = r.finishedAt
-	}
-	s := ShutdownStatus{StartedAt: r.stopAt, FinishedAt: r.finishedAt, Elapsed: now.Sub(r.stopAt)}
-	s.Remaining = max(0, r.opts.ShutdownTimeout-s.Elapsed)
-	for _, v := range r.stages {
-		end := v.FinishedAt
-		if end.IsZero() {
-			end = now
-		}
-		v.Elapsed = end.Sub(v.StartedAt)
-		v.Remaining = max(0, v.Deadline.Sub(end))
-		s.Stages = append(s.Stages, v)
-	}
-	return s
 }

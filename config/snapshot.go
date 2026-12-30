@@ -1,23 +1,11 @@
 package config
 
-import (
-	"reflect"
-	"strings"
-)
-
-// Clone 为各插件提供独立的配置树，避免选择阶段的修改影响其他节点。
-func (c *Config) Clone() *Config {
-	out := &Config{supplied: c.supplied, order: c.Keys(), sections: make(map[string]any, len(c.sections))}
-	for k, v := range c.sections {
-		out.sections[k] = cloneSetting(reflect.ValueOf(v)).Interface()
-	}
-	return out
-}
+import "reflect"
 
 // cloneSetting 复制 YAML 配置树中的可写字段，避免解码器重用上次的指针、容器和默认值。
 // time.Time 等含私有字段的值类型先整体复制，私有字段不参与配置绑定。
-func cloneSetting(v reflect.Value) reflect.Value {
-	return copySetting(v, make(map[settingRef]reflect.Value))
+func cloneSetting[T any](v *T) *T {
+	return copySetting(reflect.ValueOf(v), make(map[settingRef]reflect.Value)).Interface().(*T)
 }
 
 // 保留默认值中的共享引用，防止循环指针造成无限递归。
@@ -88,27 +76,4 @@ func copySetting(v reflect.Value, seen map[settingRef]reflect.Value) reflect.Val
 	default:
 		return v
 	}
-}
-
-// CloneSections 只复制请求的配置段和显式键。保留注册顺序，未注册的段保持缺席。
-func (c *Config) CloneSections(names ...string) *Config {
-	out := &Config{sections: make(map[string]any, len(names)), supplied: make(map[string]bool)}
-	for _, name := range names {
-		key := sectionKey(name)
-		if c.Has(key) && !out.Has(key) {
-			out.sections[key] = cloneSetting(reflect.ValueOf(c.sections[key])).Interface()
-		}
-	}
-	for _, name := range c.order {
-		if out.Has(name) {
-			out.order = append(out.order, name)
-		}
-	}
-	for key, enabled := range c.supplied {
-		root, _, _ := strings.Cut(key, ".")
-		if out.Has(root) {
-			out.supplied[key] = enabled
-		}
-	}
-	return out
 }

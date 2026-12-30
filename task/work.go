@@ -10,32 +10,9 @@ import (
 type Work struct {
 	// MaxIntakeBlock 是无法即时中断的单次领取操作上限。0 表示无宿主限制。
 	MaxIntakeBlock time.Duration
-	Intake         context.Context
-	Active         context.Context
-	PauseCount     func() uint64 // 在途批次用它识别两次准入之间已经结束的暂停。
-	AwaitResume    func() error  // 可选。关键依赖恢复或停止领取时唤醒。
-	Admit          func() (done func(), ok bool)
-}
-
-// WaitForIntake 在领取消息或尝试加锁前等待恢复。停机时立即退出。
-func (w Work) WaitForIntake() error {
-	if w.AwaitResume != nil {
-		return w.AwaitResume()
-	}
-	return w.Intake.Err()
-}
-
-// AwaitAdmission 用于已经拉取消息的消费者。暂时降级时保留消息并等待，停机时放弃准入。
-func (w Work) AwaitAdmission() (func(), bool) {
-	for {
-		done, ok := w.Admit()
-		if ok || w.AwaitResume == nil {
-			return done, ok
-		}
-		if w.AwaitResume() != nil {
-			return nil, false
-		}
-	}
+	Intake         context.Context               // 停收时取消，用于领取下一项工作。
+	Active         context.Context               // 排空结束后取消，用于完成已准入的工作。
+	Admit          func() (done func(), ok bool) // 只有应用运行中才能取得准入。
 }
 
 // Loops 登记常驻循环。由上层控制开门、取消与退出等待。
